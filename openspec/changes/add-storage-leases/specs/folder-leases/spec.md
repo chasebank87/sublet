@@ -11,6 +11,13 @@ The system SHALL provide `sublet lease [--idle <duration>] [--name <name>]`, whi
 - **WHEN** the folder or record cannot be created
 - **THEN** the command exits non-zero with nothing on standard output
 
+### Requirement: Keep leased data private
+The data root and its folders MUST be accessible only to their owner.
+
+#### Scenario: Permissions
+- **WHEN** a folder is leased
+- **THEN** the data root and the folder have mode 0700
+
 ### Requirement: Reuse a lease
 The system SHALL identify a lease by worktree root, or current directory outside Git, and name. A repeated request SHALL return the same path and renew it.
 

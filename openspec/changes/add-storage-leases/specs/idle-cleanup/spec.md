@@ -1,11 +1,15 @@
 ## ADDED Requirements
 
 ### Requirement: Determine last use
-The system SHALL use the latest of the last `lease` call and the modification and access times of files in the folder. It MUST NOT follow symlinks and MUST ignore times more than five minutes in the future.
+The system SHALL use the latest of the last `lease` call and the modification and access times of files in the folder, and the change times of the folder and everything in it. It MUST NOT follow symlinks and MUST ignore times more than five minutes in the future.
 
-#### Scenario: Build without a new lease call
+#### Scenario: Use without a new lease call
 - **WHEN** a tool writes to a file or executes a binary in the folder
 - **THEN** that activity restarts the idle lifespan
+
+#### Scenario: Old files moved in
+- **WHEN** files with old times are moved or copied into the folder
+- **THEN** that restarts the idle lifespan
 
 #### Scenario: Future time
 - **WHEN** a file is dated next year
@@ -23,8 +27,12 @@ The system SHALL provide `sublet reap`, which deletes each folder unused for lon
 - **THEN** it is kept
 
 #### Scenario: Process using it
-- **WHEN** a process has an executable, working directory or open file in an idle folder
+- **WHEN** a process has an executable, working directory, open file or memory-mapped file in an idle folder
 - **THEN** the folder is kept
+
+#### Scenario: Idle database
+- **WHEN** a database server runs with its data in a leased folder and receives no queries for longer than the lifespan
+- **THEN** the folder is kept while the server holds its files open
 
 ### Requirement: Delete only leased folders
 The system MUST delete only a direct child of its leases directory that has a valid matching record and is not a symlink. It MUST keep and report anything it cannot verify.
