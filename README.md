@@ -20,3 +20,7 @@ Any build tool works if it lets you choose its output folder. The first version 
 ## Design
 
 Read the [proposal](openspec/changes/add-build-leases/proposal.md), the [design and known limits](openspec/changes/add-build-leases/design.md), and the [tasks](openspec/changes/add-build-leases/tasks.md). The project uses [OpenSpec](https://github.com/Fission-AI/OpenSpec).
+
+## License
+
+[MIT](LICENSE)
