@@ -1,13 +1,20 @@
 //! The LaunchAgent that reaps every 15 minutes.
 
-use crate::store::{self, write_atomic};
+use crate::{
+    clock, duration, run, scan,
+    store::{self, write_atomic},
+    text,
+};
 use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
 
+const LAST_RUN: &str = "last-run.json";
+const MAX_LOG: u64 = 1_000_000;
 const LABEL: &str = "io.github.chasebank87.sublet";
 
 pub fn plist_path() -> Result<PathBuf> {
@@ -85,8 +92,10 @@ pub fn install(store_root: &Path) -> Result<()> {
         "the service uses ~/.sublet, so unset SUBLET_HOME first"
     );
     let program = env::current_exe()?;
+    let real = program.canonicalize()?;
+    let spaces = crate::space::load(store_root)?;
     ensure!(
-        !program.canonicalize()?.starts_with(store_root),
+        !real.starts_with(store_root) && !spaces.iter().any(|s| real.starts_with(&s.path)),
         "sublet is running from a leased folder; install it elsewhere first"
     );
     let program = program
@@ -123,16 +132,150 @@ pub fn uninstall() -> Result<()> {
     Ok(())
 }
 
+/// Whether launchd started this process.
+pub fn is_scheduled_run() -> bool {
+    env::var_os("XPC_SERVICE_NAME").is_some_and(|name| name == LABEL)
+}
+
+/// Starts a new log when it is large, keeping the last one. launchd opens the
+/// log before each run, so this run still writes to the old file.
+pub fn rotate_log(store_root: &Path) {
+    let log = store_root.join("reap.log");
+    if fs::symlink_metadata(&log).is_ok_and(|meta| meta.is_file() && meta.len() > MAX_LOG) {
+        let _ = fs::rename(&log, store_root.join("reap.log.1"));
+    }
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct LastRun {
+    finished: u64,
+    ok: bool,
+    deleted: usize,
+    /// Why merges could not be checked.
+    unchecked: Option<String>,
+    /// Storage spaces that could not be used.
+    #[serde(default)]
+    unavailable: Vec<String>,
+}
+
+pub fn record_run(
+    store_root: &Path,
+    ok: bool,
+    deleted: usize,
+    unchecked: Option<String>,
+    unavailable: Vec<String>,
+) {
+    let run = LastRun {
+        finished: scan::now(),
+        ok,
+        deleted,
+        unchecked,
+        unavailable,
+    };
+    let saved = serde_json::to_vec(&run)
+        .map_err(Into::into)
+        .and_then(|text| write_atomic(&store_root.join(LAST_RUN), &text, 0o600));
+    if let Err(e) = saved {
+        warn!("sublet: {e:#}");
+    }
+}
+
+/// The program the LaunchAgent runs.
+fn installed_program(plist: &Path) -> Option<PathBuf> {
+    let output = Command::new("/usr/bin/plutil")
+        .args(["-extract", "ProgramArguments.0", "raw", "-o", "-"])
+        .arg(plist)
+        .output()
+        .ok()?;
+    let text = String::from_utf8(output.stdout).ok()?;
+    output
+        .status
+        .success()
+        .then(|| PathBuf::from(text.trim_end_matches('\n')))
+}
+
+/// The last exit code, from text whose format Apple does not promise.
+fn last_exit(text: &str) -> Option<i32> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("last exit code = "))
+        .and_then(|value| value.split([':', ' ']).next()?.parse().ok())
+}
+
+/// The signal that ended the last run, if one did.
+fn last_signal(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("last terminating signal = "))
+        .filter(|signal| !signal.starts_with('0'))
+}
+
 pub fn status() -> Result<()> {
+    let printed = launchctl(&["print", &format!("{}/{LABEL}", domain())])?;
+    let loaded = printed.status.success();
     say!(
         "{}",
-        match (is_installed(), is_loaded()?) {
-            (true, true) => "Installed and running every 15 minutes.",
+        match (is_installed(), loaded) {
+            (true, true) => "Installed. It runs every 15 minutes.",
             (true, false) => "Installed but not loaded. Run `sublet service install` again.",
             (false, true) => "Loaded, but its file is missing. Run `sublet service install` again.",
             (false, false) => "Not installed.",
         }
     );
+    let unicode = text::unicode();
+    if is_installed() {
+        match installed_program(&plist_path()?) {
+            Some(program) if !run::is_program(&program) => say!(
+                "Problem: {} cannot be run. Run `sublet service install` again.",
+                text::clean(&program.display().to_string(), unicode)
+            ),
+            Some(_) => {}
+            None => say!("Problem: its file cannot be read. Run `sublet service install` again."),
+        }
+    }
+    let root = store::home()?.join(".sublet");
+    if loaded {
+        let text = String::from_utf8_lossy(&printed.stdout);
+        if let Some(code) = last_exit(&text).filter(|code| *code != 0) {
+            say!("Problem: the last run ended with code {code}.");
+        }
+        if let Some(signal) = last_signal(&text) {
+            say!(
+                "Problem: the last run was stopped by {}.",
+                text::clean(signal, unicode)
+            );
+        }
+    }
+    let last = fs::read(root.join(LAST_RUN))
+        .ok()
+        .and_then(|text| serde_json::from_slice::<LastRun>(&text).ok());
+    if let Some(run) = last {
+        say!(
+            "Last finished run: {} ({} ago), {}, {} deleted.",
+            clock::format(run.finished),
+            duration::format(scan::now().saturating_sub(run.finished)),
+            if run.ok {
+                "no problems"
+            } else {
+                "with problems"
+            },
+            run.deleted
+        );
+        if let Some(why) = run.unchecked {
+            say!(
+                "It could not check for merges: {}",
+                text::clean(&why, unicode)
+            );
+        }
+        for why in run.unavailable {
+            say!("It skipped folders: {}", text::clean(&why, unicode));
+        }
+    } else if loaded {
+        say!("No finished run is recorded yet.");
+    }
+    if crate::setup::is_outdated() {
+        say!("{}", crate::setup::OUTDATED);
+    }
+    let log = root.join("reap.log").display().to_string();
+    say!("Log: {}", text::clean(&log, unicode));
     Ok(())
 }
 
@@ -158,5 +301,52 @@ mod tests {
             String::from_utf8_lossy(&program.stdout).trim(),
             "/a & b/<sublet>"
         );
+    }
+
+    #[test]
+    fn reads_the_program_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.plist");
+        assert_eq!(installed_program(&file), None);
+        fs::write(&file, plist("/a & b/<sublet>", "/l")).unwrap();
+        assert_eq!(installed_program(&file), Some("/a & b/<sublet>".into()));
+        for (text, code) in [
+            ("\tlast exit code = 1\n", Some(1)),
+            ("\tlast exit code = 78: EX_CONFIG\n", Some(78)),
+            ("\tlast exit code = (never exited)\n", None),
+            ("something else", None),
+        ] {
+            assert_eq!(last_exit(text), code, "{text}");
+        }
+    }
+
+    #[test]
+    fn reads_the_signal() {
+        let text = "\tlast terminating signal = Killed: 9\n";
+        assert_eq!(last_signal(text), Some("Killed: 9"));
+        assert_eq!(last_signal("\tlast exit code = 0\n"), None);
+    }
+
+    #[test]
+    fn large_logs_are_rotated_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("reap.log");
+        fs::write(&log, "small").unwrap();
+        rotate_log(dir.path());
+        assert!(log.exists());
+        fs::write(dir.path().join("reap.log.1"), "older").unwrap();
+        fs::write(&log, vec![b'x'; MAX_LOG as usize + 1]).unwrap();
+        rotate_log(dir.path());
+        assert!(!log.exists());
+        assert!(fs::metadata(dir.path().join("reap.log.1")).unwrap().len() > MAX_LOG);
+    }
+
+    #[test]
+    fn runs_are_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        record_run(dir.path(), true, 2, Some("why".into()), Vec::new());
+        let text = fs::read(dir.path().join(LAST_RUN)).unwrap();
+        let run: LastRun = serde_json::from_slice(&text).unwrap();
+        assert!(run.ok && run.deleted == 2 && run.unchecked.as_deref() == Some("why"));
     }
 }

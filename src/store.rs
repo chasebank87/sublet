@@ -1,25 +1,38 @@
 //! Lease records and folders.
 
 use crate::{
-    duration, procs,
+    agent, duration,
+    merge::{self, Answer, Binding, Ended, GitHub},
+    procs, run,
     scan::{self, FUTURE_SLACK, Scan},
+    space::{self, Space},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{HashMap, HashSet},
     env,
-    fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError},
+    fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
 };
 
 const VERSION: u32 = 1;
+/// How long a folder stays unused after its branch was merged.
+const QUIET: u64 = 3600;
+/// Measuring one folder on another disk, which may stop responding.
+const SCAN_LIMIT: Duration = Duration::from_secs(60);
+/// Deleting one folder on another disk in one cleanup.
+const REMOVE_LIMIT: Duration = Duration::from_secs(600);
+/// The lifespan of a lease that ends after a merge.
+pub const MERGE_DEFAULT: u64 = 30 * 86_400;
 const MARKER: &str = "CACHEDIR.TAG";
-const MARKER_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by sublet.\n";
+pub const MARKER_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by sublet.\n";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +43,39 @@ pub struct Lease {
     pub name: String,
     pub idle: u64,
     pub last_lease: u64,
+    /// The last agent known to lease the folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    /// Present when a merge also ends the lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge: Option<Merge>,
+    /// The ID of the storage space that has the folder, if not the sublet folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<String>,
+    /// The lease moved to another space, or was released while its space was
+    /// not available. Only this folder of it is left there.
+    #[serde(skip)]
+    left: bool,
+}
+
+/// Settings of a lease that ends after a merge.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Merge {
+    /// The lifespan to go back to, unless the user chose the present one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+    /// Missing while no branch can be tracked, such as during a rebase.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Binding>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, clap::ValueEnum)]
+pub enum Until {
+    /// After a merge, or the idle lifespan if that comes first
+    Merge,
+    /// After the idle lifespan
+    Idle,
 }
 
 impl Lease {
@@ -47,17 +93,178 @@ impl Lease {
         self.leased_at(now).max(scan.newest)
     }
 
+    /// The merge that ends this lease, once confirmed.
+    pub fn ended(&self) -> Option<&Ended> {
+        self.merge.as_ref()?.binding.as_ref()?.ended.as_ref()
+    }
+
+    /// When the folder becomes due if it is not used again.
+    pub fn due_at(&self, last_used: u64) -> u64 {
+        let idle = last_used.saturating_add(self.idle);
+        match self.ended() {
+            Some(ended) => idle.min(last_used.max(ended.at).saturating_add(QUIET)),
+            None => idle,
+        }
+    }
+
     pub fn is_due(&self, last_used: u64, now: u64) -> bool {
-        now.saturating_sub(last_used) > self.idle
+        now > self.due_at(last_used)
+    }
+
+    fn reason(&self, last_used: u64, now: u64) -> Reason {
+        match self.ended() {
+            Some(ended) if now.saturating_sub(last_used) <= self.idle => Reason::Merged(ended.pull),
+            _ => Reason::Idle,
+        }
+    }
+
+    /// The project's folder name and the lease name. Not safe to print.
+    pub fn label(&self) -> String {
+        let project = self.project.file_name().unwrap_or(self.project.as_os_str());
+        format!("{} / {}", project.to_string_lossy(), self.name)
+    }
+
+    /// How a merge affects this lease, if it does. Not safe to print.
+    pub fn merge_note(&self) -> Option<String> {
+        Some(match &self.merge.as_ref()?.binding {
+            None => "merge, but no branch is tracked".into(),
+            Some(b) => match &b.ended {
+                Some(e) => format!(
+                    "{} was merged in {}#{}; deleted 1h after last use",
+                    b.branch, b.repo, e.pull
+                ),
+                None => format!("merge of {} in {}", b.branch, b.repo),
+            },
+        })
+    }
+
+    /// Whether the project's folder is known to be gone.
+    pub fn is_orphan(&self) -> bool {
+        matches!(fs::symlink_metadata(&self.project), Err(e) if e.kind() == io::ErrorKind::NotFound)
+    }
+}
+
+/// Why a folder was deleted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reason {
+    Idle,
+    /// The pull request's number.
+    Merged(u64),
+}
+
+impl Reason {
+    pub fn label(self) -> String {
+        match self {
+            Self::Idle => "idle".into(),
+            Self::Merged(pull) => format!("merged in #{pull}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Deleted {
+    pub path: PathBuf,
+    pub lease: Lease,
+    pub bytes: u64,
+    pub reason: Reason,
+}
+
+/// Identifies one folder, so that a later folder at the same path is not
+/// mistaken for it. `None` when the folder is missing.
+pub type Folder = Option<(u64, u64, i64, i64)>;
+
+fn folder_of(meta: &Metadata) -> Folder {
+    use std::os::macos::fs::MetadataExt as _;
+    Some((
+        meta.dev(),
+        meta.ino(),
+        meta.st_birthtime(),
+        meta.st_birthtime_nsec(),
+    ))
+}
+
+/// What releasing a lease did.
+#[derive(Debug, PartialEq)]
+pub enum Released {
+    Deleted(u64),
+    /// Only the record existed.
+    Forgotten,
+    /// The folder is in the trash, but not all of it could be removed.
+    Trashed(String),
+    /// The folder's space is not available now.
+    Later(String),
+}
+
+impl Released {
+    pub fn describe(&self, id: &str) -> String {
+        match self {
+            Self::Deleted(bytes) => format!("Released {id} ({})", crate::text::bytes(*bytes)),
+            Self::Forgotten => format!("Released {id}. Its folder was already gone"),
+            Self::Later(why) => {
+                format!("Released {id}. Cleanup will delete its folder later, because {why}")
+            }
+            Self::Trashed(why) => format!(
+                "Released {id}, but some files remain in the trash. Cleanup will try again. {why}"
+            ),
+        }
     }
 }
 
 /// What a reap did, or would do, with one folder.
 #[derive(Debug, PartialEq)]
 pub enum Outcome {
-    Deleted { path: PathBuf, bytes: u64 },
-    WouldDelete { path: PathBuf, bytes: u64 },
-    Kept { what: String, reason: String },
+    Deleted(Deleted),
+    WouldDelete(Deleted),
+    /// The folder was already gone, so only its record was removed.
+    Forgotten {
+        lease: Lease,
+        path: PathBuf,
+    },
+    WouldForget {
+        lease: Lease,
+        path: PathBuf,
+    },
+    /// The folder is in the trash, but not all of it could be removed.
+    Trashed {
+        deleted: Deleted,
+        reason: String,
+    },
+    /// Left in the trash earlier, and removed now.
+    Emptied {
+        path: PathBuf,
+    },
+    /// Could not be checked or deleted.
+    Kept {
+        what: String,
+        reason: String,
+    },
+    /// Is due, but must stay for now.
+    Busy {
+        what: String,
+        reason: String,
+    },
+    /// Is not due. Reported only on request.
+    Fresh {
+        what: String,
+        reason: String,
+    },
+    /// A merge was confirmed, so the lease ends soon.
+    Merged {
+        lease: Lease,
+        dry_run: bool,
+    },
+    /// GitHub could not be asked.
+    Unchecked(String),
+    /// A storage space cannot be used now, so its folders stay.
+    Unavailable(String),
+}
+
+/// A lease as shown to a person, with the folder it had then.
+#[derive(Clone)]
+pub struct Shown {
+    pub lease: Lease,
+    pub folder: Folder,
+    pub orphan: bool,
 }
 
 /// Records that could not be read, with the reason.
@@ -68,16 +275,58 @@ pub struct Store {
     /// Moves the clock forward in tests, because change times cannot be set.
     #[cfg(test)]
     skew: std::sync::atomic::AtomicU64,
+    /// Replaces the free space that a disk must have.
+    #[cfg(test)]
+    reserve: std::sync::atomic::AtomicU64,
 }
 
 impl Store {
     /// The store at `SUBLET_HOME`, or `~/.sublet`.
     pub fn open() -> Result<Self> {
-        let root = match env::var_os("SUBLET_HOME").filter(|v| !v.is_empty()) {
+        let root = Self::configured()?;
+        Self::at(&root).map_err(|e| explain_denied(e, &root))
+    }
+
+    fn configured() -> Result<PathBuf> {
+        Ok(match env::var_os("SUBLET_HOME").filter(|v| !v.is_empty()) {
             Some(root) => PathBuf::from(root),
             None => home()?.join(".sublet"),
-        };
-        Self::at(&root)
+        })
+    }
+
+    /// Opens the store only if it exists, so that looking creates nothing.
+    pub fn open_existing() -> Result<Option<Self>> {
+        let root = Self::configured()?;
+        if !Self::is_present(&root)? {
+            return Ok(None);
+        }
+        Self::open().map(Some)
+    }
+
+    /// Whether a store exists. Another kind of folder is an error.
+    fn is_present(root: &Path) -> Result<bool> {
+        ensure!(
+            root.is_absolute(),
+            "the sublet folder must be an absolute path"
+        );
+        match fs::read_dir(root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("read {}", root.display())),
+            Ok(entries) => {
+                let is_ours =
+                    || fs::read_to_string(root.join(MARKER)).is_ok_and(|text| text == MARKER_TEXT);
+                for entry in entries {
+                    let name = entry?.file_name();
+                    // Checked again, because another process may create it now.
+                    ensure!(
+                        is_before_marker(&name.to_string_lossy()) || is_ours(),
+                        "{} exists and is not a sublet folder",
+                        root.display()
+                    );
+                }
+                Ok(is_ours())
+            }
+        }
     }
 
     /// Opens a store, creating it when the folder is missing or empty. Any
@@ -102,9 +351,7 @@ impl Store {
                     break;
                 }
                 ensure!(
-                    name == MARKER
-                        || name == ".DS_Store"
-                        || name.to_string_lossy().starts_with(".new-"),
+                    is_before_marker(&name.to_string_lossy()),
                     "{} exists and is not a sublet folder",
                     root.display()
                 );
@@ -119,17 +366,24 @@ impl Store {
                 .stderr(Stdio::null())
                 .spawn();
         }
-        fs::set_permissions(&root, Permissions::from_mode(0o700))?;
+        // An agent's sandbox may forbid this even when it would change nothing.
+        if fs::metadata(&root)?.permissions().mode() & 0o7777 != 0o700 {
+            fs::set_permissions(&root, Permissions::from_mode(0o700))
+                .with_context(|| format!("make {} private", root.display()))?;
+        }
         let spotlight = root.join(".metadata_never_index");
         if !spotlight.exists() {
-            fs::write(spotlight, "")?;
+            write_atomic(&spotlight, b"", 0o600)
+                .with_context(|| format!("write {}", spotlight.display()))?;
         }
         let store = Self {
             root,
             #[cfg(test)]
             skew: 0.into(),
+            #[cfg(test)]
+            reserve: 0.into(),
         };
-        for dir in [store.leases(), store.records(), store.trash()] {
+        for dir in [store.leases(), store.records(), store.left(), store.trash()] {
             make_dir(&dir)?;
         }
         Ok(store)
@@ -157,12 +411,183 @@ impl Store {
         self.root.join("records")
     }
 
+    /// Records of folders that their lease no longer uses.
+    fn left(&self) -> PathBuf {
+        self.root.join("left")
+    }
+
     fn trash(&self) -> PathBuf {
         self.root.join("trash")
     }
 
-    pub fn path(&self, lease: &Lease) -> PathBuf {
-        self.leases().join(&lease.id)
+    #[cfg(not(test))]
+    fn reserve(&self) -> u64 {
+        space::RESERVE
+    }
+
+    #[cfg(test)]
+    fn reserve(&self) -> u64 {
+        self.reserve.load(Ordering::Relaxed)
+    }
+
+    pub fn spaces(&self) -> Result<Vec<Space>> {
+        space::load(&self.root)
+    }
+
+    /// The space that has the lease's folder, or `None` for the sublet folder.
+    pub fn space(&self, lease: &Lease) -> Result<Option<Space>> {
+        let Some(id) = &lease.space else {
+            return Ok(None);
+        };
+        self.spaces()?
+            .into_iter()
+            .find(|space| space.id == *id)
+            .map(Some)
+            .with_context(|| format!("the storage space of {} is not known", lease.id))
+    }
+
+    /// The folder of leased folders that has this lease.
+    pub fn leases_of(&self, lease: &Lease) -> Result<PathBuf> {
+        Ok(match self.space(lease)? {
+            Some(space) => space.leases(),
+            None => self.leases(),
+        })
+    }
+
+    fn trash_of(&self, lease: &Lease) -> Result<PathBuf> {
+        Ok(match self.space(lease)? {
+            Some(space) => space.trash(),
+            None => self.trash(),
+        })
+    }
+
+    pub fn path(&self, lease: &Lease) -> Result<PathBuf> {
+        Ok(self.leases_of(lease)?.join(&lease.id))
+    }
+
+    /// Fails unless the lease's disk is there. Without this, a disconnected
+    /// disk looks like a deleted folder.
+    pub fn verify(&self, lease: &Lease) -> Result<()> {
+        match self.space(lease)? {
+            Some(space) => space.check(),
+            None => Ok(()),
+        }
+    }
+
+    fn record(&self, lease: &Lease) -> PathBuf {
+        match (&lease.space, lease.left) {
+            (Some(space), true) => self.left().join(format!("{space}-{}.json", lease.id)),
+            _ => self.records().join(format!("{}.json", lease.id)),
+        }
+    }
+
+    /// What the leased folders on a space use.
+    pub fn used(&self, space: &Space, now: u64) -> Result<u64> {
+        let (mut leases, _) = self.list()?;
+        leases.extend(self.list_left()?.0);
+        let mut bytes: u64 = 0;
+        for lease in leases {
+            if lease.space.as_deref() == Some(&space.id) {
+                bytes = bytes.saturating_add(self.scan(&lease, now)?.bytes);
+            }
+        }
+        // What could not be removed still takes up space.
+        let trash = space.trash();
+        let trash = run::limited(SCAN_LIMIT, move || scan::scan(&trash, now))?;
+        Ok(bytes.saturating_add(trash.bytes))
+    }
+
+    /// Where a folder goes: the first space that is available and not full, or
+    /// the sublet folder. `current` is where the folder is now, and the reason
+    /// is why it cannot stay.
+    fn pick(&self, current: Option<&Option<String>>) -> Result<(Option<String>, Option<String>)> {
+        let spaces = self.spaces()?;
+        let mut reason = None;
+        if let Some(current) = current {
+            let Some(id) = current else {
+                return Ok((None, None));
+            };
+            let space = spaces
+                .iter()
+                .find(|space| space.id == *id)
+                .context("the storage space of this lease is not known")?;
+            let ready = space.check_writable().and_then(|()| {
+                ensure!(
+                    space.free()? >= self.reserve(),
+                    "storage space {} is almost full",
+                    space.name
+                );
+                Ok(())
+            });
+            match ready {
+                Ok(()) => return Ok((Some(id.clone()), None)),
+                Err(e) => reason = Some(format!("{e:#}")),
+            }
+        }
+        for space in &spaces {
+            if reason.is_some() && current.is_some_and(|id| id.as_deref() == Some(&space.id)) {
+                continue;
+            }
+            let has_room = || -> Result<bool> {
+                space.check_writable()?;
+                Ok(space.free()? >= self.reserve()
+                    && match space.limit {
+                        Some(limit) => self.used(space, self.now())? < limit,
+                        None => true,
+                    })
+            };
+            // One that cannot be measured is treated as full.
+            if has_room().unwrap_or(false) {
+                return Ok((Some(space.id.clone()), reason));
+            }
+        }
+        // Moving to a disk that is just as full would only lose the files.
+        if let Some(Some(id)) = current
+            && space::free(&self.root)? < self.reserve()
+            && spaces
+                .iter()
+                .any(|space| space.id == *id && space.check_writable().is_ok())
+        {
+            return Ok((Some(id.clone()), None));
+        }
+        Ok((None, reason))
+    }
+
+    /// Drops the records of a space's folders. The caller holds the lock.
+    pub fn forget_space(&self, id: &str, forget: bool) -> Result<usize> {
+        let (mut leases, bad) = self.list()?;
+        let (left, bad_left) = self.list_left()?;
+        ensure!(
+            bad.is_empty() && bad_left.is_empty(),
+            "some records cannot be read, so it is not known which space they use"
+        );
+        let here = |lease: &Lease| lease.space.as_deref() == Some(id);
+        leases.retain(here);
+        let waiting = left.iter().filter(|lease| here(lease)).count();
+        ensure!(
+            forget || leases.is_empty(),
+            "it has leases; release them first, or use --forget to leave the folders there"
+        );
+        ensure!(
+            forget || waiting == 0,
+            "it has old folders that cleanup will delete after an hour without use; try again \
+             then, or use --forget to leave them there"
+        );
+        for lease in &leases {
+            fs::remove_file(self.record(lease))?;
+        }
+        // Also those that a lease made invisible.
+        for entry in fs::read_dir(self.left())? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{id}-"))
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(leases.len() + waiting)
     }
 
     fn lock_file(&self, name: &str) -> Result<File> {
@@ -173,62 +598,332 @@ impl Store {
             .mode(0o600)
             .open(self.root.join(name))
             .with_context(|| format!("open {name}"))
+            .map_err(|e| explain_denied(e, &self.root))
     }
 
     /// The lock that orders leasing and deletion. Dropping it unlocks.
-    fn lock(&self) -> Result<File> {
+    pub fn lock(&self) -> Result<File> {
         let file = self.lock_file("lock")?;
         file.lock()?;
         Ok(file)
     }
 
+    /// The project that contains `cwd`, and the name of the lease that contains
+    /// it, if any. Inside a leased folder, that is the lease's own project,
+    /// except inside a repository that was cloned there.
+    fn project(&self, cwd: &Path) -> Result<(PathBuf, Option<String>)> {
+        let cwd = cwd.canonicalize().context("read the current folder")?;
+        let spaces = self.spaces()?;
+        let root = [&self.root]
+            .into_iter()
+            .chain(spaces.iter().map(|space| &space.path))
+            .find(|root| cwd.starts_with(root));
+        let Some(root) = root else {
+            return Ok((project_root(&cwd)?, None));
+        };
+        let leases = root.join("leases");
+        let inside = cwd.strip_prefix(&leases).ok();
+        let id = inside
+            .and_then(|path| path.iter().next())
+            .and_then(|id| id.to_str())
+            .context("this folder belongs to sublet itself")?;
+        if let Some(clone) = git_root(&cwd).filter(|dir| dir.starts_with(leases.join(id))) {
+            return Ok((clone.to_path_buf(), None));
+        }
+        let lease = self.load(id)?;
+        Ok((lease.project, Some(lease.name)))
+    }
+
+    /// The ID for a name in the project that contains `cwd`.
+    pub fn find(&self, cwd: &Path, name: &str) -> Result<String> {
+        let (project, _) = self.project(cwd)?;
+        let id = make_id(&project, name);
+        match self.load(&id) {
+            Err(e) if is_missing(&e) => {
+                bail!("no lease named {name:?} for {}", project.display())
+            }
+            result => result.map(|_| id),
+        }
+    }
+
     /// Leases a folder for the project that contains `cwd`.
-    pub fn lease(&self, cwd: &Path, name: &str, idle: Option<u64>) -> Result<(Lease, PathBuf)> {
+    #[cfg(test)]
+    pub fn lease(
+        &self,
+        cwd: &Path,
+        name: Option<&str>,
+        idle: Option<u64>,
+        until: Option<Until>,
+    ) -> Result<(Lease, PathBuf)> {
+        let leased = self.lease_as(cwd, name, idle, until, None)?;
+        Ok((leased.lease, leased.path))
+    }
+
+    /// Leases a folder.
+    pub fn lease_as(
+        &self,
+        cwd: &Path,
+        name: Option<&str>,
+        idle: Option<u64>,
+        until: Option<Until>,
+        agent: Option<String>,
+    ) -> Result<Leased> {
+        let (project, inside) = self.project(cwd)?;
+        let name = name.or(inside.as_deref()).unwrap_or("default");
         ensure!(
             (1..=64).contains(&name.chars().count()) && !name.chars().any(char::is_control),
             "a name must have 1 to 64 characters and no control characters"
         );
-        let project = project_root(cwd)?;
         ensure!(
             project.to_str().is_some(),
             "the project path is not valid UTF-8"
         );
         let id = make_id(&project, name);
-        let _lock = self.lock()?;
-        let now = self.now();
-        let existing = match self.load(&id) {
-            Ok(lease) => Some(lease),
-            Err(e) if is_missing(&e) => None,
-            Err(e) => return Err(e),
+        // Read the branch before taking the lock, which others wait for.
+        let mut wanted = match until {
+            Some(until) => until == Until::Merge,
+            None => self.load(&id).is_ok_and(|lease| lease.merge.is_some()),
         };
+        let mut tries = 0;
+        let (_lock, existing, bound, (space, moved)) = loop {
+            let bound = wanted.then(|| merge::bind(&project, self.now()));
+            // Looking at disks can be slow too.
+            let before = self.load(&id).ok().map(|lease| lease.space);
+            let picked = self.pick(before.as_ref())?;
+            let lock = self.lock()?;
+            let existing = match self.load(&id) {
+                Ok(lease) => Some(lease),
+                Err(e) if is_missing(&e) => None,
+                Err(e) => return Err(e),
+            };
+            let is_merge = match until {
+                Some(until) => until == Until::Merge,
+                None => existing.as_ref().is_some_and(|lease| lease.merge.is_some()),
+            };
+            // Another call turned merges on meanwhile.
+            if is_merge && bound.is_none() {
+                wanted = true;
+                continue;
+            }
+            // Another call leased or moved it, or removed the space.
+            let known = match &picked.0 {
+                Some(id) => self.spaces()?.iter().any(|space| space.id == *id),
+                None => true,
+            };
+            if existing.as_ref().map(|lease| lease.space.clone()) != before || !known {
+                continue;
+            }
+            // The disk went away meanwhile, so choose again.
+            if tries < 3
+                && let Some(id) = &picked.0
+                && let Some(space) = self.spaces()?.iter().find(|space| space.id == *id)
+                && space.check().is_err()
+            {
+                tries += 1;
+                continue;
+            }
+            break (lock, existing, bound.filter(|_| is_merge), picked);
+        };
+        let was_merge = existing.as_ref().is_some_and(|lease| lease.merge.is_some());
+        let mut note = None;
+        let merge = match bound {
+            None => None,
+            Some(Ok(mut binding)) => {
+                let old = existing
+                    .as_ref()
+                    .and_then(|l| l.merge.as_ref()?.binding.as_ref());
+                if let Some(old) = old.filter(|old| old.same_branch(&binding)) {
+                    binding.since = old.since;
+                }
+                if let Some(old) = old {
+                    // The clock can repeat itself.
+                    binding.stamp = binding.stamp.max(old.stamp.saturating_add(1));
+                }
+                Some(Some(binding))
+            }
+            Some(Err(e)) => {
+                note = Some(format!("{e:#}"));
+                // A lease that tracks merges goes on to, once it can again.
+                was_merge.then_some(None)
+            }
+        };
+        let kept = existing.as_ref().map(|lease| lease.idle);
+        let old_before = existing.as_ref().and_then(|l| l.merge.as_ref()?.before);
+        let current = kept.unwrap_or(duration::DEFAULT);
+        // A merge lease has a longer default, which ends with it.
+        let (idle, before) = match (idle, was_merge, merge.is_some()) {
+            (Some(idle), _, _) => (idle, None),
+            (None, false, true) => (current.max(MERGE_DEFAULT), Some(current)),
+            (None, true, true) => (current, old_before),
+            (None, true, false) => (old_before.unwrap_or(current), None),
+            (None, false, false) => (current, None),
+        };
+        let merge = merge.map(|binding| Merge { before, binding });
         let lease = Lease {
             version: VERSION,
             id,
             project,
             name: name.into(),
-            idle: idle
-                .or(existing.map(|lease| lease.idle))
-                .unwrap_or(duration::DEFAULT),
-            last_lease: now,
+            idle,
+            last_lease: self.now(),
+            agent: agent.or(existing.as_ref().and_then(|lease| lease.agent.clone())),
+            merge,
+            space,
+            left: false,
         };
-        let path = self.path(&lease);
-        self.save(&lease)?;
-        make_dir(&path)?;
-        Ok((lease, path))
+        self.verify(&lease)?;
+        let path = self.path(&lease)?;
+        // This folder may have been left there earlier.
+        let left = Lease {
+            left: true,
+            ..lease.clone()
+        };
+        let left = self.record(&left).exists() && lease.space.is_some();
+        let is_here = existing
+            .as_ref()
+            .is_some_and(|old| old.space == lease.space);
+        let known = left || is_here;
+        let has_files = left && self.folder(&lease)?.is_some();
+        let target = path.clone();
+        let prepare = move || {
+            make_dir(&target)?;
+            // Without a record, sublet cannot know who made a folder. An empty
+            // one can be left by an interrupted call and has nothing to lose.
+            ensure!(
+                known || fs::read_dir(&target)?.next().is_none(),
+                "{} has files but no lease record; move it away or use another --name",
+                target.display()
+            );
+            Ok(())
+        };
+        match lease.space {
+            Some(_) => run::limited(space::LIMIT, prepare)?,
+            None => prepare()?,
+        }
+        let moving = existing.as_ref().filter(|old| old.space != lease.space);
+        if let Some(old) = moving {
+            // First, so that a crash cannot lose track of the old folder.
+            self.save(&self.leave(old))?;
+        }
+        if !known {
+            if let Err(e) = self.save(&lease) {
+                // Only succeeds when the folder is still empty.
+                let remove = move || Ok(fs::remove_dir(path)?);
+                let _ = run::limited(space::LIMIT, remove);
+                return Err(e);
+            }
+        } else {
+            self.save(&lease)?;
+        }
+        if left {
+            // The folder is in use again. If this fails, the record is ignored.
+            let _ = fs::remove_file(self.record(&Lease {
+                left: true,
+                ..lease.clone()
+            }));
+        }
+        Ok(Leased {
+            lease,
+            path,
+            untracked: note,
+            moved,
+            taken_back: has_files && !is_here,
+        })
     }
 
-    pub fn set_idle(&self, id: &str, idle: u64) -> Result<()> {
+    /// The record for a folder that its lease stops using now.
+    fn leave(&self, lease: &Lease) -> Lease {
+        Lease {
+            left: true,
+            idle: QUIET,
+            last_lease: self.now(),
+            merge: None,
+            ..lease.clone()
+        }
+    }
+
+    /// Changes a lifespan if the lease still has the folder that was shown.
+    pub fn set_idle(&self, id: &str, shown: Folder, idle: u64) -> Result<()> {
         ensure!(duration::is_valid(idle), "invalid lifespan");
         let _lock = self.lock()?;
         let mut lease = self.load(id)?;
+        self.expect(&lease, shown)?;
         lease.idle = idle;
+        if let Some(merge) = &mut lease.merge {
+            merge.before = None;
+        }
         lease.last_lease = self.now();
         self.save(&lease)
     }
 
+    pub fn folder(&self, lease: &Lease) -> Result<Folder> {
+        let path = self.path(lease)?;
+        let meta = match lease.space {
+            Some(_) => run::limited(space::LIMIT, move || Ok(fs::symlink_metadata(path)))?,
+            None => fs::symlink_metadata(path),
+        };
+        match meta {
+            Ok(meta) => Ok(folder_of(&meta)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.verify(lease)?;
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Refuses to act on a folder that replaced the one shown.
+    fn expect(&self, lease: &Lease, shown: Folder) -> Result<()> {
+        ensure!(
+            self.folder(lease)? == shown,
+            "{} was replaced meanwhile; look again",
+            lease.id
+        );
+        Ok(())
+    }
+
+    /// Every lease with what a person needs to recognize it.
+    pub fn show(&self) -> Result<(Vec<Shown>, BadRecords)> {
+        let mut away: HashSet<_> = self
+            .spaces()?
+            .into_iter()
+            .filter(|space| space.check().is_err())
+            .map(|space| Some(space.id))
+            .collect();
+        // The lock keeps a record and its folder together.
+        let (found, bad) = {
+            let _lock = self.lock()?;
+            let (leases, bad) = self.list()?;
+            let mut found = Vec::new();
+            for lease in leases {
+                let folder = match away.contains(&lease.space) {
+                    true => None,
+                    false => self.folder(&lease).unwrap_or_else(|_| {
+                        // Wait for each disk only once.
+                        if self.verify(&lease).is_err() {
+                            away.insert(lease.space.clone());
+                        }
+                        None
+                    }),
+                };
+                found.push((folder, lease));
+            }
+            (found, bad)
+        };
+        let shown = found.into_iter().map(|(folder, lease)| Shown {
+            folder,
+            orphan: lease.is_orphan(),
+            lease,
+        });
+        Ok((shown.collect(), bad))
+    }
+
     fn save(&self, lease: &Lease) -> Result<()> {
-        let path = self.records().join(format!("{}.json", lease.id));
-        write_atomic(&path, &serde_json::to_vec_pretty(lease)?, 0o600)
+        write_atomic(
+            &self.record(lease),
+            &serde_json::to_vec_pretty(lease)?,
+            0o600,
+        )
     }
 
     /// Reads a record and checks that it describes exactly this ID.
@@ -236,13 +931,59 @@ impl Store {
         ensure!(is_id(id), "{id:?} is not a lease ID");
         let path = self.records().join(format!("{id}.json"));
         let text = fs::read(&path).with_context(|| format!("no lease {id}"))?;
+        Self::parse(id, &text)
+    }
+
+    /// Reads the record of a folder that was left on a space. One whose folder
+    /// its lease uses again counts as missing.
+    fn load_left(&self, space: &str, id: &str) -> Result<Lease> {
+        ensure!(is_id(id) && is_id(space), "{id:?} is not a lease ID");
+        let path = self.left().join(format!("{space}-{id}.json"));
+        let text = fs::read(&path).with_context(|| format!("no folder {id} was left"))?;
+        let mut lease = Self::parse(id, &text)?;
+        ensure!(
+            lease.space.as_deref() == Some(space) && lease.merge.is_none(),
+            "the record for {id} is not valid"
+        );
+        match self.load(id) {
+            Ok(current) if current.space == lease.space => {
+                return Err(io::Error::from(io::ErrorKind::NotFound).into());
+            }
+            Ok(_) => {}
+            Err(e) if is_missing(&e) => {}
+            Err(e) => return Err(e),
+        }
+        lease.left = true;
+        Ok(lease)
+    }
+
+    fn reload(&self, lease: &Lease) -> Result<Lease> {
+        match &lease.space {
+            Some(space) if lease.left => self.load_left(space, &lease.id),
+            _ => self.load(&lease.id),
+        }
+    }
+
+    fn parse(id: &str, text: &[u8]) -> Result<Lease> {
         let lease: Lease =
-            serde_json::from_slice(&text).with_context(|| format!("unreadable record for {id}"))?;
+            serde_json::from_slice(text).with_context(|| format!("unreadable record for {id}"))?;
         ensure!(
             lease.version == VERSION
                 && lease.id == id
                 && make_id(&lease.project, &lease.name) == id
-                && duration::is_valid(lease.idle),
+                && duration::is_valid(lease.idle)
+                && lease.agent.as_deref().is_none_or(agent::is_valid)
+                && lease.space.as_deref().is_none_or(is_id)
+                && lease
+                    .merge
+                    .as_ref()
+                    .and_then(|merge| merge.binding.as_ref())
+                    .is_none_or(Binding::is_valid)
+                && lease
+                    .merge
+                    .as_ref()
+                    .and_then(|merge| merge.before)
+                    .is_none_or(duration::is_valid),
             "the record for {id} is not valid"
         );
         Ok(lease)
@@ -250,14 +991,29 @@ impl Store {
 
     /// Every lease, with unreadable records reported separately.
     pub fn list(&self) -> Result<(Vec<Lease>, BadRecords)> {
+        Self::list_in(&self.records(), |id| self.load(id))
+    }
+
+    /// Every folder that its lease no longer uses.
+    fn list_left(&self) -> Result<(Vec<Lease>, BadRecords)> {
+        Self::list_in(&self.left(), |name| {
+            let (space, id) = name.split_at_checked(16).unwrap_or_default();
+            self.load_left(space, id.strip_prefix('-').unwrap_or_default())
+        })
+    }
+
+    fn list_in(
+        dir: &Path,
+        load: impl Fn(&str) -> Result<Lease>,
+    ) -> Result<(Vec<Lease>, BadRecords)> {
         let (mut leases, mut bad) = (Vec::new(), Vec::new());
-        for entry in fs::read_dir(self.records())? {
+        for entry in fs::read_dir(dir)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if name.starts_with(".new-") || name == ".DS_Store" {
                 continue;
             }
             let loaded = match name.strip_suffix(".json") {
-                Some(id) => self.load(id),
+                Some(id) => load(id),
                 None => Err(anyhow!("not a lease record")),
             };
             match loaded {
@@ -272,32 +1028,74 @@ impl Store {
 
     /// Scans a lease's folder. A missing folder is empty.
     pub fn scan(&self, lease: &Lease, now: u64) -> Result<Scan> {
-        let path = self.path(lease);
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Scan::default()),
+        let path = self.path(lease)?;
+        match self.folder(lease) {
+            Ok(None) => Ok(Scan::default()),
+            Err(e) => Err(e),
+            _ if lease.space.is_some() => {
+                self.verify(lease)?;
+                run::limited(SCAN_LIMIT, move || scan::scan(&path, now))
+                    .with_context(|| format!("measure {}", lease.id))
+            }
             _ => scan::scan(&path, now),
         }
     }
 
-    /// Deletes one lease now. Returns the bytes freed.
-    pub fn release(&self, id: &str) -> Result<u64> {
-        let (bytes, trashed) = {
-            let _lock = self.lock()?;
-            let lease = self.load(id)?;
-            let scan = self.scan(&lease, self.now())?;
-            if let Some(process) = procs::in_use(&self.leases())?.get(id) {
-                bail!("{id} is in use by {process}");
-            }
-            (scan.bytes, self.discard(&lease)?)
-        };
-        if let Some(trashed) = trashed {
-            remove(&trashed)?;
-        }
-        Ok(bytes)
+    /// Deletes one lease now.
+    pub fn release(&self, id: &str) -> Result<Released> {
+        self.release_if(id, |_, _| Ok(()))
     }
 
-    /// Deletes idle folders. `report` receives each outcome as it happens.
-    pub fn reap(&self, dry_run: bool, mut report: impl FnMut(Outcome)) -> Result<()> {
+    /// Deletes one lease if it still has the folder that was shown.
+    pub fn release_shown(&self, id: &str, shown: Folder) -> Result<Released> {
+        self.release_if(id, |lease, is_away| match is_away {
+            // Which folder it has cannot be seen.
+            true => bail!("its storage space is not available; use `sublet release`"),
+            false => self.expect(lease, shown),
+        })
+    }
+
+    fn release_if(&self, id: &str, check: impl Fn(&Lease, bool) -> Result<()>) -> Result<Released> {
+        let (bytes, trashed, space) = {
+            let _lock = self.lock()?;
+            let lease = self.load(id)?;
+            if let Some(space) = self.space(&lease)?
+                && let Err(e) = space.check()
+            {
+                check(&lease, true)?;
+                self.save(&self.leave(&lease))?;
+                fs::remove_file(self.record(&lease))?;
+                return Ok(Released::Later(format!("{e:#}")));
+            }
+            let folder = self.folder(&lease)?;
+            check(&lease, false)?;
+            let scan = self.scan(&lease, self.now())?;
+            if let Some(process) = procs::in_use(&self.leases_of(&lease)?)?.get(id) {
+                bail!("{id} is in use by {process}");
+            }
+            (
+                scan.bytes,
+                self.discard(&lease, folder)?,
+                self.space(&lease)?,
+            )
+        };
+        Ok(match trashed {
+            None => Released::Forgotten,
+            Some(trashed) => match remove_on(space.as_ref(), &trashed) {
+                Ok(()) => Released::Deleted(bytes),
+                Err(e) => Released::Trashed(format!("{e:#}")),
+            },
+        })
+    }
+
+    /// Deletes idle folders, and folders whose branch was merged. `report`
+    /// receives each outcome as it happens.
+    pub fn reap(
+        &self,
+        dry_run: bool,
+        github: &mut GitHub,
+        mut report: impl FnMut(Outcome),
+    ) -> Result<()> {
         let _one_reap = if dry_run {
             None
         } else {
@@ -308,112 +1106,444 @@ impl Store {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         };
-        if !dry_run {
-            for entry in fs::read_dir(self.trash())? {
-                let path = entry?.path();
-                if let Err(e) = remove(&path) {
-                    report(kept(path.display(), &e));
+        // The sublet folder is finished before other disks are touched.
+        for on_spaces in [false, true] {
+            self.reap_part(on_spaces, dry_run, github, &mut report)?;
+        }
+        if let Some(reason) = &github.stopped {
+            report(Outcome::Unchecked(reason.clone()));
+        }
+        Ok(())
+    }
+
+    fn reap_part(
+        &self,
+        on_spaces: bool,
+        dry_run: bool,
+        github: &mut GitHub,
+        mut report: &mut impl FnMut(Outcome),
+    ) -> Result<()> {
+        let mut away = HashSet::new();
+        let mut ready = Vec::new();
+        let spaces = match on_spaces {
+            true => self.spaces()?,
+            false => Vec::new(),
+        };
+        for space in spaces {
+            match space.check() {
+                Ok(()) => ready.push(space),
+                Err(e) => {
+                    report(Outcome::Unavailable(format!("{e:#}")));
+                    away.insert(space.id);
                 }
             }
         }
-        let (leases, bad) = self.list()?;
-        for (name, error) in bad {
+        if !dry_run && !on_spaces {
+            empty(None, &self.trash(), &mut report)?;
+        }
+        let (mut leases, mut bad) = self.list()?;
+        let (left, bad_left) = self.list_left()?;
+        leases.extend(left);
+        bad.extend(bad_left);
+        for (name, error) in bad.into_iter().filter(|_| !on_spaces) {
             report(kept(name, &error));
         }
-        for name in self.unrecorded()? {
-            report(kept(name, &anyhow!("it has no lease record")));
+        leases.retain(|lease| lease.space.is_some() == on_spaces);
+        let local = (!on_spaces).then_some(None);
+        for space in local.into_iter().chain(ready.iter().map(Some)) {
+            match self.unrecorded(space) {
+                Ok(names) => {
+                    for name in names {
+                        report(kept(name, &anyhow!("it has no lease record")));
+                    }
+                }
+                Err(e) => {
+                    away.extend(space.filter(|s| s.check().is_err()).map(|s| s.id.clone()));
+                    let dir = space.map_or_else(|| self.leases(), Space::leases);
+                    report(kept(dir.display(), &e));
+                }
+            }
+        }
+        let (gone, leases): (Vec<_>, Vec<_>) = leases
+            .into_iter()
+            .partition(|lease| lease.space.as_ref().is_some_and(|id| away.contains(id)));
+        for lease in gone {
+            report(Outcome::Fresh {
+                what: lease.id,
+                reason: "its storage space is not available".into(),
+            });
         }
         // Skip most folders before taking the lock that `lease` waits for.
         let mut due = Vec::new();
-        for lease in leases {
-            match self.due(&lease) {
-                Ok(Some(_)) => due.push(lease),
-                Ok(None) => {}
-                Err(e) => report(kept(&lease.id, &e)),
-            }
-        }
-        if due.is_empty() {
-            return Ok(());
-        }
-        let busy = procs::in_use(&self.leases())?;
-        for lease in due {
-            if let Some(process) = busy.get(&lease.id) {
-                report(kept(&lease.id, &anyhow!("in use by {process}")));
+        for mut lease in leases {
+            if lease.space.as_ref().is_some_and(|id| away.contains(id)) {
+                report(Outcome::Fresh {
+                    what: lease.id,
+                    reason: "its storage space is not available".into(),
+                });
                 continue;
             }
-            match self.reap_one(&lease.id, dry_run) {
+            let checked = self.check_merge(&mut lease, dry_run, github, &mut report);
+            let due_now = checked.and_then(|note| Ok((note, self.due(&lease, true)?)));
+            match due_now {
+                // Every deletion after a merge needs an answer from this run.
+                Ok((Some(reason), Due::Yes(found))) if found.reason != Reason::Idle => {
+                    report(Outcome::Busy {
+                        what: lease.id,
+                        reason,
+                    });
+                }
+                Ok((_, Due::Yes(_))) => due.push(lease),
+                Ok((_, Due::Blocked(reason))) => report(Outcome::Busy {
+                    what: lease.id,
+                    reason,
+                }),
+                Ok((note, Due::No(left))) => {
+                    let mut reason = format!("{} left", duration::format(left));
+                    if let Some(note) = note.or_else(|| lease.merge_note()) {
+                        reason = format!("{reason}; {note}");
+                    }
+                    report(Outcome::Fresh {
+                        what: lease.id,
+                        reason,
+                    });
+                }
+                Err(e) => {
+                    // Wait for a disk only once. A folder that took too long to
+                    // measure does not mean that the disk is away.
+                    if let Ok(Some(space)) = self.space(&lease)
+                        && space.check().is_err()
+                    {
+                        away.insert(space.id);
+                    }
+                    report(kept(&lease.id, &e));
+                }
+            }
+        }
+        let mut checked: HashMap<Option<String>, Result<procs::InUse, String>> = HashMap::new();
+        for lease in due {
+            if lease.space.as_ref().is_some_and(|id| away.contains(id)) {
+                report(Outcome::Fresh {
+                    what: lease.id,
+                    reason: "its storage space is not available".into(),
+                });
+                continue;
+            }
+            if !checked.contains_key(&lease.space) {
+                let busy = self.leases_of(&lease).and_then(|dir| procs::in_use(&dir));
+                let busy = match busy {
+                    // Other disks may still be fine.
+                    Err(e) => {
+                        if self.verify(&lease).is_err() {
+                            away.extend(lease.space.clone());
+                        }
+                        Err(format!("{e:#}"))
+                    }
+                    Ok(busy) => Ok(busy),
+                };
+                checked.insert(lease.space.clone(), busy);
+            }
+            let busy = match checked.get(&lease.space) {
+                Some(Ok(busy)) => busy,
+                Some(Err(e)) => {
+                    report(kept(&lease.id, &anyhow!("{e}")));
+                    continue;
+                }
+                None => continue,
+            };
+            if let Some(process) = busy.get(&lease.id) {
+                report(Outcome::Busy {
+                    what: lease.id,
+                    reason: format!("in use by {process}"),
+                });
+                continue;
+            }
+            let result = self.reap_one(&lease, dry_run);
+            if matches!(&result, Err(_) | Ok(Some(Outcome::Trashed { .. })))
+                && let Ok(Some(space)) = self.space(&lease)
+                && space.check().is_err()
+            {
+                away.insert(space.id);
+            }
+            match result {
                 Ok(Some(outcome)) => report(outcome),
                 Ok(None) => {}
-                Err(e) if is_missing(&e) => {}
                 Err(e) => report(kept(&lease.id, &e)),
+            }
+        }
+        // Last, because a disk that stops responding must not delay the rest.
+        ready.retain(|space| !away.contains(&space.id));
+        for space in ready.iter().filter(|_| !dry_run) {
+            if let Err(e) = empty(Some(space), &space.trash(), &mut report) {
+                report(kept(space.trash().display(), &e));
             }
         }
         Ok(())
     }
 
+    /// Asks whether a lease's branch was merged, and records the answer unless
+    /// this is a dry run. Returns why it does not count as merged.
+    fn check_merge(
+        &self,
+        lease: &mut Lease,
+        dry_run: bool,
+        github: &mut GitHub,
+        report: &mut impl FnMut(Outcome),
+    ) -> Result<Option<String>> {
+        let Some(binding) = lease.merge.as_ref().and_then(|m| m.binding.clone()) else {
+            return Ok(None);
+        };
+        let mut found = binding.clone();
+        // Failures leave only the idle lifespan, so they are not errors.
+        match merge::latest(&binding) {
+            Err(e) => return Ok(Some(format!("{e:#}"))),
+            Ok(tip) => found.tip = tip,
+        }
+        let note = match github.ask(&binding, &found.tip) {
+            Answer::Merged { pull } => {
+                // Newer commits restart the quiet hour.
+                let at = match &binding.ended {
+                    Some(ended) if found.tip == binding.tip => ended.at,
+                    _ => self.now(),
+                };
+                found.ended = Some(Ended { at, pull });
+                None
+            }
+            Answer::NotMerged(why) => {
+                found.ended = None;
+                Some(why)
+            }
+            Answer::Unknown(why) => {
+                if found.tip != binding.tip {
+                    found.ended = None;
+                }
+                if github.stopped.is_none() {
+                    report(Outcome::Unchecked(why.clone()));
+                }
+                Some(why)
+            }
+        };
+        if found == binding {
+            return Ok(note);
+        }
+        let ended = found.ended.is_some() && binding.ended.is_none();
+        let merge = Merge {
+            before: lease.merge.as_ref().and_then(|merge| merge.before),
+            binding: Some(found),
+        };
+        if !dry_run {
+            let _lock = self.lock()?;
+            let mut latest = match self.load(&lease.id) {
+                Err(e) if is_missing(&e) => return Ok(None),
+                result => result?,
+            };
+            // A lease call meanwhile started over.
+            if latest.merge != lease.merge {
+                *lease = latest;
+                return Ok(None);
+            }
+            latest.merge = Some(merge.clone());
+            self.save(&latest)?;
+        }
+        lease.merge = Some(merge);
+        if ended {
+            report(Outcome::Merged {
+                lease: lease.clone(),
+                dry_run,
+            });
+        }
+        Ok(note)
+    }
+
     /// Entries among the leased folders that no record describes.
-    fn unrecorded(&self) -> Result<Vec<String>> {
-        let _lock = self.lock()?;
+    fn unrecorded(&self, space: Option<&Space>) -> Result<Vec<String>> {
+        let dir = match space {
+            Some(space) => space.leases(),
+            None => self.leases(),
+        };
+        let list = {
+            let dir = dir.clone();
+            move || -> Result<Vec<String>> {
+                fs::read_dir(dir)?
+                    .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+                    .collect()
+            }
+        };
+        // Only a folder that is there before and after the records are read is
+        // unknown, so the lock need not be held while a disk is read.
+        let found = run::limited(space::LIMIT, list.clone())?;
+        let lock = self.lock()?;
         let mut names = Vec::new();
-        for entry in fs::read_dir(self.leases())? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if name != ".DS_Store" && !self.records().join(format!("{name}.json")).exists() {
+        for name in found {
+            if name == ".DS_Store" || name.starts_with(space::PROBE) {
+                continue;
+            }
+            let main = self.records().join(format!("{name}.json")).exists();
+            let id = space.map(|space| &space.id);
+            // A record that cannot be read is reported already.
+            let here = main && self.load(&name).map_or(true, |l| l.space.as_ref() == id)
+                || id.is_some_and(|id| self.left().join(format!("{id}-{name}.json")).exists());
+            if !here {
                 names.push(name);
             }
         }
-        Ok(names)
+        drop(lock);
+        if !names.is_empty() {
+            let after: HashSet<_> = run::limited(space::LIMIT, list)?.into_iter().collect();
+            names.retain(|name| after.contains(name));
+        }
+        let full = |name| dir.join(name).display().to_string();
+        Ok(names.into_iter().map(full).collect())
     }
 
-    /// The folder's scan when the lease is due.
-    fn due(&self, lease: &Lease) -> Result<Option<Scan>> {
+    /// Whether the lease is due, with the folder's scan.
+    /// `check_branch` also looks for newer work after a merge.
+    fn due(&self, lease: &Lease, check_branch: bool) -> Result<Due> {
+        self.verify(lease)?;
         let now = self.now();
-        if !lease.is_due(lease.leased_at(now), now) {
-            return Ok(None);
+        let left = |last_used| lease.due_at(last_used).saturating_sub(now);
+        let leased_at = lease.leased_at(now);
+        if !lease.is_due(leased_at, now) {
+            return Ok(Due::No(left(leased_at)));
         }
         let scan = self.scan(lease, now)?;
-        Ok(lease
-            .is_due(lease.last_used(&scan, now), now)
-            .then_some(scan))
+        let last_used = lease.last_used(&scan, now);
+        if !lease.is_due(last_used, now) {
+            return Ok(Due::No(left(last_used)));
+        }
+        let reason = lease.reason(last_used, now);
+        if check_branch && reason != Reason::Idle {
+            let binding = lease.merge.as_ref().and_then(|m| m.binding.as_ref());
+            let blocked = match binding {
+                Some(binding) => merge::blocked(binding, &lease.project),
+                None => Some("no branch is tracked".into()),
+            };
+            if let Some(why) = blocked {
+                return Ok(Due::Blocked(why));
+            }
+        }
+        Ok(Due::Yes(Found {
+            bytes: scan.bytes,
+            reason,
+            folder: self.folder(lease)?,
+        }))
     }
 
-    fn reap_one(&self, id: &str, dry_run: bool) -> Result<Option<Outcome>> {
-        let (path, bytes, trashed) = {
-            let _lock = self.lock()?;
-            let lease = self.load(id)?;
-            let Some(scan) = self.due(&lease)? else {
-                return Ok(None);
-            };
-            if let Some(process) = procs::in_use(&self.leases())?.get(id) {
-                bail!("in use by {process}");
-            }
-            // The process check takes a second, so look for new activity again.
-            if self.due(&lease)?.is_none() {
-                return Ok(None);
-            }
-            let path = self.path(&lease);
-            if dry_run {
-                return Ok(Some(Outcome::WouldDelete {
-                    path,
-                    bytes: scan.bytes,
+    /// Deletes a lease that was found due as `checked`.
+    fn reap_one(&self, checked: &Lease, dry_run: bool) -> Result<Option<Outcome>> {
+        let id = &checked.id;
+        let lock = self.lock()?;
+        let latest = match self.reload(checked) {
+            Err(e) if is_missing(&e) => return Ok(None),
+            result => result?,
+        };
+        // A lease call meanwhile started over. A dry run did not record the
+        // merge it found.
+        let stamp = |lease: &Lease| Some(lease.merge.as_ref()?.binding.as_ref()?.stamp);
+        let unmerged = |lease: &Lease| Lease {
+            merge: None,
+            ..lease.clone()
+        };
+        let same = latest == *checked
+            || (dry_run
+                && unmerged(&latest) == unmerged(checked)
+                && stamp(&latest) == stamp(checked));
+        if !same {
+            return Ok(None);
+        }
+        let lease = checked.clone();
+        // Others wait for the lock, so Git runs only in the last check.
+        let Due::Yes(first) = self.due(&lease, false)? else {
+            return Ok(None);
+        };
+        if let Some(process) = procs::in_use(&self.leases_of(&lease)?)?.get(id) {
+            return Ok(Some(Outcome::Busy {
+                what: id.clone(),
+                reason: format!("in use by {process}"),
+            }));
+        }
+        // The process check takes a second, so look for new activity again.
+        let found = match self.due(&lease, true)? {
+            Due::Yes(found) => found,
+            Due::No(_) => return Ok(None),
+            Due::Blocked(reason) => {
+                return Ok(Some(Outcome::Busy {
+                    what: id.clone(),
+                    reason,
                 }));
             }
-            (path, scan.bytes, self.discard(&lease)?)
         };
-        if let Some(trashed) = trashed {
-            remove(&trashed)?;
+        if found.folder != first.folder {
+            return Ok(None);
         }
-        Ok(Some(Outcome::Deleted { path, bytes }))
+        let path = self.path(&lease)?;
+        let deleted = |lease| Deleted {
+            path: path.clone(),
+            lease,
+            bytes: found.bytes,
+            reason: found.reason,
+        };
+        if dry_run {
+            return Ok(Some(match found.folder {
+                Some(_) => Outcome::WouldDelete(deleted(lease)),
+                None => Outcome::WouldForget { lease, path },
+            }));
+        }
+        let space = self.space(&lease)?;
+        let trashed = self.discard(&lease, found.folder)?;
+        drop(lock);
+        Ok(Some(match trashed {
+            None => Outcome::Forgotten { lease, path },
+            Some(trashed) => match remove_on(space.as_ref(), &trashed) {
+                Ok(()) => Outcome::Deleted(deleted(lease)),
+                Err(e) => Outcome::Trashed {
+                    deleted: Deleted {
+                        // Unknown until the rest is gone.
+                        bytes: 0,
+                        ..deleted(lease)
+                    },
+                    reason: format!("{e:#}"),
+                },
+            },
+        }))
     }
 
     /// Moves a checked folder to the trash and removes its record. The caller
     /// holds the lock.
-    fn discard(&self, lease: &Lease) -> Result<Option<PathBuf>> {
-        let path = self.path(lease);
-        let trashed = match fs::symlink_metadata(&path) {
+    fn discard(&self, lease: &Lease, checked: Folder) -> Result<Option<PathBuf>> {
+        let path = self.path(lease)?;
+        let trash = self.trash_of(lease)?;
+        let target = path.clone();
+        let found = match lease.space {
+            Some(_) => run::limited(space::LIMIT, move || Ok(fs::symlink_metadata(target)))?,
+            None => fs::symlink_metadata(target),
+        };
+        let trashed = match found {
             Ok(meta) => {
                 ensure!(meta.is_dir(), "{} is not a folder", path.display());
+                ensure!(
+                    folder_of(&meta) == checked,
+                    "{} was replaced meanwhile; look again",
+                    lease.id
+                );
                 // No longer than the ID, so paths inside do not grow too long.
-                let target = self.trash().join(format!("{:016x}", unique_number()));
+                let mut number = unique_number();
+                let dir = trash.clone();
+                let mut free = move || loop {
+                    let target = dir.join(format!("{number:016x}"));
+                    match fs::symlink_metadata(&target) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(target),
+                        Err(e) => return Err(e.into()),
+                    }
+                    number = number.wrapping_add(1);
+                };
+                let target = match lease.space {
+                    Some(_) => run::limited(space::LIMIT, free)?,
+                    None => free()?,
+                };
+                // Process checks take a while, and the disk may be another now.
+                self.verify(lease)?;
                 let mut moved = fs::rename(&path, &target);
                 if matches!(&moved, Err(e) if e.kind() == io::ErrorKind::PermissionDenied) {
                     // macOS cannot move a folder that its owner cannot write.
@@ -425,14 +1555,102 @@ impl Store {
                     }
                 }
                 moved.with_context(|| format!("move {}", path.display()))?;
+                if lease.space.is_some() {
+                    // A disk that is pulled out must not bring the folder back
+                    // after its record is gone.
+                    run::limited(SCAN_LIMIT, move || {
+                        Ok(rustix::fs::fcntl_fullfsync(File::open(&trash)?)?)
+                    })
+                    .context("flush the disk")?;
+                }
                 Some(target)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.verify(lease)?;
+                None
+            }
             Err(e) => return Err(e.into()),
         };
-        fs::remove_file(self.records().join(format!("{}.json", lease.id)))?;
+        fs::remove_file(self.record(lease))?;
+        // One that the lease made invisible describes the same folder.
+        if let (Some(_), false) = (&lease.space, lease.left) {
+            let _ = fs::remove_file(self.record(&Lease {
+                left: true,
+                ..lease.clone()
+            }));
+        }
         Ok(trashed)
     }
+}
+
+/// A leased folder.
+pub struct Leased {
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub lease: Lease,
+    pub path: PathBuf,
+    /// Why a merge cannot be tracked, if asked to.
+    pub untracked: Option<String>,
+    /// Why the folder had to start over in another place.
+    pub moved: Option<String>,
+    /// The folder was waiting to be deleted, and still has its files.
+    pub taken_back: bool,
+}
+
+/// Removes what earlier cleanups left in the trash.
+fn empty(space: Option<&Space>, trash: &Path, report: &mut impl FnMut(Outcome)) -> Result<()> {
+    let dir = trash.to_path_buf();
+    let list = move || -> Result<Vec<PathBuf>> {
+        fs::read_dir(dir)?.map(|entry| Ok(entry?.path())).collect()
+    };
+    let paths = match space {
+        Some(space) => {
+            space.check()?;
+            run::limited(space::LIMIT, list)?
+        }
+        None => list()?,
+    };
+    for path in paths {
+        match remove_on(space, &path) {
+            Ok(()) => report(Outcome::Emptied { path }),
+            // The rest would have to wait as long.
+            Err(e) if is_stalled(&e) => return Err(e),
+            Err(e) => report(kept(path.display(), &e)),
+        }
+    }
+    Ok(())
+}
+
+/// What a check of one lease found.
+enum Due {
+    /// Seconds left.
+    No(u64),
+    Blocked(String),
+    Yes(Found),
+}
+
+struct Found {
+    bytes: u64,
+    reason: Reason,
+    folder: Folder,
+}
+
+/// Whether a new store may already have this file.
+fn is_before_marker(name: &str) -> bool {
+    name == ".DS_Store" || name.starts_with(".new-")
+}
+
+/// Adds advice when an agent's sandbox seems to forbid writing.
+fn explain_denied(error: anyhow::Error, root: &Path) -> anyhow::Error {
+    let denied = error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::PermissionDenied);
+    if !denied {
+        return error;
+    }
+    error.context(format!(
+        "cannot write {}; if an agent's sandbox blocks it, allow that folder there",
+        root.display()
+    ))
 }
 
 fn kept(what: impl ToString, reason: &anyhow::Error) -> Outcome {
@@ -457,11 +1675,14 @@ pub fn home() -> Result<PathBuf> {
 /// The nearest folder with a Git marker, or the folder itself.
 pub fn project_root(cwd: &Path) -> Result<PathBuf> {
     let cwd = cwd.canonicalize().context("read the current folder")?;
-    let root = cwd.ancestors().find(|dir| {
+    Ok(git_root(&cwd).unwrap_or(&cwd).to_path_buf())
+}
+
+fn git_root(cwd: &Path) -> Option<&Path> {
+    cwd.ancestors().find(|dir| {
         let git = dir.join(".git");
         git.is_file() || git.join("HEAD").exists()
-    });
-    Ok(root.unwrap_or(&cwd).to_path_buf())
+    })
 }
 
 /// Allows removing deeply nested folders, which opens one file per level.
@@ -511,7 +1732,7 @@ fn is_id(id: &str) -> bool {
 }
 
 /// Creates a private folder. An existing one must be a real folder.
-fn make_dir(path: &Path) -> Result<()> {
+pub fn make_dir(path: &Path) -> Result<()> {
     match DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -523,15 +1744,15 @@ fn make_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The time in nanoseconds. The lock keeps callers from sharing one.
-fn unique_number() -> u64 {
+/// The time in nanoseconds.
+pub fn unique_number() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos() as u64
 }
 
-fn unique(prefix: &str) -> String {
+pub fn unique(prefix: &str) -> String {
     static COUNT: AtomicU32 = AtomicU32::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -562,18 +1783,78 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
     result.with_context(|| format!("write {}", path.display()))
 }
 
+fn is_stalled(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains(run::STALLED)
+}
+
+/// Removes a trashed folder. A disk that goes away meanwhile is an error,
+/// because its files look deleted.
+fn remove_on(space: Option<&Space>, path: &Path) -> Result<()> {
+    let Some(space) = space else {
+        return remove(path);
+    };
+    space.check()?;
+    let path = path.to_path_buf();
+    run::limited(REMOVE_LIMIT, move || remove(&path))?;
+    space.check()
+}
+
+/// Fails if anything in a folder is on another device. Folders that cannot be
+/// read are skipped, because nothing in them can be removed either.
+fn stays_on(path: &Path, device: u64) -> Result<()> {
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        ensure!(
+            meta.dev() == device,
+            "{} is on another disk",
+            path.display()
+        );
+        if meta.is_dir() {
+            let entries = fs::read_dir(&path).into_iter().flatten().flatten();
+            pending.extend(entries.map(|entry| entry.path()));
+        }
+    }
+    Ok(())
+}
+
+/// The device of a trash folder, unless another disk is mounted on it.
+fn trash_device(trash: &Path) -> Result<u64> {
+    let device = fs::metadata(trash)?.dev();
+    let home = trash.parent().context("no parent folder")?;
+    ensure!(
+        fs::metadata(home)?.dev() == device,
+        "{} is on another disk",
+        trash.display()
+    );
+    Ok(device)
+}
+
 /// Removes a trashed folder, making read-only folders writable if needed.
 fn remove(path: &Path) -> Result<()> {
-    let attempt = || match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-        Err(e) => Err(e),
+    let meta = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => result.with_context(|| format!("read {}", path.display()))?,
+    };
+    let parent = path.parent().context("no parent folder")?;
+    let device = trash_device(parent)?;
+    // Another disk can be mounted on or in the folder too.
+    stays_on(path, device)?;
+    let attempt = || match meta.is_dir() {
+        true => fs::remove_dir_all(path),
+        false => fs::remove_file(path),
     };
     let mut result = attempt();
     if matches!(&result, Err(e) if e.kind() != io::ErrorKind::NotFound) {
         change_owned(path, &["/usr/bin/chflags", "-h", "0"]);
-        unlock(path);
+        unlock(path, device);
+        // This can look into folders that could not be read before.
+        stays_on(path, device)?;
         change_owned(path, &["/bin/chmod", "-h", "-N"]);
+        // An access list can keep a folder from being read as well.
+        stays_on(path, device)?;
         result = attempt();
     }
     match result {
@@ -589,7 +1870,7 @@ fn remove(path: &Path) -> Result<()> {
 /// reach outside it.
 fn change_owned(path: &Path, command: &[&str]) {
     let _ = Command::new("/usr/bin/find")
-        .arg("-P")
+        .args(["-P", "-x"])
         .arg(path)
         .args([
             "(", "-type", "d", "-o", "(", "!", "-type", "l", "-links", "1", ")", ")", "-exec",
@@ -603,16 +1884,16 @@ fn change_owned(path: &Path, command: &[&str]) {
 }
 
 /// Makes folders writable. `remove_dir_all` opens one file per level.
-fn unlock(path: &Path) {
+fn unlock(path: &Path, device: u64) {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
-    if !meta.is_dir() {
+    if !meta.is_dir() || meta.dev() != device {
         return;
     }
     let _ = fs::set_permissions(path, Permissions::from_mode(0o700));
     for entry in fs::read_dir(path).into_iter().flatten().flatten() {
-        unlock(&entry.path());
+        unlock(&entry.path(), device);
     }
 }
 
@@ -650,7 +1931,12 @@ mod tests {
     impl Fixture {
         fn lease(&self, project: &str) -> (Lease, PathBuf) {
             self.store
-                .lease(&self.base.join(project), "default", Some(172_800))
+                .lease(
+                    &self.base.join(project),
+                    Some("default"),
+                    Some(172_800),
+                    None,
+                )
                 .unwrap()
         }
 
@@ -662,8 +1948,25 @@ mod tests {
         }
 
         fn reap(&self) -> Vec<Outcome> {
+            self.reap_with(&mut GitHub::with(None))
+        }
+
+        fn reap_with(&self, github: &mut GitHub) -> Vec<Outcome> {
             let mut outcomes = Vec::new();
-            self.store.reap(false, |o| outcomes.push(o)).unwrap();
+            // A program that another test is starting holds the lock a moment.
+            for _ in 0..50 {
+                let result = self.store.reap(false, github, |o| outcomes.push(o));
+                match result {
+                    Err(e) if e.to_string().contains("another reap") => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    result => {
+                        result.unwrap();
+                        break;
+                    }
+                }
+            }
+            outcomes.retain(|o| !matches!(o, Outcome::Fresh { .. } | Outcome::Emptied { .. }));
             outcomes
         }
     }
@@ -676,7 +1979,10 @@ mod tests {
         assert_eq!(f.lease("one/src").1, path);
         assert!(path.join("keep").exists());
         assert_ne!(f.lease("two").1, path);
-        let named = f.store.lease(&f.base.join("one"), "db", None).unwrap();
+        let named = f
+            .store
+            .lease(&f.base.join("one"), Some("db"), None, None)
+            .unwrap();
         assert_ne!(named.1, path);
         assert_eq!(named.0.idle, duration::DEFAULT);
     }
@@ -687,11 +1993,19 @@ mod tests {
         let cwd = f.base.join("one");
         f.lease("one");
         assert_eq!(
-            f.store.lease(&cwd, "default", None).unwrap().0.idle,
+            f.store
+                .lease(&cwd, Some("default"), None, None)
+                .unwrap()
+                .0
+                .idle,
             172_800
         );
         assert_eq!(
-            f.store.lease(&cwd, "default", Some(3600)).unwrap().0.idle,
+            f.store
+                .lease(&cwd, Some("default"), Some(3600), None)
+                .unwrap()
+                .0
+                .idle,
             3600
         );
     }
@@ -719,7 +2033,7 @@ mod tests {
                 let (store, cwd, barrier) = (f.store.clone(), f.base.join("one"), barrier.clone());
                 std::thread::spawn(move || {
                     barrier.wait();
-                    store.lease(&cwd, "default", None).unwrap().1
+                    store.lease(&cwd, Some("default"), None, None).unwrap().1
                 })
             })
             .collect();
@@ -732,7 +2046,7 @@ mod tests {
     fn rejects_bad_names() {
         let f = fixture();
         for name in ["", "a\nb", "a\x1bb", &"x".repeat(65)] {
-            assert!(f.store.lease(&f.base, name, None).is_err());
+            assert!(f.store.lease(&f.base, Some(name), None, None).is_err());
         }
     }
 
@@ -740,7 +2054,7 @@ mod tests {
     fn odd_names_stay_inside_the_store() {
         let f = fixture();
         for name in ["../../x", "/", "..", "é", "a/b"] {
-            let (lease, path) = f.store.lease(&f.base, name, None).unwrap();
+            let (lease, path) = f.store.lease(&f.base, Some(name), None, None).unwrap();
             assert_eq!(path.parent().unwrap(), f.store.leases());
             assert!(is_id(&lease.id), "{}", lease.id);
         }
@@ -764,7 +2078,7 @@ mod tests {
         f.age(&idle, 49);
         f.age(&recent, 47);
         let outcomes = f.reap();
-        assert!(matches!(&outcomes[..], [Outcome::Deleted { path, .. }] if *path == idle_path));
+        assert!(matches!(&outcomes[..], [Outcome::Deleted(d)] if d.path == idle_path));
         assert!(!idle_path.exists() && recent_path.exists());
         assert_eq!(f.store.list().unwrap().0.len(), 1);
         assert_eq!(fs::read_dir(f.store.trash()).unwrap().count(), 0);
@@ -797,8 +2111,10 @@ mod tests {
         fs::write(f.store.trash().join("left"), "x").unwrap();
         let record = fs::read(f.store.records().join(format!("{}.json", lease.id))).unwrap();
         let mut outcomes = Vec::new();
-        f.store.reap(true, |o| outcomes.push(o)).unwrap();
-        assert!(matches!(outcomes[..], [Outcome::WouldDelete { .. }]));
+        f.store
+            .reap(true, &mut GitHub::with(None), |o| outcomes.push(o))
+            .unwrap();
+        assert!(matches!(outcomes[..], [Outcome::WouldDelete(_)]));
         assert!(path.exists() && f.store.trash().join("left").exists());
         assert_eq!(
             fs::read(f.store.records().join(format!("{}.json", lease.id))).unwrap(),
@@ -822,7 +2138,7 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(
-            matches!(&outcomes[..], [Outcome::Kept { reason, .. }] if reason.contains("sleep"))
+            matches!(&outcomes[..], [Outcome::Busy { reason, .. }] if reason.contains("sleep"))
         );
         assert!(released.unwrap_err().to_string().contains("in use"));
         assert!(path.exists());
@@ -852,7 +2168,11 @@ mod tests {
             let outcomes = f.reap();
             assert!(outcomes.iter().any(|o| matches!(o, Outcome::Kept { .. })));
             assert!(path.exists() && !good_path.exists());
-            assert!(f.store.lease(&f.base.join("one"), "default", None).is_err());
+            assert!(
+                f.store
+                    .lease(&f.base.join("one"), Some("default"), None, None)
+                    .is_err()
+            );
             f.lease("two");
         }
         assert!(f.base.join("one/src").exists());
@@ -874,7 +2194,11 @@ mod tests {
         f.reap();
         assert!(!path.exists());
         assert!(replaced_path.is_symlink() && outside.join("f").exists());
-        assert!(f.store.lease(&f.base.join("two"), "default", None).is_err());
+        assert!(
+            f.store
+                .lease(&f.base.join("two"), Some("default"), None, None)
+                .is_err()
+        );
         assert!(f.store.release(&replaced.id).is_err());
     }
 
@@ -921,10 +2245,12 @@ mod tests {
             let (store, cwd) = (f.store.clone(), f.base.join("one"));
             let reaper = {
                 let store = f.store.clone();
-                std::thread::spawn(move || store.reap(false, |_| {}).unwrap())
+                std::thread::spawn(move || {
+                    store.reap(false, &mut GitHub::with(None), |_| {}).unwrap()
+                })
             };
             std::thread::sleep(Duration::from_millis(700));
-            let (_, leased) = store.lease(&cwd, "default", None).unwrap();
+            let (_, leased) = store.lease(&cwd, Some("default"), None, None).unwrap();
             fs::write(leased.join("mine"), "x").unwrap();
             reaper.join().unwrap();
             assert!(path.join("mine").exists());
@@ -938,7 +2264,11 @@ mod tests {
         let f = fixture();
         let file = f.store.lock_file("reap.lock").unwrap();
         file.lock().unwrap();
-        assert!(f.store.reap(false, |_| {}).is_err());
+        assert!(
+            f.store
+                .reap(false, &mut GitHub::with(None), |_| {})
+                .is_err()
+        );
     }
 
     #[test]
@@ -980,7 +2310,7 @@ mod tests {
         run("/usr/bin/chflags", &["uchg"]);
         fs::set_permissions(&path, Permissions::from_mode(0o555)).unwrap();
         f.age(&lease, 49);
-        assert!(matches!(&f.reap()[..], [Outcome::Deleted { .. }]));
+        assert!(matches!(&f.reap()[..], [Outcome::Deleted(_)]));
         assert_eq!(fs::read_dir(f.store.trash()).unwrap().count(), 0);
         let (lease, path) = f.lease("two");
         fs::write(path.join("f"), "x").unwrap();
@@ -997,7 +2327,7 @@ mod tests {
     fn reports_folders_without_records() {
         let f = fixture();
         fs::create_dir(f.store.leases().join("orphan")).unwrap();
-        assert!(matches!(&f.reap()[..], [Outcome::Kept { what, .. }] if what == "orphan"));
+        assert!(matches!(&f.reap()[..], [Outcome::Kept { what, .. }] if what.ends_with("/orphan")));
         assert!(f.store.leases().join("orphan").exists());
     }
 
@@ -1039,5 +2369,1441 @@ mod tests {
         raise_file_limit();
         f.store.release(&lease.id).unwrap();
         assert_eq!(fs::read_dir(f.store.trash()).unwrap().count(), 0);
+    }
+
+    fn merged(tip: &str) -> String {
+        merge::tests::pull("MERGED", "\"2100-01-01T00:00:00Z\"", tip)
+    }
+
+    /// A merge lease on branch `feat/x`.
+    fn merge_lease(f: &Fixture) -> (PathBuf, Lease, PathBuf) {
+        let repo = merge::tests::repo(&f.base);
+        let (lease, path) = f
+            .store
+            .lease(&repo, None, None, Some(Until::Merge))
+            .unwrap();
+        (repo, lease, path)
+    }
+
+    fn github(f: &Fixture, list: &str) -> GitHub {
+        GitHub::with(Some(merge::tests::fake_gh(&f.base, list, "{}", "")))
+    }
+
+    fn binding(lease: &Lease) -> &Binding {
+        lease.merge.as_ref().unwrap().binding.as_ref().unwrap()
+    }
+
+    fn skip(f: &Fixture, seconds: u64) {
+        f.store.skew.fetch_add(seconds, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_merge_ends_the_lease_after_a_quiet_hour() {
+        let f = fixture();
+        let (_, lease, path) = merge_lease(&f);
+        assert_eq!(lease.idle, MERGE_DEFAULT);
+        let tip = binding(&lease).tip.clone();
+        skip(&f, 7200);
+        let outcomes = f.reap_with(&mut github(&f, &merged(&tip)));
+        assert!(matches!(
+            &outcomes[..],
+            [Outcome::Merged { dry_run: false, .. }]
+        ));
+        assert!(path.exists());
+        let mut again = github(&f, &merged(&tip));
+        skip(&f, QUIET - 100);
+        assert!(f.reap_with(&mut again).is_empty());
+        skip(&f, 200);
+        // GitHub must confirm it again.
+        let open = merge::tests::pull("OPEN", "null", &tip);
+        let outcomes = f.reap();
+        assert!(
+            outcomes.iter().any(|o| matches!(o, Outcome::Busy { .. })),
+            "{outcomes:?}"
+        );
+        f.reap_with(&mut github(&f, &open));
+        assert!(path.exists() && f.store.load(&lease.id).unwrap().ended().is_none());
+        f.reap_with(&mut github(&f, &merged(&tip)));
+        skip(&f, QUIET + 100);
+        let outcomes = f.reap_with(&mut github(&f, &merged(&tip)));
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)] if d.reason == Reason::Merged(7)),
+            "{outcomes:?}"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_lease_call_after_the_merge_starts_over() {
+        let f = fixture();
+        let (repo, lease, path) = merge_lease(&f);
+        let tip = binding(&lease).tip.clone();
+        f.reap_with(&mut github(&f, &merged(&tip)));
+        skip(&f, QUIET + 100);
+        let (again, _) = f.store.lease(&repo, None, None, None).unwrap();
+        assert!(again.ended().is_none());
+        assert_eq!(binding(&again).since, binding(&lease).since);
+        assert!(matches!(&f.reap()[..], [Outcome::Unchecked(_)]));
+        assert!(path.exists());
+        // It ends again after another quiet hour.
+        f.reap_with(&mut github(&f, &merged(&tip)));
+        skip(&f, QUIET + 100);
+        let outcomes = f.reap_with(&mut github(&f, &merged(&tip)));
+        assert!(matches!(&outcomes[..], [Outcome::Deleted(_)]));
+    }
+
+    #[test]
+    fn only_a_confirmed_merge_shortens_a_lease() {
+        let f = fixture();
+        let (_, lease, path) = merge_lease(&f);
+        let tip = binding(&lease).tip.clone();
+        let other = "0".repeat(40);
+        for list in [
+            "[]".to_string(),
+            "garbage".into(),
+            merge::tests::pull("CLOSED", "null", &tip),
+            merge::tests::pull("OPEN", "null", &tip),
+            merged(&other),
+            merged(&tip).replace("feat/x", "other"),
+        ] {
+            f.reap_with(&mut github(&f, &list));
+            skip(&f, QUIET + 100);
+            f.reap();
+            assert!(path.exists(), "{list}");
+        }
+        skip(&f, MERGE_DEFAULT);
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d), Outcome::Unchecked(_)] if d.reason == Reason::Idle),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn a_renewal_before_the_lock_wins() {
+        let f = fixture();
+        let (lease, path) = f.lease("one");
+        f.age(&lease, 49);
+        let stale = f.store.load(&lease.id).unwrap();
+        f.lease("one");
+        assert_eq!(f.store.reap_one(&stale, false).unwrap(), None);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn stamps_differ_when_the_clock_goes_back() {
+        let f = fixture();
+        let (repo, lease, _) = merge_lease(&f);
+        let mut ahead = lease.clone();
+        let old = u64::MAX - 9;
+        ahead
+            .merge
+            .as_mut()
+            .unwrap()
+            .binding
+            .as_mut()
+            .unwrap()
+            .stamp = old;
+        f.store.save(&ahead).unwrap();
+        let (new, _) = f.store.lease(&repo, None, None, None).unwrap();
+        assert_eq!(binding(&new).stamp, old + 1);
+    }
+
+    #[test]
+    fn a_newer_merged_commit_restarts_the_quiet_hour() {
+        use merge::tests::sh;
+        let f = fixture();
+        let (repo, lease, path) = merge_lease(&f);
+        f.reap_with(&mut github(&f, &merged(&binding(&lease).tip)));
+        skip(&f, QUIET + 100);
+        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let tip = sh(&repo, &["rev-parse", "HEAD"]);
+        f.reap_with(&mut github(&f, &merged(&tip)));
+        assert!(path.exists());
+        skip(&f, QUIET + 100);
+        f.reap_with(&mut github(&f, &merged(&tip)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn newer_work_after_a_merge_keeps_the_folder() {
+        use merge::tests::sh;
+        let f = fixture();
+        let (repo, lease, path) = merge_lease(&f);
+        let tip = binding(&lease).tip.clone();
+        let list = merged(&tip);
+        f.reap_with(&mut github(&f, &list));
+        skip(&f, QUIET + 100);
+        // Another branch is checked out.
+        sh(&repo, &["switch", "-q", "-c", "other"]);
+        assert!(
+            matches!(&f.reap_with(&mut github(&f, &list))[..], [Outcome::Busy { reason, .. }] if reason.contains("other"))
+        );
+        // The branch has a newer commit, so the merge no longer counts.
+        sh(&repo, &["switch", "-q", "feat/x"]);
+        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
+        let outcomes = f.reap_with(&mut github(&f, &list.replace(&tip, &"0".repeat(40))));
+        assert!(!outcomes.iter().any(|o| matches!(o, Outcome::Deleted(_))));
+        assert!(f.store.load(&lease.id).unwrap().ended().is_none());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_deleted_branch_and_worktree_still_count() {
+        use merge::tests::sh;
+        let f = fixture();
+        let repo = merge::tests::repo(&f.base);
+        sh(&repo, &["switch", "-q", "main"]);
+        let tree = f.base.join("tree");
+        sh(
+            &repo,
+            &["worktree", "add", "-q", tree.to_str().unwrap(), "feat/x"],
+        );
+        let (lease, path) = f
+            .store
+            .lease(&tree, None, None, Some(Until::Merge))
+            .unwrap();
+        let tip = binding(&lease).tip.clone();
+        sh(&repo, &["worktree", "remove", tree.to_str().unwrap()]);
+        sh(&repo, &["branch", "-q", "-D", "feat/x"]);
+        f.reap_with(&mut github(&f, &merged(&tip)));
+        skip(&f, QUIET + 100);
+        f.reap_with(&mut github(&f, &merged(&tip)));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn use_after_a_merge_keeps_the_folder() {
+        let f = fixture();
+        let (_, lease, path) = merge_lease(&f);
+        let tip = binding(&lease).tip.clone();
+        f.reap_with(&mut github(&f, &merged(&tip)));
+        skip(&f, QUIET + 100);
+        fs::write(path.join("f"), "x").unwrap();
+        let used = UNIX_EPOCH + Duration::from_secs(f.store.now() - 60);
+        let file = File::options().write(true).open(path.join("f")).unwrap();
+        file.set_times(FileTimes::new().set_modified(used)).unwrap();
+        assert!(f.reap_with(&mut github(&f, &merged(&tip))).is_empty());
+        skip(&f, QUIET);
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(&path)
+            .spawn()
+            .unwrap();
+        let outcomes = f.reap_with(&mut github(&f, &merged(&tip)));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Busy { .. }]),
+            "{outcomes:?}"
+        );
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_merge_dry_run_changes_nothing() {
+        let f = fixture();
+        let (_, lease, _) = merge_lease(&f);
+        let tip = binding(&lease).tip.clone();
+        let mut outcomes = Vec::new();
+        f.store
+            .reap(true, &mut github(&f, &merged(&tip)), |o| outcomes.push(o))
+            .unwrap();
+        assert!(matches!(
+            &outcomes[0],
+            Outcome::Merged { dry_run: true, .. }
+        ));
+        assert_eq!(f.store.load(&lease.id).unwrap(), lease);
+    }
+
+    #[test]
+    fn a_lease_call_during_the_merge_check_wins() {
+        let f = fixture();
+        let (repo, lease, path) = merge_lease(&f);
+        let tip = binding(&lease).tip.clone();
+        skip(&f, 60);
+        let go = f.base.join("go");
+        let script = format!("while [ ! -e '{}' ]; do sleep 0.1; done", go.display());
+        let gh = merge::tests::fake_gh(&f.base, &merged(&tip), "{}", &script);
+        let reaper = {
+            let store = f.store.clone();
+            std::thread::spawn(move || {
+                store
+                    .reap(false, &mut GitHub::with(Some(gh)), |_| {})
+                    .unwrap()
+            })
+        };
+        while !f.base.join("calls").exists() && !reaper.is_finished() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Not blocked by the request, which waits for `go`.
+        f.store.lease(&repo, None, None, None).unwrap();
+        let waiting = !reaper.is_finished();
+        fs::write(go, "").unwrap();
+        assert!(waiting);
+        reaper.join().unwrap();
+        assert!(f.store.load(&lease.id).unwrap().ended().is_none());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn changing_what_ends_a_lease() {
+        use merge::tests::sh;
+        let f = fixture();
+        let repo = merge::tests::repo(&f.base);
+        let lease = |idle, until| f.store.lease(&repo, None, idle, until).unwrap().0;
+        assert_eq!(lease(None, None).idle, duration::DEFAULT);
+        assert_eq!(lease(None, Some(Until::Merge)).idle, MERGE_DEFAULT);
+        assert_eq!(lease(Some(3600), None).idle, 3600);
+        assert!(lease(None, None).merge.is_some());
+        let idle = lease(None, Some(Until::Idle));
+        // A chosen lifespan stays, and the default ends with the merge lease.
+        assert_eq!((idle.idle, idle.merge), (3600, None));
+        assert_eq!(lease(None, Some(Until::Merge)).idle, MERGE_DEFAULT);
+        assert_eq!(lease(None, None).idle, MERGE_DEFAULT);
+        assert_eq!(lease(None, Some(Until::Idle)).idle, 3600);
+        for chosen in [MERGE_DEFAULT, 90 * 86_400] {
+            lease(Some(chosen), Some(Until::Merge));
+            assert_eq!(lease(None, Some(Until::Idle)).idle, chosen);
+        }
+        assert_eq!(lease(Some(3600), Some(Until::Merge)).idle, 3600);
+        // Another branch starts over.
+        let old = lease(None, None);
+        skip(&f, 10);
+        sh(&repo, &["switch", "-q", "-c", "other"]);
+        let new = lease(None, None);
+        assert_eq!(binding(&new).branch, "other");
+        assert!(binding(&new).since > binding(&old).since);
+        // A rebase detaches HEAD, and tracking goes on afterwards.
+        sh(&repo, &["switch", "-q", "--detach"]);
+        let detached = lease(None, None);
+        assert_eq!(
+            (detached.merge, detached.idle),
+            (Some(Merge::default()), 3600)
+        );
+        sh(&repo, &["switch", "-q", "feat/x"]);
+        assert_eq!(binding(&lease(None, None)).branch, "feat/x");
+    }
+
+    #[test]
+    fn untracked_merges_fall_back_to_idle() {
+        let f = fixture();
+        let leased = f
+            .store
+            .lease_as(&f.base, None, None, Some(Until::Merge), None)
+            .unwrap();
+        let (lease, path) = (leased.lease, leased.path);
+        assert!(leased.untracked.unwrap().contains("not a Git repository"));
+        assert_eq!((lease.merge, lease.idle), (None, duration::DEFAULT));
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn remembers_the_last_known_agent() {
+        let f = fixture();
+        let lease = |agent: Option<&str>| {
+            let agent = agent.map(String::from);
+            let cwd = f.base.join("one");
+            f.store
+                .lease_as(&cwd, None, None, None, agent)
+                .unwrap()
+                .lease
+                .agent
+        };
+        assert_eq!(lease(None), None);
+        assert_eq!(lease(Some("claude")).as_deref(), Some("claude"));
+        assert_eq!(lease(None).as_deref(), Some("claude"));
+        assert_eq!(lease(Some("codex")).as_deref(), Some("codex"));
+    }
+
+    #[test]
+    fn plain_records_keep_the_old_format() {
+        let f = fixture();
+        let (lease, _) = f.lease("one");
+        let record = f.store.records().join(format!("{}.json", lease.id));
+        let text = fs::read_to_string(&record).unwrap();
+        assert!(!text.contains("agent") && !text.contains("merge"));
+        let bad = text.replacen('{', "{\"agent\": \"a\\u001b[2J\",", 1);
+        fs::write(&record, bad).unwrap();
+        assert!(f.store.load(&lease.id).is_err());
+    }
+
+    #[test]
+    fn never_adopts_a_folder_with_files() {
+        let f = fixture();
+        let (lease, path) = f.lease("one");
+        f.store.release(&lease.id).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("mine"), "x").unwrap();
+        let cwd = f.base.join("one");
+        assert!(f.store.lease(&cwd, None, None, None).is_err());
+        assert!(path.join("mine").exists() && f.store.list().unwrap().0.is_empty());
+        fs::remove_file(path.join("mine")).unwrap();
+        assert!(f.store.lease(&cwd, None, None, None).is_ok());
+    }
+
+    #[test]
+    fn a_confirmation_covers_only_the_folder_shown() {
+        let f = fixture();
+        let (lease, path) = f.lease("one");
+        let shown = f.store.show().unwrap().0[0].folder;
+        assert!(shown.is_some());
+        f.lease("one");
+        f.store.set_idle(&lease.id, shown, 3600).unwrap();
+        f.store.release(&lease.id).unwrap();
+        f.lease("one");
+        fs::write(path.join("new"), "x").unwrap();
+        assert!(f.store.release_shown(&lease.id, shown).is_err());
+        assert!(f.store.set_idle(&lease.id, shown, 7200).is_err());
+        assert!(path.join("new").exists());
+        let shown = f.store.show().unwrap().0[0].folder;
+        f.store.release_shown(&lease.id, shown).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn leasing_inside_a_lease_renews_it() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let (_, path) = f.store.lease(&cwd, Some("build"), None, None).unwrap();
+        fs::create_dir_all(path.join("sub/deep")).unwrap();
+        let lease = |cwd: &Path, name| f.store.lease(cwd, name, None, None).map(|l| l.1);
+        assert_eq!(lease(&path, None).unwrap(), path);
+        assert_eq!(lease(&path.join("sub/deep"), Some("build")).unwrap(), path);
+        symlink(path.join("sub"), cwd.join("dist")).unwrap();
+        assert_eq!(lease(&cwd.join("dist"), Some("build")).unwrap(), path);
+        let other = lease(&path, Some("other")).unwrap();
+        assert_eq!(lease(&cwd, Some("other")).unwrap(), other);
+        assert!(f.store.find(&path, "build").is_ok() && f.store.find(&cwd, "none").is_err());
+        // A repository cloned there is its own project.
+        fs::create_dir_all(path.join("clone/src")).unwrap();
+        fs::write(path.join("clone/.git"), "gitdir: x").unwrap();
+        assert!(
+            ![&path, &other].contains(&&lease(&path.join("clone/src"), Some("build")).unwrap())
+        );
+        assert!(lease(&f.store.trash(), None).is_err());
+        fs::create_dir(f.store.leases().join("orphan")).unwrap();
+        assert!(lease(&f.store.leases().join("orphan"), None).is_err());
+    }
+
+    #[test]
+    fn reports_what_really_happened() {
+        let f = fixture();
+        let (lease, path) = f.lease("one");
+        fs::remove_dir(&path).unwrap();
+        f.age(&lease, 49);
+        assert!(matches!(&f.reap()[..], [Outcome::Forgotten { .. }]));
+        let (lease, path) = f.lease("one");
+        fs::remove_dir(&path).unwrap();
+        assert_eq!(f.store.release(&lease.id).unwrap(), Released::Forgotten);
+        // A locked file with a link elsewhere cannot be removed.
+        let (lease, path) = f.lease("one");
+        fs::write(f.base.join("hard"), "x").unwrap();
+        fs::hard_link(f.base.join("hard"), path.join("hard")).unwrap();
+        let flag = |flag: &str| {
+            let status = Command::new("/usr/bin/chflags")
+                .arg(flag)
+                .arg(f.base.join("hard"))
+                .status();
+            assert!(status.unwrap().success());
+        };
+        flag("uchg");
+        let released = f.store.release(&lease.id);
+        flag("nouchg");
+        assert!(matches!(released.unwrap(), Released::Trashed(_)));
+        assert!(f.reap().is_empty());
+        assert_eq!(fs::read_dir(f.store.trash()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn missing_projects_are_shown() {
+        let f = fixture();
+        f.lease("one");
+        assert!(!f.store.show().unwrap().0[0].orphan);
+        fs::rename(f.base.join("one"), f.base.join("moved")).unwrap();
+        assert!(f.store.show().unwrap().0[0].orphan);
+    }
+
+    #[test]
+    fn a_rewritten_or_unproven_branch_keeps_the_folder() {
+        use merge::tests::sh;
+        let f = fixture();
+        let (repo, lease, path) = merge_lease(&f);
+        sh(&repo, &["reset", "-q", "--hard", "main"]);
+        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "rewritten"]);
+        let tip = sh(&repo, &["rev-parse", "HEAD"]);
+        for _ in 0..2 {
+            f.reap_with(&mut github(&f, &merged(&tip)));
+            skip(&f, QUIET + 100);
+        }
+        assert!(path.exists());
+        // A new lease covers the rewritten branch.
+        f.store.lease(&repo, None, None, None).unwrap();
+        for _ in 0..2 {
+            f.reap_with(&mut github(&f, &merged(&tip)));
+            skip(&f, QUIET + 100);
+        }
+        assert!(!path.exists() && f.store.load(&lease.id).is_err());
+    }
+
+    #[test]
+    fn a_renewal_in_the_same_second_is_noticed() {
+        let f = fixture();
+        let (repo, lease, _) = merge_lease(&f);
+        let (again, _) = f.store.lease(&repo, None, None, None).unwrap();
+        assert_ne!(binding(&lease).stamp, binding(&again).stamp);
+        let mut stale = lease.clone();
+        let mut github = github(&f, &merged(&binding(&lease).tip));
+        f.store
+            .check_merge(&mut stale, false, &mut github, &mut |_| {})
+            .unwrap();
+        assert_eq!(f.store.load(&lease.id).unwrap(), again);
+    }
+
+    #[test]
+    fn concurrent_calls_keep_the_merge_setting() {
+        let f = fixture();
+        let repo = merge::tests::repo(&f.base);
+        for _ in 0..5 {
+            let threads: Vec<_> = [Some(Until::Merge), None, None]
+                .into_iter()
+                .map(|until| {
+                    let (store, repo) = (f.store.clone(), repo.clone());
+                    std::thread::spawn(move || {
+                        store
+                            .lease_as(&repo, None, None, until, None)
+                            .unwrap()
+                            .untracked
+                    })
+                })
+                .collect();
+            for thread in threads {
+                assert_eq!(thread.join().unwrap(), None);
+            }
+            let lease = f.store.list().unwrap().0.remove(0);
+            assert_eq!(binding(&lease).branch, "feat/x");
+            f.store.lease(&repo, None, None, Some(Until::Idle)).unwrap();
+        }
+    }
+
+    #[test]
+    fn looking_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(!Store::is_present(&missing).unwrap() && !missing.exists());
+        assert!(!Store::is_present(dir.path()).unwrap());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert!(Store::is_present(Path::new("relative")).is_err());
+        fs::write(dir.path().join("mine"), "x").unwrap();
+        assert!(Store::is_present(dir.path()).is_err());
+        assert!(Store::is_present(fixture().store.root()).unwrap());
+    }
+
+    #[test]
+    fn explains_why_a_folder_stays() {
+        let f = fixture();
+        let (_, lease, _) = merge_lease(&f);
+        let mut reasons = Vec::new();
+        f.store
+            .reap(true, &mut github(&f, "[]"), |o| {
+                if let Outcome::Fresh { what, reason } = o {
+                    reasons.push((what, reason));
+                }
+            })
+            .unwrap();
+        assert_eq!(reasons.len(), 1);
+        assert_eq!(reasons[0].0, lease.id);
+        assert!(reasons[0].1.contains("left; feat/x is not merged"));
+    }
+
+    #[test]
+    fn a_lease_before_the_first_commit_ends_with_the_merge() {
+        use merge::tests::sh;
+        let f = fixture();
+        let repo = merge::tests::repo(&f.base);
+        sh(&repo, &["reset", "-q", "--hard", "main"]);
+        let (_, path) = f
+            .store
+            .lease(&repo, None, None, Some(Until::Merge))
+            .unwrap();
+        // An unfinished branch is not merged, though main contains it.
+        f.reap_with(&mut github(&f, "[]"));
+        skip(&f, QUIET + 100);
+        f.reap_with(&mut github(&f, "[]"));
+        assert!(path.exists());
+        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        let tip = sh(&repo, &["rev-parse", "HEAD"]);
+        for _ in 0..2 {
+            f.reap_with(&mut github(&f, &merged(&tip)));
+            skip(&f, QUIET + 100);
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn denied_writes_give_advice() {
+        let f = fixture();
+        let lock = f.store.root().join("lock");
+        f.lease("one");
+        fs::set_permissions(&lock, Permissions::from_mode(0o400)).unwrap();
+        let error = f.store.release("x").unwrap_err();
+        fs::set_permissions(&lock, Permissions::from_mode(0o600)).unwrap();
+        assert!(format!("{error:#}").contains("allow that folder"));
+    }
+
+    #[test]
+    fn a_failed_renewal_changes_nothing() {
+        let f = fixture();
+        let (lease, path) = f.lease("one");
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "x").unwrap();
+        let cwd = f.base.join("one");
+        assert!(f.store.lease(&cwd, None, Some(3600), None).is_err());
+        assert_eq!(f.store.load(&lease.id).unwrap(), lease);
+    }
+
+    fn space(f: &Fixture, name: &str, limit: Option<u64>) -> Space {
+        let path = f.base.join(format!("disk-{name}"));
+        space::add(&f.store, &path, Some(name.into()), limit, None).unwrap()
+    }
+
+    fn unplug(space: &Space) {
+        fs::rename(&space.path, space.path.with_extension("off")).unwrap();
+    }
+
+    fn plug(space: &Space) {
+        fs::rename(space.path.with_extension("off"), &space.path).unwrap();
+    }
+
+    #[test]
+    fn spaces_are_tried_in_order() {
+        let f = fixture();
+        let (a, b) = (space(&f, "a", Some(1_000_000)), space(&f, "b", None));
+        let cwd = f.base.join("one");
+        let lease = |name| f.store.lease(&cwd, Some(name), None, None).unwrap().1;
+        let first = lease("first");
+        assert_eq!(first.parent().unwrap(), a.leases());
+        fs::write(first.join("f"), vec![1; 2_000_000]).unwrap();
+        // It is over its limit, so new folders go on, and old ones stay.
+        assert_eq!(lease("second").parent().unwrap(), b.leases());
+        assert_eq!(lease("first"), first);
+        unplug(&b);
+        assert_eq!(lease("third").parent().unwrap(), f.store.leases());
+        plug(&b);
+        space::set(&f.store, "b", None, Some(1)).unwrap();
+        assert_eq!(lease("fourth").parent().unwrap(), b.leases());
+        assert_eq!(lease("third").parent().unwrap(), f.store.leases());
+        // Inside a space is inside a lease.
+        let (again, path) = f.store.lease(&first, None, None, None).unwrap();
+        assert_eq!((&*again.name, path), ("first", first));
+        // Nothing here is due or unknown.
+        assert!(f.reap().is_empty(), "{:?}", f.reap());
+    }
+
+    #[test]
+    fn a_disconnected_space_keeps_its_records() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        fs::write(path.join("f"), "x").unwrap();
+        f.age(&lease, 100);
+        unplug(&a);
+        assert!(matches!(&f.reap()[..], [Outcome::Unavailable(_)]));
+        assert_eq!(
+            f.store
+                .reap_one(&f.store.load(&lease.id).unwrap(), false)
+                .ok(),
+            None
+        );
+        // A folder that takes the disk's place does not count.
+        fs::create_dir_all(a.leases().join(&lease.id)).unwrap();
+        fs::create_dir_all(a.trash()).unwrap();
+        assert!(f.store.scan(&lease, 1).is_err());
+        fs::remove_dir(a.leases().join(&lease.id)).unwrap();
+        assert!(matches!(&f.reap()[..], [Outcome::Unavailable(_)]));
+        assert!(f.store.scan(&lease, 1).is_err() && f.store.folder(&lease).is_err());
+        fs::remove_dir_all(&a.path).unwrap();
+        assert_eq!(f.store.list().unwrap().0.len(), 1);
+        plug(&a);
+        assert!(path.join("f").exists());
+        assert!(matches!(&f.reap()[..], [Outcome::Deleted(d)] if d.path == path));
+        assert!(!path.exists() && f.store.list().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_lease_moves_when_its_space_is_gone() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let cwd = f.base.join("one");
+        let lease = || f.store.lease_as(&cwd, None, None, None, None).unwrap();
+        let old = lease();
+        fs::write(old.path.join("f"), "x").unwrap();
+        unplug(&a);
+        let new = lease();
+        assert!(new.moved.unwrap().contains("not connected"));
+        assert_eq!(new.path.parent().unwrap(), f.store.leases());
+        assert!(lease().moved.is_none());
+        plug(&a);
+        // It stays where it is, and the old folder goes after an hour.
+        assert_eq!(lease().path, new.path);
+        assert!(f.reap().is_empty(), "{:?}", f.reap());
+        skip(&f, QUIET + 100);
+        assert!(matches!(&f.reap()[..], [Outcome::Deleted(d)] if d.path == old.path));
+        assert!(new.path.exists());
+        assert_eq!(f.store.list().unwrap().0.len(), 1);
+        assert_eq!(fs::read_dir(f.store.left()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_folder_that_was_left_can_be_used_again() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let cwd = f.base.join("one");
+        let lease = || f.store.lease_as(&cwd, None, None, None, None).unwrap();
+        let old = lease();
+        fs::write(old.path.join("f"), "x").unwrap();
+        unplug(&a);
+        let new = lease();
+        f.store.release(&new.lease.id).unwrap();
+        plug(&a);
+        let again = lease();
+        assert!(again.taken_back && again.path == old.path);
+        assert!(old.path.join("f").exists());
+        assert_eq!(fs::read_dir(f.store.left()).unwrap().count(), 0);
+        // A record that a crash left behind does not shorten the new lease.
+        f.store.save(&f.store.leave(&old.lease)).unwrap();
+        skip(&f, QUIET + 100);
+        assert!(f.reap().is_empty(), "{:?}", f.reap());
+        assert!(old.path.join("f").exists());
+    }
+
+    #[test]
+    fn a_full_disk_moves_a_lease_only_to_one_with_room() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (_, path) = f.lease("one");
+        assert_eq!(path.parent().unwrap(), a.leases());
+        f.store.reserve.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(f.lease("one").1, path);
+        assert_eq!(f.lease("two").1.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn releasing_on_a_disconnected_space_waits() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        unplug(&a);
+        assert!(matches!(
+            f.store.release(&lease.id).unwrap(),
+            Released::Later(_)
+        ));
+        assert!(f.store.list().unwrap().0.is_empty());
+        assert!(space::remove(&f.store, "a", false).is_err());
+        plug(&a);
+        skip(&f, QUIET + 100);
+        assert!(matches!(&f.reap()[..], [Outcome::Deleted(_)]));
+        assert!(!path.exists());
+        space::remove(&f.store, "a", false).unwrap();
+        // Forgetting leaves the folders alone.
+        let a = space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        fs::write(path.join("f"), "x").unwrap();
+        assert!(space::remove(&f.store, "a", false).is_err());
+        assert_eq!(space::remove(&f.store, "a", true).unwrap(), 1);
+        assert!(path.join("f").exists() && f.store.load(&lease.id).is_err());
+        assert!(a.check().is_err());
+    }
+
+    #[test]
+    fn hidden_records_end_with_their_lease() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, _) = f.lease("one");
+        let left = || fs::read_dir(f.store.left()).unwrap().count();
+        f.store.save(&f.store.leave(&lease)).unwrap();
+        assert_eq!(left(), 1);
+        f.store.release(&lease.id).unwrap();
+        assert_eq!(left(), 0);
+        let (lease, _) = f.lease("one");
+        f.store.save(&f.store.leave(&lease)).unwrap();
+        assert_eq!(space::remove(&f.store, "a", true).unwrap(), 1);
+        assert_eq!(left(), 0);
+        assert!(f.reap().is_empty());
+        drop(a);
+    }
+
+    #[test]
+    fn a_failed_move_leaves_no_record() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, _) = f.lease("one");
+        unplug(&a);
+        let blocked = f.store.leases().join(&lease.id);
+        fs::create_dir(&blocked).unwrap();
+        fs::write(blocked.join("f"), "x").unwrap();
+        let cwd = f.base.join("one");
+        assert!(f.store.lease(&cwd, Some("default"), None, None).is_err());
+        assert_eq!(fs::read_dir(f.store.left()).unwrap().count(), 0);
+        assert_eq!(f.store.load(&lease.id).unwrap(), lease);
+    }
+
+    #[test]
+    fn a_confirmation_does_not_cover_a_folder_that_went_away() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, _) = f.lease("one");
+        let shown = f.store.show().unwrap().0[0].folder;
+        unplug(&a);
+        assert!(f.store.release_shown(&lease.id, shown).is_err());
+        // Nor one that was away when it was shown, and may have moved since.
+        let shown = f.store.show().unwrap().0[0].folder;
+        assert_eq!(shown, None);
+        assert!(f.store.release_shown(&lease.id, shown).is_err());
+        assert!(f.store.load(&lease.id).is_ok());
+    }
+
+    #[test]
+    fn a_space_is_removed_only_when_nothing_is_left_on_it() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        fs::create_dir(a.trash().join("x")).unwrap();
+        assert!(space::remove(&f.store, "a", false).is_err());
+        f.store
+            .reap(false, &mut GitHub::with(None), |_| {})
+            .unwrap();
+        unplug(&a);
+        assert!(space::remove(&f.store, "a", false).is_err());
+        space::remove(&f.store, "a", true).unwrap();
+        plug(&a);
+        // An empty one can be added again.
+        space(&f, "a", None);
+        let gone = a.trash().join("y");
+        assert!(remove_on(Some(&a), &gone).is_err());
+    }
+
+    #[test]
+    fn another_disk_in_its_place_loses_nothing() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        fs::write(path.join("f"), "x").unwrap();
+        unplug(&a);
+        for dir in [a.trash(), a.leases().join(&lease.id)] {
+            fs::create_dir_all(dir.join("x")).unwrap();
+        }
+        let mut outcomes = Vec::new();
+        let mut report = |o| outcomes.push(o);
+        assert!(empty(Some(&a), &a.trash(), &mut report).is_err());
+        assert!(remove_on(Some(&a), &a.trash().join("x")).is_err());
+        assert!(f.store.discard(&lease, None).is_err());
+        assert!(a.trash().join("x").exists() && path.join("x").exists());
+        assert!(outcomes.is_empty() && f.store.load(&lease.id).is_ok());
+        // Swapped while cleanup asks GitHub.
+        fs::remove_dir_all(&a.path).unwrap();
+        plug(&a);
+        let (repo, lease, _) = merge_lease(&f);
+        let (from, to) = (a.path.display(), a.path.with_extension("off"));
+        let script = format!(
+            "mv '{from}' '{}' && mkdir -p '{from}/trash/x'",
+            to.display()
+        );
+        let list = merged(&binding(&lease).tip);
+        let gh = merge::tests::fake_gh(&f.base, &list, "{}", &script);
+        f.store
+            .reap(false, &mut GitHub::with(Some(gh)), |_| {})
+            .unwrap();
+        assert!(a.trash().join("x").exists() && repo.exists());
+    }
+
+    #[test]
+    fn a_left_folder_waits_an_hour_for_any_lifespan() {
+        let f = fixture();
+        let (lease, _) = f.lease("one");
+        let short = Lease { idle: 900, ..lease };
+        assert_eq!(f.store.leave(&short).idle, QUIET);
+    }
+
+    #[test]
+    fn another_disk_inside_is_not_touched() {
+        let f = fixture();
+        let path = f.store.trash().join("x");
+        fs::create_dir_all(path.join("sub")).unwrap();
+        fs::set_permissions(path.join("sub"), Permissions::from_mode(0o555)).unwrap();
+        let device = fs::metadata(&path).unwrap().dev();
+        assert!(stays_on(&path, device).is_ok());
+        assert!(stays_on(&path, device + 1).is_err());
+        unlock(&path, device + 1);
+        let mode = || fs::metadata(path.join("sub")).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(), 0o555);
+        unlock(&path, device);
+        assert_eq!(mode(), 0o700);
+    }
+
+    #[test]
+    fn a_disk_mounted_on_the_trash_is_refused() {
+        let f = fixture();
+        assert!(trash_device(&f.store.trash()).is_ok());
+        assert!(trash_device(Path::new("/dev")).is_err());
+    }
+
+    #[test]
+    fn trash_counts_toward_the_limit() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        fs::write(a.trash().join("f"), vec![1; 2_000_000]).unwrap();
+        assert_eq!(f.lease("one").1.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn only_the_checked_folder_is_discarded() {
+        let f = fixture();
+        let (lease, path) = f.lease("one");
+        let checked = f.store.folder(&lease).unwrap();
+        fs::rename(&path, f.base.join("moved")).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(f.store.discard(&lease, checked).is_err());
+        assert!(path.exists() && f.store.load(&lease.id).is_ok());
+    }
+
+    #[test]
+    fn local_folders_come_before_other_disks() {
+        let f = fixture();
+        let (local, local_path) = f.lease("one");
+        space(&f, "a", None);
+        let (_, lease, _) = merge_lease(&f);
+        assert!(lease.space.is_some());
+        f.age(&local, 100);
+        let script = format!(
+            "[ ! -e '{}' ] && touch '{}/first'",
+            local_path.display(),
+            f.base.display()
+        );
+        let gh = merge::tests::fake_gh(&f.base, "[]", "{}", &script);
+        f.reap_with(&mut GitHub::with(Some(gh)));
+        assert!(f.base.join("first").exists());
+    }
+
+    #[test]
+    fn one_unreadable_folder_does_not_stop_the_rest_of_its_space() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (bad, bad_path) = f.lease("one");
+        let (good, good_path) = f.lease("two");
+        fs::create_dir(bad_path.join("x")).unwrap();
+        fs::set_permissions(bad_path.join("x"), Permissions::from_mode(0o000)).unwrap();
+        fs::create_dir(a.trash().join("y")).unwrap();
+        f.age(&bad, 100);
+        f.age(&good, 100);
+        let outcomes = f.reap();
+        fs::set_permissions(bad_path.join("x"), Permissions::from_mode(0o700)).unwrap();
+        assert!(outcomes.iter().any(|o| matches!(o, Outcome::Kept { .. })));
+        assert!(bad_path.exists() && !good_path.exists() && !a.trash().join("y").exists());
+    }
+
+    #[test]
+    fn a_space_that_cannot_be_written_is_skipped() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        fs::set_permissions(a.leases(), Permissions::from_mode(0o500)).unwrap();
+        let (_, path) = f.lease("one");
+        fs::set_permissions(a.leases(), Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(path.parent().unwrap(), f.store.leases());
+        assert_eq!(f.lease("two").1.parent().unwrap(), a.leases());
+        assert_eq!(fs::read_dir(a.leases()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn unknown_folders_on_a_space_are_kept() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, _) = f.lease("one");
+        fs::create_dir(a.leases().join("mine")).unwrap();
+        // The same ID elsewhere does not describe this folder.
+        fs::create_dir(f.store.leases().join(&lease.id)).unwrap();
+        fs::write(f.store.leases().join(&lease.id).join("f"), "x").unwrap();
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Kept { .. }, Outcome::Kept { .. }]),
+            "{outcomes:?}"
+        );
+        assert!(a.leases().join("mine").exists());
+    }
+
+    #[test]
+    fn discard_checks_the_disk_before_moving() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        unplug(&a);
+        fs::create_dir_all(a.trash()).unwrap();
+        fs::create_dir_all(path.join("x")).unwrap();
+        let other = folder_of(&fs::symlink_metadata(&path).unwrap());
+        assert!(f.store.discard(&lease, other).is_err());
+        assert!(path.join("x").exists() && f.store.load(&lease.id).is_ok());
+    }
+
+    #[test]
+    fn discarding_on_a_lost_disk_keeps_the_record() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, _) = f.lease("one");
+        unplug(&a);
+        assert!(f.store.discard(&lease, None).is_err());
+        assert!(f.store.load(&lease.id).is_ok());
+    }
+
+    #[test]
+    fn keeps_folders_in_use_on_a_space() {
+        let f = fixture();
+        space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        fs::write(path.join("f"), "x").unwrap();
+        f.age(&lease, 49);
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(File::open(path.join("f")).unwrap())
+            .spawn()
+            .unwrap();
+        let checked = f.store.load(&lease.id).unwrap();
+        let outcomes = f.reap();
+        let one = f.store.reap_one(&checked, false);
+        let released = f.store.release(&lease.id);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Busy { .. }]),
+            "{outcomes:?}"
+        );
+        assert!(matches!(one, Ok(Some(Outcome::Busy { .. }))), "{one:?}");
+        assert!(released.unwrap_err().to_string().contains("in use"));
+        assert!(path.join("f").exists());
+    }
+
+    #[test]
+    fn a_dry_run_keeps_trash_on_a_space() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        fs::create_dir(a.trash().join("x")).unwrap();
+        f.store.reap(true, &mut GitHub::with(None), |_| {}).unwrap();
+        assert!(a.trash().join("x").exists());
+    }
+
+    #[test]
+    fn an_unreadable_record_protects_a_left_folder() {
+        let f = fixture();
+        space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        fs::write(path.join("f"), "x").unwrap();
+        f.store.save(&f.store.leave(&lease)).unwrap();
+        fs::write(f.store.record(&lease), "{").unwrap();
+        skip(&f, QUIET * 100);
+        let outcomes = f.reap();
+        assert!(
+            outcomes.iter().all(|o| matches!(o, Outcome::Kept { .. })),
+            "{outcomes:?}"
+        );
+        assert!(path.join("f").exists());
+    }
+
+    #[test]
+    fn trash_is_on_the_same_disk() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, _) = f.lease("one");
+        let found = f.store.folder(&lease).unwrap();
+        let trashed = f.store.discard(&lease, found).unwrap().unwrap();
+        assert_eq!(trashed.parent().unwrap(), a.trash());
+    }
+
+    #[test]
+    fn the_old_folder_is_recorded_before_the_new_one() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, _) = f.lease("one");
+        unplug(&a);
+        fs::set_permissions(f.store.left(), Permissions::from_mode(0o500)).unwrap();
+        let cwd = f.base.join("one");
+        let moved = f.store.lease(&cwd, Some("default"), None, None);
+        fs::set_permissions(f.store.left(), Permissions::from_mode(0o700)).unwrap();
+        assert!(moved.is_err());
+        assert_eq!(f.store.load(&lease.id).unwrap().space, Some(a.id.clone()));
+    }
+
+    #[test]
+    fn a_release_while_away_records_first() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, _) = f.lease("one");
+        unplug(&a);
+        fs::set_permissions(f.store.left(), Permissions::from_mode(0o500)).unwrap();
+        let released = f.store.release(&lease.id);
+        fs::set_permissions(f.store.left(), Permissions::from_mode(0o700)).unwrap();
+        assert!(released.is_err());
+        assert_eq!(f.store.load(&lease.id).unwrap(), lease);
+    }
+
+    #[test]
+    fn a_release_while_away_waits_from_now() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        f.age(&lease, 100);
+        unplug(&a);
+        f.store.release(&lease.id).unwrap();
+        plug(&a);
+        assert!(f.reap().is_empty());
+        assert!(path.exists());
+        skip(&f, QUIET + 100);
+        assert!(matches!(&f.reap()[..], [Outcome::Deleted(_)]));
+    }
+
+    #[test]
+    fn a_merge_lease_released_while_away_is_cleaned() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (_, lease, path) = merge_lease(&f);
+        unplug(&a);
+        f.store.release(&lease.id).unwrap();
+        plug(&a);
+        skip(&f, QUIET + 100);
+        assert!(matches!(&f.reap()[..], [Outcome::Deleted(_)]));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_folder_in_place_of_the_disk_is_never_confirmed() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (lease, path) = f.lease("one");
+        unplug(&a);
+        fs::create_dir_all(&path).unwrap();
+        assert_eq!(f.store.show().unwrap().0[0].folder, None);
+        let other = folder_of(&fs::symlink_metadata(&path).unwrap());
+        assert!(f.store.release_shown(&lease.id, other).is_err());
+        assert!(f.store.load(&lease.id).is_ok());
+    }
+
+    #[test]
+    fn removal_checks_the_disk_again() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        // Removing the marker makes the disk look gone afterwards.
+        let marker = a.path.join(".sublet-space");
+        assert!(remove_on(Some(&a), &marker).is_err());
+        assert!(!marker.exists());
+    }
+
+    #[test]
+    fn a_disk_lost_in_cleanup_is_reported_once() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        // Sorted before the merge lease, so it is already found due.
+        let (first, first_path) = f.lease("one");
+        merge_lease(&f);
+        let (last, last_path) = f.lease("two");
+        fs::write(first_path.join("f"), "x").unwrap();
+        f.age(&first, 100);
+        f.age(&last, 100);
+        fs::create_dir(a.trash().join("x")).unwrap();
+        let off = a.path.with_extension("off");
+        let script = format!("mv '{}' '{}'", a.path.display(), off.display());
+        let gh = merge::tests::fake_gh(&f.base, "[]", "{}", &script);
+        let outcomes = f.reap_with(&mut GitHub::with(Some(gh)));
+        let kept = outcomes
+            .iter()
+            .filter(|o| matches!(o, Outcome::Kept { .. }))
+            .count();
+        assert_eq!(kept, 1, "{outcomes:?}");
+        assert!(off.join("trash/x").exists());
+        plug(&a);
+        assert!(first_path.join("f").exists() && last_path.exists());
+        assert_eq!(f.store.list().unwrap().0.len(), 3);
+    }
+
+    #[test]
+    fn a_disk_lost_after_the_check_does_not_stop_another() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (first, _) = f.lease("one");
+        let more = f
+            .store
+            .lease(&f.base.join("one"), Some("more"), Some(172_800), None)
+            .unwrap()
+            .0;
+        space(&f, "b", None);
+        space::set(&f.store, "b", None, Some(1)).unwrap();
+        merge_lease(&f);
+        let (last, last_path) = f.lease("two");
+        for lease in [&first, &more, &last] {
+            f.age(lease, 100);
+        }
+        let off = a.path.with_extension("off");
+        let script = format!("mv '{}' '{}'", a.path.display(), off.display());
+        let gh = merge::tests::fake_gh(&f.base, "[]", "{}", &script);
+        let outcomes = f.reap_with(&mut GitHub::with(Some(gh)));
+        plug(&a);
+        let kept = outcomes
+        .iter()
+        .filter(|o| matches!(o, Outcome::Kept { what, .. } if *what == first.id || *what == more.id))
+        .count();
+        assert_eq!(kept, 1, "{outcomes:?}");
+        assert!(!last_path.exists());
+    }
+
+    #[test]
+    fn one_unreadable_trash_does_not_stop_another_space() {
+        let f = fixture();
+        let (a, b) = (space(&f, "a", None), space(&f, "b", None));
+        fs::create_dir(b.trash().join("x")).unwrap();
+        fs::set_permissions(a.trash(), Permissions::from_mode(0o000)).unwrap();
+        let mut outcomes = Vec::new();
+        let result = f
+            .store
+            .reap(false, &mut GitHub::with(None), |o| outcomes.push(o));
+        fs::set_permissions(a.trash(), Permissions::from_mode(0o700)).unwrap();
+        result.unwrap();
+        assert!(outcomes.iter().any(|o| matches!(o, Outcome::Kept { .. })));
+        assert!(!b.trash().join("x").exists());
+    }
+
+    #[test]
+    fn unreadable_records_keep_the_space() {
+        for in_left in [false, true] {
+            let f = fixture();
+            let a = space(&f, "a", None);
+            let (lease, _) = f.lease("one");
+            f.store.release(&lease.id).unwrap();
+            let file = match in_left {
+                true => f.store.left().join(format!("{}-{}.json", a.id, lease.id)),
+                false => f.store.record(&lease),
+            };
+            fs::write(&file, "{").unwrap();
+            assert!(space::remove(&f.store, "a", true).is_err());
+            assert!(file.exists());
+            assert_eq!(f.store.spaces().unwrap().len(), 1);
+            a.check().unwrap();
+        }
+    }
+
+    #[test]
+    fn removing_needs_the_disk_itself() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        unplug(&a);
+        for dir in ["leases", "trash"] {
+            fs::create_dir_all(a.path.join(dir)).unwrap();
+        }
+        assert!(space::remove(&f.store, "a", false).is_err());
+        // Forgetting does not change the disk that took its place.
+        let other = a.path.join(".sublet-space");
+        fs::write(&other, "0123456789abcdef\n").unwrap();
+        space::remove(&f.store, "a", true).unwrap();
+        assert!(other.exists());
+    }
+
+    #[test]
+    fn cases_of_one_path_are_one_space() {
+        let f = fixture();
+        fs::create_dir(f.base.join("Disk")).unwrap();
+        if !f.base.join("disk").exists() {
+            return; // This disk tells cases apart.
+        }
+        let add = |name: &str| {
+            space::add(
+                &f.store,
+                &f.base.join("disk"),
+                Some(name.into()),
+                None,
+                None,
+            )
+        };
+        let a = add("a").unwrap();
+        assert_eq!(a.path, f.base.join("Disk"));
+        assert!(add("b").is_err());
+        a.check().unwrap();
+    }
+
+    #[test]
+    fn add_refuses_whole_disks_and_odd_paths() {
+        let f = fixture();
+        let message = |path: &Path| {
+            let added = space::add(&f.store, path, Some("x".into()), None, None);
+            format!("{:#}", added.unwrap_err())
+        };
+        // Both are refused before anything is written, and have other files.
+        assert!(message(Path::new("/System/Volumes/Preboot")).contains("whole disk"));
+        assert!(message(Path::new("/dev/sublet-test")).contains("formatted as APFS"));
+        assert!(message(&f.base.join("a\\b")).contains("not supported"));
+        assert!(message(&f.base.join("a\nb")).contains("not supported"));
+        assert!(message(&f.base).contains("overlaps"));
+        symlink(f.base.join("two"), f.base.join("link")).unwrap();
+        assert!(message(&f.base.join("link")).contains("is a link"));
+    }
+
+    #[test]
+    fn prepare_refuses_anything_of_value() {
+        let f = fixture();
+        let put = |n: &str| {
+            let dir = f.base.join(n);
+            fs::create_dir(&dir).unwrap();
+            dir
+        };
+        let target = put("target");
+        fs::write(target.join("empty"), "").unwrap();
+        fs::write(target.join("tag"), MARKER_TEXT).unwrap();
+        fs::write(target.join("id"), "0123456789abcdef\n").unwrap();
+        fs::create_dir(target.join("dir")).unwrap();
+        for (n, (link, to)) in [
+            (".metadata_never_index", "empty"),
+            ("CACHEDIR.TAG", "tag"),
+            (".sublet-space", "id"),
+            ("leases", "dir"),
+            ("trash", "dir"),
+            (".DS_Store", "empty"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = put(&format!("l{n}"));
+            symlink(target.join(to), dir.join(link)).unwrap();
+            let added = space::add(&f.store, &dir, Some(format!("l{n}")), None, None);
+            assert!(added.is_err(), "{link}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{link}");
+            assert!(dir.join(link).is_symlink());
+        }
+        let dir = put("i");
+        fs::write(dir.join(".sublet-space"), "0123456789abcdefg").unwrap();
+        assert!(space::add(&f.store, &dir, Some("i".into()), None, None).is_err());
+        for (n, inner) in [
+            "leases/mine",
+            "trash/mine",
+            "trash/.DS_Store",
+            "leases/.new-sublet-probe-1/x",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = put(&format!("f{n}"));
+            fs::create_dir_all(dir.join(inner)).unwrap();
+            assert!(
+                space::add(&f.store, &dir, Some(format!("f{n}")), None, None).is_err(),
+                "{inner}"
+            );
+            assert!(dir.join(inner).exists());
+        }
+        // Finder's file and an interrupted write check are fine.
+        let dir = put("ok");
+        fs::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join(".DS_Store"), "x").unwrap();
+        fs::create_dir_all(dir.join("leases/.new-sublet-probe-1")).unwrap();
+        let a = space::add(&f.store, &dir, Some("ok".into()), None, None).unwrap();
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::write(a.trash().join(".DS_Store"), "x").unwrap();
+        space::remove(&f.store, "ok", false).unwrap();
+    }
+
+    #[test]
+    fn a_space_has_no_links_and_exactly_its_id() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let marker = a.path.join(".sublet-space");
+        fs::write(&marker, format!("{}\nmore", a.id)).unwrap();
+        assert!(a.check().is_err());
+        let real = f.base.join("id");
+        fs::write(&real, format!("{}\n", a.id)).unwrap();
+        fs::remove_file(&marker).unwrap();
+        symlink(&real, &marker).unwrap();
+        assert!(a.check().is_err());
+        fs::remove_file(&marker).unwrap();
+        fs::copy(&real, &marker).unwrap();
+        a.check().unwrap();
+        for dir in [a.leases(), a.trash()] {
+            let moved = f.base.join("moved");
+            fs::rename(&dir, &moved).unwrap();
+            assert!(a.check().is_err());
+            symlink(&moved, &dir).unwrap();
+            assert!(a.check().is_err());
+            fs::remove_file(&dir).unwrap();
+            fs::rename(&moved, &dir).unwrap();
+        }
+        a.check().unwrap();
+    }
+
+    #[test]
+    fn the_write_check_tries_both_folders_and_cleans_up() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        a.check_writable().unwrap();
+        assert_eq!(fs::read_dir(a.leases()).unwrap().count(), 0);
+        for dir in [a.leases(), a.trash()] {
+            fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+            let result = a.check_writable();
+            fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+            assert!(result.is_err());
+        }
+    }
+
+    #[test]
+    fn the_write_probe_sees_what_access_does_not() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let acl = |rule: &[&str]| {
+            let done = Command::new("/bin/chmod")
+                .args(rule)
+                .arg(a.leases())
+                .status();
+            assert!(done.unwrap().success());
+        };
+        acl(&["+a", "everyone deny delete_child"]);
+        acl(&["+a", "everyone deny delete,directory_inherit,only_inherit"]);
+        let allowed = rustix::fs::access(a.leases(), rustix::fs::Access::WRITE_OK);
+        let result = a.check_writable();
+        acl(&["-R", "-N"]);
+        allowed.unwrap();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn left_folders_count_toward_the_limit() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        let (lease, path) = f.lease("one");
+        fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
+        unplug(&a);
+        f.store.release(&lease.id).unwrap();
+        plug(&a);
+        assert_eq!(f.lease("two").1.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn a_space_at_its_limit_is_full() {
+        let f = fixture();
+        space(&f, "a", Some(0));
+        assert_eq!(f.lease("one").1.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn a_lease_moves_when_its_space_cannot_be_written() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        f.lease("one");
+        fs::set_permissions(a.leases(), Permissions::from_mode(0o500)).unwrap();
+        let path = f.lease("one").1;
+        fs::set_permissions(a.leases(), Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(path.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn a_lost_disk_is_left_even_when_this_one_is_full() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        f.lease("one");
+        unplug(&a);
+        f.store.reserve.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(f.lease("one").1.parent().unwrap(), f.store.leases());
     }
 }

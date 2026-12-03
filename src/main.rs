@@ -14,25 +14,32 @@ macro_rules! warn {
     }};
 }
 
+mod agent;
 mod brand;
+mod clock;
 mod duration;
+mod merge;
+mod notify;
 mod procs;
+mod run;
 mod scan;
 mod service;
 mod setup;
+mod space;
 mod store;
 mod text;
 mod ui;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 use clap::{Parser, Subcommand};
 use std::{
+    collections::HashMap,
     env,
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
 };
-use store::{Outcome, Store};
+use store::{Deleted, Outcome, Store, Until};
 
 #[derive(Parser)]
 #[command(
@@ -51,19 +58,32 @@ enum Commands {
         /// Delete the folder after this long without use, such as 12h, 2d or 1mo [default: 7d]
         #[arg(long, value_parser = duration::parse)]
         idle: Option<u64>,
-        /// What the folder is for
-        #[arg(long, default_value = "default")]
-        name: String,
+        /// What the folder is for [default: default]
+        #[arg(long)]
+        name: Option<String>,
+        /// What ends the lease. A merge lease defaults to 30d idle [default: idle]
+        #[arg(long, value_enum)]
+        until: Option<Until>,
     },
     /// List leases
     List,
     /// Delete a leased folder now
-    Release { id: String },
-    /// Delete idle folders
+    #[command(group(clap::ArgGroup::new("which").required(true).args(["id", "name"])))]
+    Release {
+        /// The ID shown by `sublet list`
+        id: Option<String>,
+        /// The name of a lease in this project
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Delete idle folders, and folders whose branch was merged
     Reap {
         /// Show what would be deleted
         #[arg(long)]
         dry_run: bool,
+        /// Also show why the other folders stay
+        #[arg(long, requires = "dry_run")]
+        explain: bool,
     },
     /// Open the dashboard
     Top,
@@ -73,6 +93,9 @@ enum Commands {
         #[arg(long)]
         skill: bool,
     },
+    /// Choose other disks for leased folders
+    #[command(subcommand)]
+    Space(SpaceCommand),
     /// Offer to add the rule or skill to agent files
     Setup {
         /// Only change this instruction file
@@ -84,10 +107,78 @@ enum Commands {
         /// Remove the rule or skill
         #[arg(long)]
         remove: bool,
+        /// Update the rules and skills that are installed, without asking
+        #[arg(long, conflicts_with_all = ["remove", "yes"])]
+        update: bool,
     },
     /// Manage scheduled cleanup
     #[command(subcommand)]
     Service(ServiceCommand),
+    /// Send a message when cleanup deletes folders
+    #[command(subcommand)]
+    Notify(NotifyCommand),
+}
+
+#[derive(Subcommand)]
+enum SpaceCommand {
+    /// Use a folder on another disk, such as /Volumes/SSD/sublet
+    Add {
+        path: PathBuf,
+        /// What to call it [default: the disk's name]
+        #[arg(long)]
+        name: Option<String>,
+        /// The size from which it takes no new folders, such as 200gb
+        #[arg(long, value_parser = space::parse_size)]
+        limit: Option<u64>,
+        /// Its place in the order, where 1 is tried first [default: after the others]
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        priority: Option<u16>,
+    },
+    /// Show the spaces in the order they are tried
+    List,
+    /// Change a space
+    #[command(group(clap::ArgGroup::new("what").required(true).multiple(true).args(["limit", "priority"])))]
+    Set {
+        name: String,
+        /// The new limit, or `none`
+        #[arg(long, value_parser = space::parse_limit)]
+        limit: Option<space::Limit>,
+        /// Its new place in the order
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        priority: Option<u16>,
+    },
+    /// Stop using a space
+    Remove {
+        name: String,
+        /// Forget the folders that are on it and leave them there
+        #[arg(long)]
+        forget: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum NotifyCommand {
+    /// Send messages to an ntfy topic
+    Ntfy {
+        /// The server [default: https://ntfy.sh]
+        #[arg(long)]
+        server: Option<String>,
+        /// The topic. Without one, a secret topic is made up
+        #[arg(long)]
+        topic: Option<String>,
+        /// Read an access token from standard input
+        #[arg(long)]
+        token_stdin: bool,
+        /// Also send project and lease names
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+        names: Option<bool>,
+    },
+    /// Stop sending messages and forget the settings
+    Off,
+    /// Show whether messages are on
+    Status,
+    /// Send a test message
+    Test,
 }
 
 #[derive(Subcommand)]
@@ -122,9 +213,31 @@ fn main() -> ExitCode {
 
 fn run(command: Commands) -> Result<()> {
     match command {
-        Commands::Lease { idle, name } => {
-            let (_, path) = Store::open()?.lease(&env::current_dir()?, &name, idle)?;
-            if !service::is_installed() {
+        Commands::Lease { idle, name, until } => {
+            let leased = Store::open()?.lease_as(
+                &env::current_dir()?,
+                name.as_deref(),
+                idle,
+                until,
+                agent::detect(),
+            )?;
+            let path = leased.path;
+            let what = match leased.taken_back {
+                true => "this folder was waiting to be deleted and still has its files",
+                false => "this is a new, empty folder",
+            };
+            match leased.moved {
+                Some(why) => warn!("sublet: {what}: {}", text::clean(&why, text::unicode())),
+                None if leased.taken_back => warn!("sublet: {what}"),
+                None => {}
+            }
+            if let Some(why) = leased.untracked {
+                let why = text::clean(&why, text::unicode());
+                warn!("sublet: a merge cannot end this lease now, only idle time can: {why}");
+            }
+            if env::var_os("SUBLET_HOME").is_some_and(|v| !v.is_empty()) {
+                warn!("sublet: scheduled cleanup skips SUBLET_HOME; run `sublet reap` yourself");
+            } else if !service::is_installed() {
                 warn!("sublet: nothing is deleted until you run `sublet service install`");
             }
             // Agents read this line, so print the exact path.
@@ -134,12 +247,30 @@ fn run(command: Commands) -> Result<()> {
             Ok(())
         }
         Commands::List => list(&Store::open()?),
-        Commands::Release { id } => {
-            let bytes = Store::open()?.release(&id)?;
-            say!("Released {id} ({})", text::bytes(bytes));
+        Commands::Release { id, name } => {
+            let store = Store::open()?;
+            let id = match (id, name) {
+                (Some(id), _) => id,
+                (None, name) => {
+                    store.find(&env::current_dir()?, name.as_deref().unwrap_or("default"))?
+                }
+            };
+            let result = store.release(&id)?;
+            let unicode = text::unicode();
+            say!("{}", text::clean(&result.describe(&id), unicode));
             Ok(())
         }
-        Commands::Reap { dry_run } => reap(&Store::open()?, dry_run),
+        Commands::Reap {
+            dry_run: true,
+            explain,
+        } => match Store::open_existing()? {
+            Some(store) => preview(&store, explain),
+            None => {
+                say!("No leases.");
+                Ok(())
+            }
+        },
+        Commands::Reap { .. } => reap(&Store::open()?),
         Commands::Top => ui::run(Store::open()?),
         Commands::Instructions { skill } => {
             let text = if skill {
@@ -150,10 +281,73 @@ fn run(command: Commands) -> Result<()> {
             io::stdout().write_all(text.as_bytes())?;
             Ok(())
         }
-        Commands::Setup { file, yes, remove } => setup::run(file, yes, remove),
+        Commands::Setup {
+            file,
+            yes,
+            remove,
+            update,
+        } => {
+            let job = match (remove, update) {
+                (true, _) => setup::Job::Remove,
+                (false, true) => setup::Job::Update,
+                (false, false) => setup::Job::Add,
+            };
+            setup::run(file, yes, job)
+        }
+        Commands::Space(command) => space_command(&Store::open()?, command),
         Commands::Service(ServiceCommand::Install) => service::install(Store::open()?.root()),
         Commands::Service(ServiceCommand::Status) => service::status(),
+        Commands::Notify(command) => {
+            let store = Store::open()?;
+            match command {
+                NotifyCommand::Ntfy {
+                    server,
+                    topic,
+                    token_stdin,
+                    names,
+                } => notify::ntfy(&store, server, topic, token_stdin, names),
+                NotifyCommand::Off => notify::off(&store),
+                NotifyCommand::Status => notify::status(&store),
+                NotifyCommand::Test => notify::test(&store),
+            }
+        }
         Commands::Service(ServiceCommand::Uninstall) => service::uninstall(),
+    }
+}
+
+fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
+    let unicode = text::unicode();
+    match command {
+        SpaceCommand::Add {
+            path,
+            name,
+            limit,
+            priority,
+        } => {
+            let space = space::add(store, &path, name, limit, priority.map(usize::from))?;
+            let path = text::clean(&space.path.display().to_string(), unicode);
+            say!("Added {} at {path}.", space.name);
+            say!("`sublet space list` shows the order in which spaces are tried.");
+            say!("A sandboxed agent needs write access to it.");
+            Ok(())
+        }
+        SpaceCommand::List => space::list(store),
+        SpaceCommand::Set {
+            name,
+            limit,
+            priority,
+        } => {
+            space::set(store, &name, limit, priority.map(usize::from))?;
+            space::list(store)
+        }
+        SpaceCommand::Remove { name, forget } => {
+            match space::remove(store, &name, forget)? {
+                0 => say!("Removed {name}."),
+                1 => say!("Removed {name}. A folder on it is no longer managed."),
+                count => say!("Removed {name}. {count} folders on it are no longer managed."),
+            }
+            Ok(())
+        }
     }
 }
 
@@ -161,6 +355,13 @@ fn list(store: &Store) -> Result<()> {
     let unicode = text::unicode();
     let (leases, bad) = store.list()?;
     let now = scan::now();
+    // Each disk is waited for only once.
+    let mut away: HashMap<_, _> = store
+        .spaces()?
+        .into_iter()
+        .filter_map(|space| Some((space.check().err()?, space.id)))
+        .map(|(error, id)| (Some(id), format!("{error:#}")))
+        .collect();
     let mut out = io::stdout().lock();
     if leases.is_empty() {
         writeln!(out, "No leases. Create one with `sublet lease --idle 2d`.")?;
@@ -169,12 +370,36 @@ fn list(store: &Store) -> Result<()> {
         let project = text::clean(&lease.project.display().to_string(), unicode);
         let name = text::clean(&lease.name, unicode);
         writeln!(out, "{}", lease.id)?;
-        writeln!(out, "  project    {project}")?;
+        let gone = if lease.is_orphan() { " (missing)" } else { "" };
+        writeln!(out, "  project    {project}{gone}")?;
         writeln!(out, "  name       {name}")?;
-        let path = store.path(&lease).display().to_string();
-        writeln!(out, "  path       {}", text::clean(&path, unicode))?;
+        match store.path(&lease) {
+            Ok(path) => {
+                let path = path.display().to_string();
+                writeln!(out, "  path       {}", text::clean(&path, unicode))?;
+            }
+            Err(e) => warn!("sublet: {}", text::clean(&format!("{e:#}"), unicode)),
+        }
+        if let Ok(Some(space)) = store.space(&lease) {
+            writeln!(out, "  space      {}", space.name)?;
+        }
         writeln!(out, "  lifespan   {}", duration::format(lease.idle))?;
-        match store.scan(&lease, now) {
+        if let Some(note) = lease.merge_note() {
+            writeln!(out, "  or until   {}", text::clean(&note, unicode))?;
+        }
+        let agent = lease.agent.as_deref().unwrap_or("-");
+        writeln!(out, "  agent      {agent}")?;
+        let scan = match away.get(&lease.space) {
+            Some(reason) => Err(anyhow!("{reason}")),
+            None => store.scan(&lease, now),
+        };
+        if scan.is_err()
+            && !away.contains_key(&lease.space)
+            && let Err(e) = store.verify(&lease)
+        {
+            away.insert(lease.space.clone(), format!("{e:#}"));
+        }
+        match scan {
             Ok(scan) => {
                 let ago = now.saturating_sub(lease.last_used(&scan, now));
                 writeln!(out, "  size       {}", text::bytes(scan.bytes))?;
@@ -196,31 +421,118 @@ fn list(store: &Store) -> Result<()> {
     Ok(())
 }
 
-fn reap(store: &Store, dry_run: bool) -> Result<()> {
-    let unicode = text::unicode();
+/// Prints a line. Cleanup must not stop when nobody reads the output.
+fn log(line: &str) {
+    let _ = writeln!(io::stdout(), "{}", text::clean(line, text::unicode()));
+}
+
+fn describe(deleted: &Deleted) -> String {
+    format!(
+        "{} ({}, {}, {})",
+        deleted.path.display(),
+        deleted.lease.label(),
+        text::bytes(deleted.bytes),
+        deleted.reason.label()
+    )
+}
+
+fn preview(store: &Store, explain: bool) -> Result<()> {
     let mut problems = false;
-    store.reap(dry_run, |outcome| {
+    store.reap(true, &mut merge::GitHub::new(), |outcome| {
         let line = match outcome {
-            Outcome::Deleted { path, bytes } => {
-                format!(
-                    "{} deleted {} ({})",
-                    scan::now(),
-                    path.display(),
-                    text::bytes(bytes)
-                )
+            Outcome::WouldDelete(deleted) => format!("would delete {}", describe(&deleted)),
+            Outcome::WouldForget { path, .. } => {
+                format!("would forget {}, which is already gone", path.display())
             }
-            Outcome::WouldDelete { path, bytes } => {
-                format!("would delete {} ({})", path.display(), text::bytes(bytes))
-            }
+            Outcome::Merged { lease, .. } => match lease.merge_note() {
+                Some(note) => format!("would mark {} as merged: {note}", lease.id),
+                None => return,
+            },
             Outcome::Kept { what, reason } => {
-                problems |= !reason.starts_with("in use by");
-                format!("{} kept {what}: {reason}", scan::now())
+                problems = true;
+                format!("would keep {what}: {reason}")
             }
+            Outcome::Busy { what, reason } => format!("would keep {what}: {reason}"),
+            Outcome::Fresh { what, reason } if explain => format!("would keep {what}: {reason}"),
+            Outcome::Unchecked(reason) => format!("could not check for merges: {reason}"),
+            Outcome::Unavailable(reason) => reason,
+            Outcome::Fresh { .. }
+            | Outcome::Deleted(_)
+            | Outcome::Emptied { .. }
+            | Outcome::Forgotten { .. }
+            | Outcome::Trashed { .. } => return,
         };
-        let line = text::clean(&line, unicode);
-        // Deletion must not stop when nobody reads the output.
-        let _ = writeln!(io::stdout(), "{line}");
+        log(&line);
     })?;
+    ensure!(!problems, "some folders could not be checked");
+    Ok(())
+}
+
+fn reap(store: &Store) -> Result<()> {
+    let scheduled = service::is_scheduled_run();
+    if scheduled {
+        service::rotate_log(store.root());
+    }
+    let mut problems = false;
+    let mut unchecked = None;
+    let mut unavailable = Vec::new();
+    let mut gone = Vec::new();
+    let result = store.reap(false, &mut merge::GitHub::new(), |outcome| {
+        let line = match outcome {
+            Outcome::Deleted(deleted) => {
+                let line = format!("deleted {}", describe(&deleted));
+                gone.push(deleted);
+                line
+            }
+            Outcome::Forgotten { path, lease } => format!(
+                "forgot {} ({}), which was already gone",
+                path.display(),
+                lease.label()
+            ),
+            Outcome::Trashed { deleted, reason } => {
+                problems = true;
+                let path = deleted.path.display().to_string();
+                gone.push(deleted);
+                format!("moved {path} to the trash, but {reason}")
+            }
+            Outcome::Merged { lease, .. } => match lease.merge_note() {
+                Some(note) => format!("{}: {note}", lease.id),
+                None => return,
+            },
+            Outcome::Kept { what, reason } => {
+                problems = true;
+                format!("kept {what}: {reason}")
+            }
+            Outcome::Busy { what, reason } => format!("kept {what}: {reason}"),
+            Outcome::Unchecked(reason) => {
+                let line = format!("could not check for merges: {reason}");
+                unchecked = Some(reason);
+                line
+            }
+            // A disk that is often away should not fill the log.
+            Outcome::Unavailable(reason) => {
+                unavailable.push(reason.clone());
+                if scheduled {
+                    return;
+                }
+                reason
+            }
+            Outcome::Emptied { path } => format!("emptied {} from the trash", path.display()),
+            Outcome::Fresh { .. } | Outcome::WouldDelete(_) | Outcome::WouldForget { .. } => return,
+        };
+        log(&format!("{} {line}", clock::format(scan::now())));
+    });
+    notify::deleted(store, &gone);
+    if scheduled {
+        service::record_run(
+            store.root(),
+            result.is_ok() && !problems,
+            gone.len(),
+            unchecked,
+            unavailable,
+        );
+    }
+    result?;
     ensure!(!problems, "some folders could not be checked");
     Ok(())
 }

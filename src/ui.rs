@@ -2,7 +2,7 @@
 
 use crate::{
     brand, duration, procs, scan,
-    store::{Lease, Store},
+    store::{Folder, Lease, Shown, Store},
     text,
 };
 use anyhow::{Result, ensure};
@@ -25,12 +25,15 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const REFRESH: Duration = Duration::from_secs(5);
 const MIN_WIDTH: u16 = 60;
 const MIN_HEIGHT: u16 = 15;
+/// The width from which the agent is shown.
+const AGENT_WIDTH: u16 = 76;
+const MESSAGE_TIME: Duration = Duration::from_secs(8);
 
 const ASCII_BORDER: border::Set = border::Set {
     top_left: "+",
@@ -105,27 +108,75 @@ impl Status {
     }
 }
 
+/// What measuring a folder found. The rest is worked out from the lease, so a
+/// renewal shows at once.
+#[derive(Clone)]
+struct Measure {
+    bytes: u64,
+    newest: u64,
+    /// `None` when processes could not be listed.
+    busy: Option<bool>,
+}
+
 #[derive(Clone)]
 struct Item {
-    lease: Lease,
-    bytes: Option<u64>,
-    last_used: Option<u64>,
-    status: Status,
+    shown: Shown,
+    /// `None` until the folder is measured.
+    measure: Option<Result<Measure, String>>,
 }
 
 impl Item {
+    fn lease(&self) -> &Lease {
+        &self.shown.lease
+    }
+
+    fn found(&self) -> Option<&Measure> {
+        self.measure.as_ref()?.as_ref().ok()
+    }
+
+    fn bytes(&self) -> Option<u64> {
+        Some(self.found()?.bytes)
+    }
+
+    fn last_used(&self, now: u64) -> Option<u64> {
+        let found = self.found()?;
+        let scan = scan::Scan {
+            newest: found.newest,
+            bytes: found.bytes,
+        };
+        Some(self.lease().last_used(&scan, now))
+    }
+
     fn left(&self, now: u64) -> Option<u64> {
-        let used = now.saturating_sub(self.last_used?);
-        Some(self.lease.idle.saturating_sub(used))
+        let due = self.lease().due_at(self.last_used(now)?);
+        Some(due.saturating_sub(now))
+    }
+
+    fn status(&self, now: u64) -> Status {
+        match &self.measure {
+            None => Status::Checking,
+            Some(Err(_) | Ok(Measure { busy: None, .. })) => Status::Unreadable,
+            Some(Ok(Measure {
+                busy: Some(true), ..
+            })) => Status::Active,
+            Some(Ok(_)) => match self.last_used(now) {
+                Some(used) if self.lease().is_due(used, now) => Status::Due,
+                _ => Status::Idle,
+            },
+        }
     }
 }
 
 enum Update {
     /// The leases that exist, before their folders are measured.
-    Leases(Vec<Lease>, usize),
-    Measured(Item),
+    Leases(Vec<Shown>, usize),
+    Measured(String, Folder, Result<Measure, String>),
     Free(u64),
+    /// The result of a change.
     Message(String),
+    /// Why records or processes cannot be read, if they cannot.
+    ListError(Option<String>),
+    ProcessError(Option<String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -161,11 +212,14 @@ impl Sort {
 enum Dialog {
     Release {
         id: String,
+        folder: Folder,
         what: String,
     },
     Lifespan {
         id: String,
+        folder: Folder,
         what: String,
+        current: String,
         input: String,
         error: bool,
     },
@@ -175,8 +229,8 @@ enum Dialog {
 enum Action {
     None,
     Quit,
-    Release(String),
-    SetIdle(String, u64),
+    Release(String, Folder),
+    SetIdle(String, Folder, u64),
 }
 
 struct App {
@@ -189,6 +243,10 @@ struct App {
     selected: Option<String>,
     dialog: Option<Dialog>,
     message: String,
+    /// When the message goes away, unless a change is running.
+    message_end: Option<Instant>,
+    list_error: Option<String>,
+    process_error: Option<String>,
     now: u64,
     /// Only the resize message is visible.
     small: bool,
@@ -206,6 +264,9 @@ impl App {
             selected: None,
             dialog: None,
             message: String::new(),
+            message_end: None,
+            list_error: None,
+            process_error: None,
             now: scan::now(),
             small: false,
         }
@@ -218,58 +279,126 @@ impl App {
                 let mut old: HashMap<_, _> = self
                     .items
                     .drain(..)
-                    .map(|item| (item.lease.id.clone(), item))
+                    .map(|item| (item.lease().id.clone(), item))
                     .collect();
                 self.items = leases
                     .into_iter()
-                    .map(|lease| match old.remove(&lease.id) {
-                        Some(item) => Item { lease, ..item },
-                        None => Item {
-                            lease,
-                            bytes: None,
-                            last_used: None,
-                            status: Status::Checking,
-                        },
+                    .map(|shown| {
+                        // A new folder has not been measured.
+                        let measure = old
+                            .remove(&shown.lease.id)
+                            .filter(|item| item.shown.folder == shown.folder)
+                            .and_then(|item| item.measure);
+                        Item { shown, measure }
                     })
                     .collect();
                 self.bad = bad;
                 self.loaded = true;
                 self.arrange(index);
             }
-            Update::Measured(item) => {
+            Update::Measured(id, folder, measure) => {
                 let index = self.index();
-                if let Some(slot) = self.items.iter_mut().find(|i| i.lease.id == item.lease.id) {
-                    // The listed record is newer than the measured one.
-                    let lease = slot.lease.clone();
-                    *slot = Item { lease, ..item };
+                let same = |i: &&mut Item| i.lease().id == id && i.shown.folder == folder;
+                // A folder that was replaced meanwhile is measured next time.
+                if let Some(item) = self.items.iter_mut().find(same) {
+                    item.measure = Some(measure);
                 }
                 self.arrange(index);
             }
             Update::Free(bytes) => self.free = Some(bytes),
-            Update::Message(message) => self.message = message,
+            Update::Message(message) => {
+                self.message = message;
+                self.message_end = Some(Instant::now() + MESSAGE_TIME);
+            }
+            Update::ListError(error) => self.list_error = error,
+            Update::ProcessError(error) => self.process_error = error,
         }
+    }
+
+    /// Shows a message until the running change finishes.
+    fn working(&mut self) {
+        self.message = "Working".into();
+        self.message_end = None;
+    }
+
+    fn clear_message(&mut self) {
+        if self.message_end.take().is_some() {
+            self.message.clear();
+        }
+    }
+
+    /// The line below the table.
+    fn note(&self) -> String {
+        if !self.message.is_empty() {
+            return self.message.clone();
+        }
+        if let Some(error) = &self.list_error {
+            return error.clone();
+        }
+        let selected = self.index().map(|i| &self.items[i]);
+        let mut note = match selected {
+            None => String::new(),
+            Some(item) => {
+                let lease = item.lease();
+                let mut note = String::new();
+                // A long path may be cut off, so it comes last.
+                if let Some(agent) = &lease.agent {
+                    note.push_str(&format!("agent: {agent}  "));
+                }
+                if item.shown.orphan {
+                    note.push_str("(missing) ");
+                }
+                note.push_str(&lease.project.display().to_string());
+                if let Some(merge) = lease.merge_note() {
+                    note = format!("until: {merge}  {note}");
+                }
+                if let Some(Err(error)) = &item.measure {
+                    note = format!("{error}  {note}");
+                }
+                note
+            }
+        };
+        if let Some(error) = &self.process_error {
+            note = format!("{error}  {note}");
+        }
+        if self.bad > 0 {
+            note = format!(
+                "{} unreadable records. Run `sublet list`.  {note}",
+                self.bad
+            );
+        }
+        note
     }
 
     fn index(&self) -> Option<usize> {
         let id = self.selected.as_ref()?;
-        self.items.iter().position(|item| item.lease.id == *id)
+        self.items.iter().position(|item| item.lease().id == *id)
     }
 
     /// Sorts, and keeps the same lease selected. If it is gone, selects the row
     /// that took its place.
     fn arrange(&mut self, index: Option<usize>) {
         let now = self.now;
+        // Breaks ties the same way each time.
+        let place = |item: &Item| {
+            let lease = item.lease();
+            (lease.project.clone(), lease.name.clone())
+        };
         match self.sort {
-            Sort::Due => self.items.sort_by_key(|i| i.left(now).unwrap_or(u64::MAX)),
-            Sort::Size => self.items.sort_by_key(|i| std::cmp::Reverse(i.bytes)),
-            Sort::Used => self.items.sort_by_key(|i| std::cmp::Reverse(i.last_used)),
-            Sort::Project => self.items.sort_by(|a, b| {
-                (&a.lease.project, &a.lease.name).cmp(&(&b.lease.project, &b.lease.name))
-            }),
+            Sort::Due => self
+                .items
+                .sort_by_cached_key(|i| (i.left(now).unwrap_or(u64::MAX), place(i))),
+            Sort::Size => self
+                .items
+                .sort_by_cached_key(|i| (std::cmp::Reverse(i.bytes()), place(i))),
+            Sort::Used => self
+                .items
+                .sort_by_cached_key(|i| (std::cmp::Reverse(i.last_used(now)), place(i))),
+            Sort::Project => self.items.sort_by_cached_key(place),
         }
         if self.index().is_none() {
             let index = index.unwrap_or(0).min(self.items.len().saturating_sub(1));
-            self.selected = self.items.get(index).map(|item| item.lease.id.clone());
+            self.selected = self.items.get(index).map(|item| item.lease().id.clone());
         }
     }
 
@@ -280,26 +409,27 @@ impl App {
             .unwrap_or(0)
             .saturating_add_signed(by)
             .min(last);
-        self.selected = self.items.get(index).map(|item| item.lease.id.clone());
+        self.selected = self.items.get(index).map(|item| item.lease().id.clone());
     }
 
     /// The whole project path, or its end when it is too long for a dialog.
     fn locate(&self, lease: &Lease) -> String {
         let path = text::clean(&lease.project.display().to_string(), self.theme.unicode);
-        let count = path.chars().count();
-        if count <= 50 {
+        if Line::raw(path.as_str()).width() <= 50 {
             return path;
         }
-        format!("...{}", path.chars().skip(count - 47).collect::<String>())
+        // Wide characters take two cells.
+        let mut end = path.as_str();
+        while Line::raw(end).width() > 47 {
+            let mut chars = end.chars();
+            chars.next();
+            end = chars.as_str();
+        }
+        format!("...{end}")
     }
 
     fn describe(&self, lease: &Lease) -> String {
-        let project = lease
-            .project
-            .file_name()
-            .unwrap_or(lease.project.as_os_str());
-        let text = format!("{} / {}", project.to_string_lossy(), lease.name);
-        text::clean(&text, self.theme.unicode)
+        text::clean(&lease.label(), self.theme.unicode)
     }
 
     fn key(&mut self, key: KeyEvent) -> Action {
@@ -316,22 +446,25 @@ impl App {
                 _ => Action::None,
             };
         }
+        self.clear_message();
         match self.dialog.take() {
-            Some(Dialog::Release { id, what }) => match key.code {
-                KeyCode::Char('y' | 'Y') => return Action::Release(id),
+            Some(Dialog::Release { id, folder, what }) => match key.code {
+                KeyCode::Char('y' | 'Y') => return Action::Release(id, folder),
                 KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {}
-                _ => self.dialog = Some(Dialog::Release { id, what }),
+                _ => self.dialog = Some(Dialog::Release { id, folder, what }),
             },
             Some(Dialog::Lifespan {
                 id,
+                folder,
                 what,
+                current,
                 mut input,
                 mut error,
             }) => {
                 match key.code {
                     KeyCode::Esc => return Action::None,
                     KeyCode::Enter => match duration::parse(&input) {
-                        Ok(idle) => return Action::SetIdle(id, idle),
+                        Ok(idle) => return Action::SetIdle(id, folder, idle),
                         Err(_) => error = true,
                     },
                     KeyCode::Backspace => {
@@ -346,13 +479,15 @@ impl App {
                 }
                 self.dialog = Some(Dialog::Lifespan {
                     id,
+                    folder,
                     what,
+                    current,
                     input,
                     error,
                 });
             }
             None => {
-                let chosen = self.index().map(|i| &self.items[i].lease);
+                let chosen = self.index().map(|i| &self.items[i].shown);
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
                     KeyCode::Up | KeyCode::Char('k') => self.step(-1),
@@ -366,15 +501,26 @@ impl App {
                         self.arrange(self.index());
                     }
                     KeyCode::Char('r') => {
-                        self.dialog = chosen.map(|lease| Dialog::Release {
-                            id: lease.id.clone(),
-                            what: self.locate(lease),
+                        self.dialog = chosen.map(|shown| Dialog::Release {
+                            id: shown.lease.id.clone(),
+                            folder: shown.folder,
+                            what: self.locate(&shown.lease),
                         });
                     }
                     KeyCode::Char('e') => {
-                        self.dialog = chosen.map(|lease| Dialog::Lifespan {
-                            id: lease.id.clone(),
-                            what: self.locate(lease),
+                        self.dialog = chosen.map(|shown| Dialog::Lifespan {
+                            id: shown.lease.id.clone(),
+                            folder: shown.folder,
+                            what: self.locate(&shown.lease),
+                            current: format!(
+                                "Now {}{}",
+                                duration::format(shown.lease.idle),
+                                if shown.lease.merge.is_some() {
+                                    ", or sooner after a merge"
+                                } else {
+                                    ""
+                                }
+                            ),
                             input: String::new(),
                             error: false,
                         });
@@ -396,18 +542,16 @@ impl App {
             frame.render_widget(paragraph, area);
             return;
         }
-        let note = match (self.message.is_empty(), self.bad) {
-            (false, _) => self.message.clone(),
-            (true, 0) => self
-                .index()
-                .map(|i| self.items[i].lease.project.display().to_string())
-                .unwrap_or_default(),
-            (true, n) => format!("{n} unreadable records. Run `sublet list`."),
-        };
+        if self.message_end.is_some_and(|end| Instant::now() >= end) {
+            self.clear_message();
+        }
+        let note = self.note();
         let note = text::clean(&note, self.theme.unicode);
         let width = Line::raw(note.as_str()).width();
         let note = Paragraph::new(note).wrap(Wrap { trim: true });
-        let height = width.div_ceil(usize::from(area.width)).clamp(1, 3) as u16;
+        // Wrapping at words leaves gaps, so allow for one more line.
+        let lines = width.div_ceil(usize::from(area.width));
+        let height = (lines + usize::from(lines > 1)).clamp(1, 4) as u16;
         let [header, body, message, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
@@ -442,11 +586,8 @@ impl App {
 
     fn render_header(&self, frame: &mut Frame, area: Rect) {
         let bold = self.theme.fg(Color::Cyan).add_modifier(Modifier::BOLD);
-        let total: u64 = self.items.iter().filter_map(|item| item.bytes).sum();
-        let pending = self
-            .items
-            .iter()
-            .any(|item| item.status == Status::Checking);
+        let total: u64 = self.items.iter().filter_map(Item::bytes).sum();
+        let pending = self.items.iter().any(|item| item.measure.is_none());
         let leases = match self.items.len() {
             1 => "1 lease".to_string(),
             n => format!("{n} leases"),
@@ -483,29 +624,39 @@ impl App {
     }
 
     fn render_table(&self, frame: &mut Frame, area: Rect) {
+        let agents = area.width >= AGENT_WIDTH;
         let rows = self.items.iter().map(|item| {
-            let ago = item.last_used.map_or("-".into(), |used| {
+            let lease = item.lease();
+            let ago = item.last_used(self.now).map_or("-".into(), |used| {
                 duration::format(self.now.saturating_sub(used))
             });
             let left = item.left(self.now).map_or("-".into(), duration::format);
-            let style = self.theme.fg(item.status.color());
-            Row::new([
-                Cell::new(self.describe(&item.lease)),
-                Cell::new(item.bytes.map_or("-".into(), text::bytes)),
+            let status = item.status(self.now);
+            let mut cells = vec![
+                Cell::new(self.describe(lease)),
+                Cell::new(item.bytes().map_or("-".into(), text::bytes)),
                 Cell::new(ago),
                 Cell::new(left),
-                Cell::new(Span::styled(item.status.label(), style)),
-            ])
+                Cell::new(Span::styled(status.label(), self.theme.fg(status.color()))),
+            ];
+            if agents {
+                cells.insert(1, Cell::new(lease.agent.as_deref().unwrap_or("-")));
+            }
+            Row::new(cells)
         });
-        let widths = [
+        let mut widths = vec![
             Constraint::Min(14),
             Constraint::Length(9),
             Constraint::Length(8),
             Constraint::Length(8),
             Constraint::Length(8),
         ];
-        let header = Row::new(["PROJECT / NAME", "SIZE", "USED", "EXPIRES", "STATUS"])
-            .style(Style::new().add_modifier(Modifier::BOLD));
+        let mut titles = vec!["PROJECT / NAME", "SIZE", "USED", "EXPIRES", "STATUS"];
+        if agents {
+            widths.insert(1, Constraint::Length(11));
+            titles.insert(1, "AGENT");
+        }
+        let header = Row::new(titles).style(Style::new().add_modifier(Modifier::BOLD));
         let table = Table::new(rows, widths)
             .header(header)
             .block(self.theme.block())
@@ -517,7 +668,7 @@ impl App {
 
     fn render_dialog(&self, frame: &mut Frame, area: Rect, dialog: &Dialog) {
         let (title, lines) = match dialog {
-            Dialog::Release { what, id } => (
+            Dialog::Release { what, id, .. } => (
                 " Release ",
                 vec![
                     Line::raw("Delete this folder and everything in it?"),
@@ -529,14 +680,17 @@ impl App {
             ),
             Dialog::Lifespan {
                 what,
+                current,
                 input,
                 error,
                 id,
+                ..
             } => (
                 " Lifespan ",
                 vec![
                     Line::raw(what.clone()),
                     Line::raw(id.clone()),
+                    Line::raw(current.clone()),
                     Line::raw(format!("Delete after this long unused: {input}_")),
                     Line::raw(if *error {
                         "Use 15m to 365d, such as 12h, 2d or 1mo"
@@ -583,51 +737,73 @@ impl From<mpsc::SendError<Update>> for Closed {
 
 /// Reads the records, which stays fast while folders are measured.
 fn list(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
-    match store.list() {
-        Ok((leases, bad)) => updates.send(Update::Leases(leases, bad.len()))?,
-        Err(e) => updates.send(Update::Message(format!("{e:#}")))?,
+    let result = store.show();
+    let error = result.as_ref().err().map(|e| format!("{e:#}"));
+    updates.send(Update::ListError(error))?;
+    if let Ok((leases, bad)) = result {
+        updates.send(Update::Leases(leases, bad.len()))?;
     }
-    if let Ok(stat) = rustix::fs::statvfs(store.root()) {
-        updates.send(Update::Free(stat.f_bavail.saturating_mul(stat.f_frsize)))?;
+    if let Ok(free) = crate::space::free(store.root()) {
+        updates.send(Update::Free(free))?;
     }
     Ok(())
 }
 
 fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
-    let Ok((leases, _)) = store.list() else {
+    let Ok((mut leases, _)) = store.list() else {
         return Ok(());
     };
-    if leases.is_empty() {
-        return Ok(());
-    }
-    let busy = procs::in_use(&store.leases());
+    // A disk that is slow comes after the sublet folder, and is waited for once.
+    leases.sort_by_key(|lease| lease.space.is_some());
+    let mut checked: HashMap<_, Result<Option<procs::InUse>, String>> = HashMap::new();
+    let mut error = None;
     for lease in leases {
-        let now = scan::now();
-        let item = match store.scan(&lease, now) {
-            Ok(scan) => {
-                let last_used = lease.last_used(&scan, now);
-                let status = match &busy {
-                    Err(_) => Status::Unreadable,
-                    Ok(busy) if busy.contains_key(&lease.id) => Status::Active,
-                    Ok(_) if lease.is_due(last_used, now) => Status::Due,
-                    Ok(_) => Status::Idle,
-                };
-                Item {
-                    lease,
-                    bytes: Some(scan.bytes),
-                    last_used: Some(last_used),
-                    status,
-                }
+        let busy = checked.entry(lease.space.clone()).or_insert_with(|| {
+            store.verify(&lease).map_err(|e| format!("{e:#}"))?;
+            let busy = store.leases_of(&lease).and_then(|dir| procs::in_use(&dir));
+            if busy.is_err() {
+                store.verify(&lease).map_err(|e| format!("{e:#}"))?;
             }
-            Err(_) => Item {
-                lease,
-                bytes: None,
-                last_used: None,
-                status: Status::Unreadable,
-            },
+            error = error
+                .take()
+                .or(busy.as_ref().err().map(|e| format!("{e:#}")));
+            Ok(busy.ok())
+        });
+        let mut folder = None;
+        let measure = match &busy {
+            Err(e) => Err(e.clone()),
+            Ok(busy) => store
+                .folder(&lease)
+                .and_then(|before| {
+                    folder = before;
+                    let scan = store.scan(&lease, scan::now())?;
+                    Ok((scan, store.folder(&lease)? == before))
+                })
+                .map_err(|e| format!("{e:#}"))
+                .map(|(scan, same)| {
+                    let measure = Measure {
+                        bytes: scan.bytes,
+                        newest: scan.newest,
+                        busy: busy.as_ref().map(|busy| busy.contains_key(&lease.id)),
+                    };
+                    (measure, same)
+                }),
         };
-        updates.send(Update::Measured(item))?;
+        if let (Ok(_), Err(_)) = (&busy, &measure)
+            && let Err(e) = store.verify(&lease)
+        {
+            *busy = Err(format!("{e:#}"));
+        }
+        let measure = match measure {
+            // Replaced meanwhile, so it is measured next time.
+            Ok((_, false)) => continue,
+            Ok((measure, true)) => Ok(measure),
+            Err(e) => Err(e),
+        };
+        updates.send(Update::ProcessError(error.clone()))?;
+        updates.send(Update::Measured(lease.id, folder, measure))?;
     }
+    updates.send(Update::ProcessError(error))?;
     Ok(())
 }
 
@@ -687,6 +863,9 @@ fn drive(
         thread::spawn(move || repeat(&woken_measure, || measure(&store, &updates)));
     }
     let mut app = App::new(Theme::from_env());
+    if crate::setup::is_outdated() {
+        app.update(Update::Message(crate::setup::OUTDATED.into()));
+    }
     let mut work = Vec::new();
     while !stop.load(Ordering::Relaxed) {
         while let Ok(update) = inbox.try_recv() {
@@ -707,16 +886,20 @@ fn drive(
         let job: Box<dyn FnOnce(&Store) -> String + Send> = match action {
             Action::None => continue,
             Action::Quit => break,
-            Action::Release(id) => Box::new(move |store| match store.release(&id) {
-                Ok(bytes) => format!("Released {id} ({})", text::bytes(bytes)),
-                Err(e) => format!("{e:#}"),
-            }),
-            Action::SetIdle(id, idle) => Box::new(move |store| match store.set_idle(&id, idle) {
-                Ok(()) => format!("{id} now lasts {}", duration::format(idle)),
-                Err(e) => format!("{e:#}"),
-            }),
+            Action::Release(id, folder) => {
+                Box::new(move |store| match store.release_shown(&id, folder) {
+                    Ok(released) => released.describe(&id),
+                    Err(e) => format!("{e:#}"),
+                })
+            }
+            Action::SetIdle(id, folder, idle) => {
+                Box::new(move |store| match store.set_idle(&id, folder, idle) {
+                    Ok(()) => format!("{id} now lasts {}", duration::format(idle)),
+                    Err(e) => format!("{e:#}"),
+                })
+            }
         };
-        app.message = "Working".into();
+        app.working();
         let (store, updates) = (store.clone(), updates.clone());
         let wakes = [wake.clone(), wake_measure.clone()];
         work.push(thread::spawn(move || {
@@ -750,24 +933,31 @@ mod tests {
         .unwrap()
     }
 
+    const FOLDER: Folder = Some((1, 2, 3, 4));
+
+    fn shown(id: &str, project: &str) -> Shown {
+        Shown {
+            lease: lease(id, project),
+            folder: FOLDER,
+            orphan: false,
+        }
+    }
+
     fn app(unicode: bool, color: bool) -> App {
         let mut app = App::new(Theme { unicode, color });
         app.now = 1_000_000;
         app.update(Update::Leases(
-            vec![lease("a", "/x/my-app"), lease("b", "/x/api")],
+            vec![shown("a", "/x/my-app"), shown("b", "/x/api")],
             0,
         ));
-        for (id, bytes, used) in [("a", 84_200_000_000, 999_000), ("b", 5_000, 800_000)] {
-            app.update(Update::Measured(Item {
-                lease: lease(id, if id == "a" { "/x/my-app" } else { "/x/api" }),
-                bytes: Some(bytes),
-                last_used: Some(used),
-                status: if id == "a" {
-                    Status::Active
-                } else {
-                    Status::Due
-                },
-            }));
+        app.selected = Some("a".into());
+        for (id, bytes, newest) in [("a", 84_200_000_000, 999_000), ("b", 5_000, 800_000)] {
+            let measure = Measure {
+                bytes,
+                newest,
+                busy: Some(id == "a"),
+            };
+            app.update(Update::Measured(id.into(), FOLDER, Ok(measure)));
         }
         app
     }
@@ -824,7 +1014,7 @@ mod tests {
     #[test]
     fn ascii_output_is_ascii() {
         let mut app = app(false, true);
-        app.update(Update::Leases(vec![lease("c", "/x/caf\u{e9}\u{202e}")], 0));
+        app.update(Update::Leases(vec![shown("c", "/x/caf\u{e9}\u{202e}")], 0));
         for code in [
             KeyCode::Null,
             KeyCode::Char('r'),
@@ -857,7 +1047,7 @@ mod tests {
     #[test]
     fn control_characters_are_replaced() {
         let mut app = app(true, true);
-        app.update(Update::Leases(vec![lease("c", "/x/a\x1b[31m\u{9b}")], 0));
+        app.update(Update::Leases(vec![shown("c", "/x/a\x1b[31m\u{9b}")], 0));
         app.update(Update::Message("bad\x1b[2J".into()));
         let (text, _) = draw(&mut app, 80, 20);
         assert!(!text.chars().any(char::is_control));
@@ -871,11 +1061,11 @@ mod tests {
         assert!(draw(&mut app, 60, 15).0.contains("Delete this folder"));
         let (text, _) = draw(&mut app, 60, 15);
         assert!(text.contains("/x/my-app") && text.contains("y delete"));
-        app.update(Update::Leases(vec![lease("b", "/x/api")], 0));
+        app.update(Update::Leases(vec![shown("b", "/x/api")], 0));
         assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
         assert_eq!(
             press(&mut app, KeyCode::Char('y')),
-            Action::Release("a".into())
+            Action::Release("a".into(), FOLDER)
         );
         for cancel in [KeyCode::Char('n'), KeyCode::Esc] {
             press(&mut app, KeyCode::Char('r'));
@@ -894,7 +1084,7 @@ mod tests {
         press(&mut app, KeyCode::Char('d'));
         assert_eq!(
             press(&mut app, KeyCode::Enter),
-            Action::SetIdle("a".into(), 259_200)
+            Action::SetIdle("a".into(), FOLDER, 259_200)
         );
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
@@ -909,11 +1099,11 @@ mod tests {
             assert_eq!(app.selected.as_deref(), Some("a"));
         }
         app.update(Update::Leases(
-            vec![lease("c", "/x/c"), lease("a", "/x/my-app")],
+            vec![shown("c", "/x/c"), shown("a", "/x/my-app")],
             0,
         ));
         assert_eq!(app.selected.as_deref(), Some("a"));
-        app.update(Update::Leases(vec![lease("c", "/x/c")], 0));
+        app.update(Update::Leases(vec![shown("c", "/x/c")], 0));
         assert_eq!(app.selected.as_deref(), Some("c"));
         app.update(Update::Leases(vec![], 0));
         assert_eq!(app.selected, None);
@@ -940,5 +1130,217 @@ mod tests {
             press(&mut app, code);
             assert!(app.index().is_some());
         }
+    }
+
+    #[test]
+    fn a_renewal_shows_at_once() {
+        let mut app = app(true, true);
+        let row = |app: &mut App| {
+            let text = draw(app, 100, 20).0;
+            let start = text.find("api / build").unwrap();
+            text[start..].chars().take(97).collect::<String>()
+        };
+        assert!(row(&mut app).contains("due"));
+        let mut renewed = shown("b", "/x/api");
+        renewed.lease.last_lease = 1_000_000;
+        renewed.lease.idle = 7 * 86_400;
+        app.update(Update::Leases(vec![renewed], 0));
+        for _ in 0..2 {
+            let row = row(&mut app);
+            assert!(
+                row.contains("idle") && row.contains(" 7d ") && !row.contains("due"),
+                "{row}"
+            );
+            // A measurement that started before the renewal.
+            let measure = Measure {
+                bytes: 1,
+                newest: 800_000,
+                busy: Some(false),
+            };
+            app.update(Update::Measured("b".into(), FOLDER, Ok(measure)));
+        }
+    }
+
+    #[test]
+    fn a_replaced_folder_is_measured_again_and_keeps_the_dialog_target() {
+        let mut app = app(true, true);
+        press(&mut app, KeyCode::Char('r'));
+        let mut replaced = shown("a", "/x/my-app");
+        replaced.folder = Some((1, 9, 9, 9));
+        app.update(Update::Leases(vec![replaced], 0));
+        assert!(draw(&mut app, 100, 20).0.contains("checking"));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::Release("a".into(), FOLDER)
+        );
+    }
+
+    #[test]
+    fn messages_go_away_and_errors_stay() {
+        let mut app = app(true, true);
+        app.update(Update::Message("Released x".into()));
+        assert!(draw(&mut app, 100, 20).0.contains("Released x"));
+        press(&mut app, KeyCode::Down);
+        assert!(!draw(&mut app, 100, 20).0.contains("Released x"));
+        app.working();
+        press(&mut app, KeyCode::Down);
+        assert!(draw(&mut app, 100, 20).0.contains("Working"));
+        app.update(Update::Message("done".into()));
+        app.message_end = Some(Instant::now());
+        app.update(Update::ProcessError(Some("lsof broke".into())));
+        app.update(Update::Measured(
+            "a".into(),
+            FOLDER,
+            Err("cannot read f".into()),
+        ));
+        press(&mut app, KeyCode::Home);
+        app.selected = Some("a".into());
+        let text = draw(&mut app, 100, 20).0;
+        for part in ["lsof broke", "cannot read f", "/x/my-app", "error"] {
+            assert!(text.contains(part), "{part}");
+        }
+        app.update(Update::ProcessError(None));
+        assert!(!draw(&mut app, 100, 20).0.contains("lsof broke"));
+        app.update(Update::ListError(Some("no records".into())));
+        assert!(draw(&mut app, 100, 20).0.contains("no records"));
+    }
+
+    #[test]
+    fn shows_the_agent_missing_projects_and_merges() {
+        let mut app = app(true, true);
+        let mut item = shown("a", "/x/my-app");
+        item.orphan = true;
+        item.lease.agent = Some("claude".into());
+        item.lease.merge = Some(Default::default());
+        app.update(Update::Leases(vec![item, shown("b", "/x/api")], 0));
+        let wide = draw(&mut app, 100, 20).0;
+        for part in ["AGENT", "claude", "(missing)", "until: merge"] {
+            assert!(wide.contains(part), "{part}");
+        }
+        let narrow = draw(&mut app, 60, 15).0;
+        assert!(!narrow.contains("AGENT") && narrow.contains("agent: claude"));
+        press(&mut app, KeyCode::Char('e'));
+        assert!(
+            draw(&mut app, 60, 15)
+                .0
+                .contains("Now 2d, or sooner after a merge")
+        );
+    }
+
+    #[test]
+    fn wide_paths_keep_their_end() {
+        let mut app = app(true, true);
+        let path = format!("/x/{}/final-name", "\u{6771}".repeat(26));
+        app.update(Update::Leases(vec![shown("c", &path)], 0));
+        press(&mut app, KeyCode::Char('r'));
+        assert!(draw(&mut app, 80, 20).0.contains("/final-name"));
+    }
+
+    #[test]
+    fn ties_sort_by_project() {
+        let mut app = app(true, true);
+        app.update(Update::Leases(
+            vec![shown("z", "/x/z"), shown("y", "/x/a")],
+            0,
+        ));
+        for _ in 0..4 {
+            assert_eq!(app.items[0].lease().id, "y");
+            press(&mut app, KeyCode::Char('s'));
+        }
+    }
+
+    /// What `measure` sends for each lease, and the last process error.
+    type Sent = Vec<(String, Folder, Result<Measure, String>)>;
+    fn measured(store: &Store) -> (Sent, Option<String>) {
+        let (send, receive) = mpsc::channel();
+        assert!(measure(store, &send).is_ok());
+        drop(send);
+        let (mut sent, mut error) = (Vec::new(), None);
+        for update in receive {
+            match update {
+                Update::Measured(id, folder, result) => sent.push((id, folder, result)),
+                Update::ProcessError(e) => error = e,
+                _ => {}
+            }
+        }
+        (sent, error)
+    }
+
+    #[test]
+    fn measures_each_disk_by_itself_and_reports_one_that_is_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let store = Store::at(&base.join("home")).unwrap();
+        let lease = |name: &str| {
+            let cwd = base.join(name);
+            std::fs::create_dir(&cwd).unwrap();
+            store.lease(&cwd, Some("x"), Some(3600), None).unwrap()
+        };
+        // Its ID sorts last.
+        let (local, _) = lease("z");
+        let disk = base.join("disk");
+        crate::space::add(&store, &disk, Some("d".into()), None, None).unwrap();
+        let (away, path) = lease("a");
+        let (second, _) = lease("b");
+        assert!(away.space.is_some() && local.space.is_none());
+
+        let open = std::fs::File::create(path.join("f")).unwrap();
+        let (sent, error) = measured(&store);
+        assert_eq!((sent.len(), error), (3, None));
+        assert_eq!(sent[0].0, local.id);
+        for (id, folder, result) in &sent {
+            let lease = [&local, &away, &second]
+                .into_iter()
+                .find(|l| l.id == *id)
+                .unwrap();
+            assert!(folder.is_some());
+            assert_eq!(*folder, store.folder(lease).unwrap());
+            let busy = result.as_ref().unwrap().busy;
+            assert_eq!(busy, Some(*id == away.id), "{id}");
+        }
+        drop(open);
+
+        std::fs::rename(&disk, base.join("off")).unwrap();
+        let (sent, error) = measured(&store);
+        assert_eq!((sent.len(), error), (3, None));
+        assert!(sent[0].0 == local.id && sent[0].2.is_ok());
+        for (id, folder, result) in &sent[1..] {
+            let reason = result.as_ref().err().expect(id);
+            assert!(reason.contains("space d is not available"), "{reason}");
+            assert_eq!(*folder, None);
+        }
+        let shown = store.show().unwrap().0;
+        assert!(
+            shown
+                .iter()
+                .all(|s| s.folder.is_some() == s.lease.space.is_none())
+        );
+    }
+
+    #[test]
+    fn use_is_unknown_when_processes_cannot_be_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(&dir.path().join("home")).unwrap();
+        let cwd = dir.path().join("a");
+        std::fs::create_dir(&cwd).unwrap();
+        store.lease(&cwd, Some("x"), Some(3600), None).unwrap();
+        std::fs::rename(store.leases(), dir.path().join("moved")).unwrap();
+        let (sent, error) = measured(&store);
+        assert_eq!(sent[0].2.as_ref().ok().unwrap().busy, None);
+        assert!(error.is_some());
+    }
+
+    #[test]
+    fn a_measurement_of_another_folder_is_dropped() {
+        let mut app = app(true, true);
+        let measure = Measure {
+            bytes: 1,
+            newest: 0,
+            busy: Some(false),
+        };
+        let other = Some((1, 9, 9, 9));
+        app.update(Update::Measured("a".into(), other, Ok(measure)));
+        let item = app.items.iter().find(|i| i.lease().id == "a").unwrap();
+        assert_eq!(item.bytes(), Some(84_200_000_000));
     }
 }

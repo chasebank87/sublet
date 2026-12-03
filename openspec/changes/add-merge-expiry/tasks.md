@@ -1,0 +1,8 @@
+- [x] 1.1 Bounded child processes
+- [x] 1.2 Merge tracking, with tests for each state of a pull request and worktree
+- [x] 1.3 Notifications, tested with a local server
+- [x] 1.4 Agent detection
+- [x] 1.5 Bug fixes B1 to B14 and B16
+- [x] 1.6 Release by name, explain, log, status, missing projects, sandbox error, dashboard polish
+- [x] 1.7 CI workflow
+- [x] 1.8 README and rule

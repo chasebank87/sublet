@@ -21,7 +21,9 @@ pub fn clean(text: &str, unicode: bool) -> String {
     text.chars()
         .map(|c| match c {
             '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => '?',
-            '\u{feff}' => '?',
+            // Invisible and direction marks.
+            '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}' => '?',
+            '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}' => '?',
             c if c.is_control() || (!unicode && !c.is_ascii()) => '?',
             c => c,
         })
@@ -51,6 +53,11 @@ mod tests {
     fn removes_control_and_direction_characters() {
         assert_eq!(clean("a\x1b[31m\n\u{202e}é", true), "a?[31m??é");
         assert_eq!(clean("é\u{9b}", false), "??");
+        assert_eq!(
+            clean("a\u{61c}\u{ad}\u{180e}\u{fffa}\u{e0041}b", true),
+            "a?????b"
+        );
+        assert_eq!(clean("東京 عربي 👍", true), "東京 عربي 👍");
     }
 
     #[test]
