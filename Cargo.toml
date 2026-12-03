@@ -1,0 +1,24 @@
+[package]
+name = "sublet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Disposable storage for AI agents that cleans itself up when idle"
+license = "MIT"
+repository = "https://github.com/chasebank87/sublet"
+readme = "README.md"
+keywords = ["cli", "agents", "cleanup", "storage", "lease"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+ratatui = "0.30.2"
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.3"
+signal-hook = "0.4.6"
+
+[dev-dependencies]
+tempfile = "3.27.0"
