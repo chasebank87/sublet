@@ -1,0 +1,5 @@
+- [x] 1.1 Space list, marker and checks
+- [x] 1.2 Choosing, moving and releasing
+- [x] 1.3 Cleanup with disconnected disks, and folders left behind
+- [x] 1.4 `setup --update` and its notice
+- [x] 1.5 README and rule

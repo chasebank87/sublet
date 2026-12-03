@@ -31,22 +31,70 @@ To build it yourself, use Rust 1.89 or later and `cargo install --git https://gi
 
 `setup` asks before each change, and the default answer is no. `sublet instructions` prints the rule if you prefer to add it yourself, and `sublet setup --remove` takes it out again.
 
+After an upgrade, run `sublet setup --update`. It updates the rules and skills that are installed, adds none, and keeps a skill that you changed. `sublet top` and `sublet service status` say when one is out of date.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
-| `sublet lease [--name NAME] [--idle 2d]` | Lease a folder and print its path |
+| `sublet lease [--name NAME] [--idle 2d] [--until merge\|idle]` | Lease a folder and print its path |
 | `sublet list` | Show every lease |
 | `sublet top` | Open the dashboard |
-| `sublet release ID` | Delete a folder now |
-| `sublet reap [--dry-run]` | Delete idle folders |
+| `sublet release ID` or `--name NAME` | Delete a folder now |
+| `sublet reap [--dry-run [--explain]]` | Delete idle and merged folders, or show what would happen and why |
+| `sublet notify ntfy\|off\|status\|test` | Send a message when cleanup deletes folders |
 | `sublet service install\|status\|uninstall` | Manage scheduled cleanup |
 | `sublet instructions [--skill]` | Print the rule for agents |
-| `sublet setup [--remove]` | Add or remove the rule |
+| `sublet space add\|list\|set\|remove` | Choose other disks for leased folders |
+| `sublet setup [--update\|--remove]` | Add, update or remove the rule |
 
 Lifespans run from 15 minutes to 365 days, in `m`, `h`, `d`, `w` or `mo` (30 days). The default is 7 days.
 
-Everything is stored in `~/.sublet`. Set `SUBLET_HOME` to use another folder, which the service does not clean. The dashboard honors `NO_COLOR`, and `SUBLET_ASCII=1` turns off Unicode.
+Everything is stored in `~/.sublet`, unless you add a storage space. Set `SUBLET_HOME` to use another folder, which the service does not clean. The dashboard honors `NO_COLOR`, and `SUBLET_ASCII=1` turns off Unicode.
+
+## Delete after a merge
+
+```sh
+dir=$(sublet lease --name build --until merge) && CARGO_TARGET_DIR="$dir" cargo test
+```
+
+Sublet records the branch that is checked out. Cleanup asks GitHub, through [`gh`](https://cli.github.com), whether a pull request that contains the branch's latest commit was merged. Once it was, the folder goes after an hour without use. Squash and rebase merges count.
+
+- A closed or open pull request, newer or rewritten commits, another feature branch in the worktree, or no answer from GitHub keeps the folder. A branch may be deleted after its merge.
+- The idle lifespan still applies, so abandoned branches are cleaned up. It is 30 days unless you give `--idle`.
+- Later `lease` calls keep the setting. `--until idle` turns it off and restores the earlier lifespan unless you chose one.
+- Sublet follows the new branch at the next `lease` call after you switch.
+- It works with github.com. Run `gh auth login` once, because scheduled cleanup does not see a `GH_TOKEN` from your shell. `sublet service status` shows when checks fail.
+
+## Storage spaces
+
+```sh
+sublet space add /Volumes/SSD/sublet --limit 200gb
+sublet space list
+```
+
+A new lease goes to the first space that is connected, below its limit, and has at least 1 GB free. `~/.sublet` comes last. `--priority 1` puts a space first, and `sublet space set` changes the order or the limit.
+
+- A lease keeps its folder while its space is connected and has 1 GB free. Otherwise the next `lease` call prints a new, empty folder in the next space and says so. The lease stays there when the disk comes back, and the old folder is deleted after an hour without use.
+- Cleanup skips folders on a disconnected disk. Releasing one deletes it when the disk is back.
+- The limit is checked when a new folder is leased. A folder that grows later can pass it.
+- The disk must be formatted as APFS or Mac OS Extended. Network folders and exFAT are refused. Sublet recognizes the disk by an ID that it writes there.
+- macOS may have to allow scheduled cleanup to read a removable disk, in System Settings under Privacy & Security. `sublet service status` shows spaces that it skipped.
+- Many external disks ignore ownership, so other users of the Mac can read folders there.
+- `sublet space remove NAME` needs an empty space. `--forget` stops using a lost disk and leaves its folders there.
+
+## Notifications
+
+```sh
+sublet notify ntfy        # makes up a secret topic to subscribe to
+sublet notify test
+```
+
+Sublet sends one [ntfy](https://ntfy.sh) message after a cleanup that deleted folders, with their number and size. `--names` adds project and lease names, and `--names=false` stops that. Use `--server`, `--topic` and `--token-stdin` for your own server. The settings are in `~/.sublet/config.json`, readable only by you. A failed message never affects cleanup.
+
+## Which agent
+
+`sublet top` and `sublet list` show which agent leased each folder last. Sublet looks at its parent processes, then at variables that agents set. Set `SUBLET_AGENT` to choose the name yourself.
 
 ## Limits
 
@@ -57,7 +105,9 @@ Everything is stored in `~/.sublet`. Set `SUBLET_HOME` to use another folder, wh
 - **Time asleep counts as idle.**
 - **Some tools replace links.** npm replaces a linked `node_modules`, so that folder stays in the worktree.
 - **A process that starts using an idle folder during cleanup, without leasing it, can lose the folder.**
-- **Some folders cannot be released.** A folder with an unreadable subfolder, a path over 1024 bytes, or a locked file that is hard-linked elsewhere is kept and reported.
+- **Some folders cannot be released.** A folder with an unreadable subfolder, a path over 1024 bytes, or a locked file with several hard links is kept and reported.
+- **Sublet 0.1.0 cannot read records with an agent, a merge setting or a storage space.** It keeps those folders, but `lease` fails for them after a downgrade.
+- **A sandboxed agent needs write access to `~/.sublet`, and to each storage space.** Without the latter it uses the next space.
 - **Output an agent does not lease is not managed.**
 
 ## License
