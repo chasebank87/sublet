@@ -81,6 +81,7 @@ A new lease goes to the first space that is connected, below its limit, and has 
 - The disk must be formatted as APFS or Mac OS Extended. Network folders and exFAT are refused. Sublet recognizes the disk by an ID that it writes there.
 - macOS may have to allow scheduled cleanup to read a removable disk, in System Settings under Privacy & Security. `sublet service status` shows spaces that it skipped.
 - Many external disks ignore ownership, so other users of the Mac can read folders there.
+- `sublet top` groups leases by space, in the order spaces are tried, and shows each space's free space or that it is unavailable. The total at the top adds up every connected disk, counting a disk once.
 - `sublet space remove NAME` needs an empty space. `--forget` stops using a lost disk and leaves its folders there.
 
 ## Notifications
