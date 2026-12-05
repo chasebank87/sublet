@@ -1,7 +1,13 @@
 //! Works out which agent is leasing a folder.
 
 use crate::run;
-use std::{collections::HashMap, env, path::Path, process::Command, time::Duration};
+use std::{
+    collections::HashMap,
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 const LIMIT: Duration = Duration::from_secs(1);
 
@@ -98,9 +104,27 @@ fn from_processes() -> Option<String> {
     })
 }
 
-/// Walks up from `pid`. `args` gives a process's whole command line, and is
-/// asked only about script runners.
-fn nearest(table: &str, pid: i32, args: impl Fn(i32) -> Option<String>) -> Option<String> {
+/// The app that macOS asks about when this process reads a disk: the
+/// outermost app among its parents. A scheduled run has none.
+pub fn app() -> Option<PathBuf> {
+    let table = ps(&["-axww", "-o", "pid=,ppid=,comm="])?;
+    let parent = rustix::process::getppid()?.as_raw_nonzero().get();
+    outermost_app(&table, parent).map(PathBuf::from)
+}
+
+fn outermost_app(table: &str, pid: i32) -> Option<&str> {
+    chain(table, pid)
+        .into_iter()
+        .rev()
+        .find_map(|(_, command)| {
+            // An app's helpers are apps inside it.
+            let end = command.find(".app/Contents/")? + ".app".len();
+            Some(&command[..end]).filter(|path| path.starts_with('/'))
+        })
+}
+
+/// Each process from `pid` up, with its command.
+fn chain(table: &str, pid: i32) -> Vec<(i32, &str)> {
     let processes: HashMap<i32, (i32, &str)> = table
         .lines()
         .filter_map(|line| {
@@ -109,9 +133,22 @@ fn nearest(table: &str, pid: i32, args: impl Fn(i32) -> Option<String>) -> Optio
             Some((pid.parse().ok()?, (parent.parse().ok()?, command.trim())))
         })
         .collect();
+    let mut found = Vec::new();
     let mut pid = pid;
     for _ in 0..32 {
-        let (parent, command) = processes.get(&pid)?;
+        let Some((parent, command)) = processes.get(&pid) else {
+            break;
+        };
+        found.push((pid, *command));
+        pid = *parent;
+    }
+    found
+}
+
+/// Walks up from `pid`. `args` gives a process's whole command line, and is
+/// asked only about script runners.
+fn nearest(table: &str, pid: i32, args: impl Fn(i32) -> Option<String>) -> Option<String> {
+    chain(table, pid).into_iter().find_map(|(pid, command)| {
         // A login shell starts with a dash.
         let command = command.trim_start_matches('-');
         let found = match base(command) {
@@ -120,12 +157,8 @@ fn nearest(table: &str, pid: i32, args: impl Fn(i32) -> Option<String>) -> Optio
             }
             _ => by_path(command),
         };
-        if let Some(name) = found {
-            return Some(name.into());
-        }
-        pid = *parent;
-    }
-    None
+        found.map(String::from)
+    })
 }
 
 /// The agent whose script a runner was given, after the runner's own options.
@@ -180,6 +213,22 @@ mod tests {
         assert_eq!(nearest(TABLE, 10, none), None);
         assert_eq!(nearest(TABLE, 99, none), None);
         assert_eq!(nearest("5 5 loop\n", 5, none), None);
+    }
+
+    #[test]
+    fn the_outermost_app_is_asked() {
+        assert_eq!(
+            outermost_app(TABLE, 50),
+            Some("/Applications/T3 Code (Nightly).app")
+        );
+        assert_eq!(outermost_app(TABLE, 70), None);
+        let helpers = "1 0 /sbin/launchd\n\
+            2 1 /Applications/Code.app/Contents/MacOS/Electron\n\
+            3 2 /Applications/Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper\n\
+            4 3 /bin/zsh\n";
+        assert_eq!(outermost_app(helpers, 4), Some("/Applications/Code.app"));
+        let looped = "5 5 /x/A.app/Contents/MacOS/A\n";
+        assert_eq!(outermost_app(looped, 5), Some("/x/A.app"));
     }
 
     #[test]

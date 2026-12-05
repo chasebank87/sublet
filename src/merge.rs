@@ -454,7 +454,8 @@ impl GitHub {
         }
     }
 
-    /// Whether a merged pull request contains `tip` and the leased commit.
+    /// Whether a merged pull request ends at `tip`, or contains `tip` and the
+    /// leased commit.
     pub fn ask(&mut self, binding: &Binding, tip: &str) -> Answer {
         match self.evidence(binding, tip) {
             Ok(answer) => answer,
@@ -488,9 +489,11 @@ impl GitHub {
             };
             // The leased commit must be in it too, so that a rewritten branch
             // keeps what was leased before. A commit from before the branch's
-            // own is not listed, but the latest commit follows it.
-            let contained =
-                has(tip)? && (follows(binding, tip).unwrap_or(false) || has(&binding.leased)?);
+            // own is not listed, but the latest commit follows it. A branch
+            // rewritten here and merged as it is, such as an amended commit,
+            // ends with the pull request's head.
+            let contained = pull.head_ref_oid == tip
+                || has(tip)? && (follows(binding, tip).unwrap_or(false) || has(&binding.leased)?);
             if contained {
                 return Ok(Answer::Merged { pull: pull.number });
             }
@@ -861,9 +864,14 @@ pub mod tests {
                 assert_eq!(answer, merged);
             }
         }
-        // A rewritten branch does not contain what was leased.
+        // A rewritten branch counts when it was merged as it is, but not when
+        // the pull request only contains it and not what was leased.
         binding.leased = "1".repeat(40);
-        let gh = fake_gh(dir.path(), &one, &has_tip, "");
+        let gh = fake_gh(dir.path(), &one, "", "");
+        let answer = GitHub::with(Some(gh)).ask(&binding, &tip);
+        assert_eq!(answer, merged);
+        let later = pull("MERGED", LATER, &other);
+        let gh = fake_gh(dir.path(), &later, &has_tip, "");
         let answer = GitHub::with(Some(gh)).ask(&binding, &tip);
         assert!(matches!(answer, Answer::NotMerged(_)));
         binding.leased = tip.clone();
