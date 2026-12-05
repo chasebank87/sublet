@@ -9,6 +9,7 @@ use anyhow::Result;
 use std::{
     env, fmt, fs,
     io::{self, BufRead, IsTerminal, Write},
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
@@ -29,15 +30,13 @@ pub struct Denied {
 
 impl fmt::Display for Denied {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let who = &who().name;
-        let setting = Setting::of(&self.path);
+        let who = who();
         write!(
             f,
-            "macOS does not let {who} read {}. In System Settings > {}, {}. An agent's \
-             sandbox can also block it",
+            "macOS does not let {} read {}. {}. An agent's sandbox can also block it",
+            who.name,
             self.path.display(),
-            setting.place(),
-            setting.steps(who)
+            advice(Setting::of(&self.path), who)
         )
     }
 }
@@ -118,33 +117,59 @@ impl Setting {
         }
     }
 
+    /// Full Disk Access is never asked for, so clearing it brings no prompt.
+    fn can_prompt(self) -> bool {
+        self != Self::AllFiles
+    }
+
+    /// The System Settings link. Apple documents this form for macOS 13 and
+    /// later; the Files & Folders anchor is not documented.
     fn pane(self) -> &'static str {
         match self {
             Self::Folder(..) => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders"
             }
+            // An app is listed under Removable Volumes only after macOS asked
+            // about it, while Full Disk Access takes any app.
             Self::Removable | Self::AllFiles => {
-                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"
             }
-        }
-    }
-
-    fn place(self) -> &'static str {
-        match self {
-            Self::Folder(..) => "Privacy & Security > Files & Folders",
-            Self::Removable | Self::AllFiles => "Privacy & Security > Full Disk Access",
         }
     }
 
     fn steps(self, who: &str) -> String {
+        const PLACE: &str = "In System Settings > Privacy & Security";
         match self {
-            Self::Folder(shown, _) => format!("turn on {shown} for {who}"),
-            // Files & Folders lists Removable Volumes only for an app that
-            // macOS asked about before, which agents' apps often were not.
-            Self::Removable | Self::AllFiles => {
-                format!("add {who} with + and turn it on, then quit and reopen it")
-            }
+            Self::Folder(shown, _) => format!(
+                "{PLACE} > Files & Folders, turn on {shown} for {who}, then quit and reopen it"
+            ),
+            // Apple lists Removable Volumes apart from Full Disk Access, and
+            // does not say that one covers the other.
+            Self::Removable => format!(
+                "{PLACE} > Files & Folders, turn on Removable Volumes for {who} if it is listed. \
+                 If not, add {who} with + under Full Disk Access and turn it on. Then quit and \
+                 reopen {who}"
+            ),
+            Self::AllFiles => format!(
+                "{PLACE} > Full Disk Access, add {who} with + and turn it on, then quit and \
+                 reopen it"
+            ),
         }
+    }
+}
+
+/// What to do, starting with a restart when the program changed on disk.
+fn advice(setting: Setting, who: &Who) -> String {
+    let steps = setting.steps(&who.name);
+    match who.updated {
+        // macOS tracks a program by its signature, which an update in place
+        // breaks for the copy that is running.
+        true => format!(
+            "{} was updated while it was running, so quit and reopen it first. If that does \
+             not help: {steps}",
+            who.name
+        ),
+        false => steps,
     }
 }
 
@@ -156,33 +181,82 @@ pub fn app_name() -> &'static str {
 struct Who {
     name: String,
     app: Option<PathBuf>,
+    /// The program changed on disk after it started.
+    updated: bool,
 }
 
 /// The app macOS asks about, found once.
 fn who() -> &'static Who {
     static WHO: OnceLock<Who> = OnceLock::new();
     WHO.get_or_init(|| match agent::app() {
-        Some(app) => Who {
-            name: app
-                .file_name()
-                .map(|name| {
-                    let name = name.to_string_lossy();
-                    name.strip_suffix(".app").unwrap_or(&name).to_string()
-                })
-                .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
-                .unwrap_or_else(|| "the app you run sublet in".into()),
-            app: Some(app),
-        },
+        Some((app, pid)) => {
+            let name = match app.extension().is_some_and(|e| e == "app") {
+                true => app.file_stem().map(|n| n.to_string_lossy().into_owned()),
+                // A program outside an app is added by its path.
+                false => Some(app.display().to_string()),
+            };
+            Who {
+                name: name
+                    .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
+                    .unwrap_or_else(|| "the app you run sublet in".into()),
+                updated: updated_since_start(&app, pid),
+                app: Some(app),
+            }
+        }
         // Scheduled cleanup runs on its own.
         None if service::is_scheduled_run() => Who {
             name: "sublet".into(),
             app: None,
+            updated: false,
         },
         None => Who {
             name: "the app you run sublet in".into(),
             app: None,
+            updated: false,
         },
     })
+}
+
+/// Whether `program` changed on disk after process `pid` started. An update
+/// renames a new app folder into place or rewrites the program. Status times
+/// are not used, because macOS changes them when it adds metadata.
+fn updated_since_start(program: &Path, pid: i32) -> bool {
+    let changed = [program.to_path_buf(), program.join("Contents/Info.plist")]
+        .iter()
+        .filter_map(|path| fs::metadata(path).ok())
+        .map(|meta| meta.mtime())
+        .max();
+    let mut command = Command::new("/bin/ps");
+    command.args(["-o", "etime=", "-p", &pid.to_string()]);
+    let running = run::output(&mut command, &[], COMMAND_LIMIT)
+        .ok()
+        .and_then(|output| parse_elapsed(&String::from_utf8_lossy(&output.stdout)));
+    match (changed, running) {
+        (Some(changed), Some(running)) => {
+            let started = crate::scan::now().saturating_sub(running) as i64;
+            // Allow for a launch that writes into its own folder.
+            changed > started + 60
+        }
+        _ => false,
+    }
+}
+
+/// Seconds from `ps -o etime`, which looks like `[[dd-]hh:]mm:ss`.
+fn parse_elapsed(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, text),
+    };
+    let mut seconds = 0;
+    let parts: Vec<_> = clock.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    for part in parts {
+        seconds = seconds * 60 + part.parse::<u64>().ok()?;
+    }
+    Some(days * 86_400 + seconds)
 }
 
 fn bundle_id(app: &Path) -> Option<String> {
@@ -218,8 +292,14 @@ fn request_with(
 ) -> Result<bool> {
     let who = who();
     let setting = Setting::of(path);
+    // Clearing the answer needs the app's bundle ID.
+    let id = who.app.as_deref().and_then(bundle_id);
+    let ask = setting.can_prompt() && !who.updated && id.is_some();
     writeln!(output, "macOS does not let {} read {name}.", who.name)?;
-    write!(output, "Ask macOS for access now? [Y/n] ")?;
+    match ask {
+        true => write!(output, "Ask macOS for access now? [Y/n] ")?,
+        false => write!(output, "Open System Settings now? [Y/n] ")?,
+    }
     output.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
@@ -227,31 +307,34 @@ fn request_with(
         return Ok(false);
     }
     // macOS asks only once, so an earlier answer is cleared first. This changes
-    // only this app's answer for this setting.
-    if let Some(id) = who.app.as_deref().and_then(bundle_id) {
+    // only this app's answer for this setting. Full Disk Access has no prompt.
+    if let Some(id) = id.filter(|_| ask) {
         let mut command = Command::new("/usr/bin/tccutil");
         command.args(["reset", setting.service(), &id]);
-        let _ = run::output(&mut command, &[], COMMAND_LIMIT);
-        writeln!(output, "Answer the macOS prompt if one appears.")?;
-    }
-    let target = path.to_path_buf();
-    if run::limited(PROMPT_LIMIT, move || Ok(fs::read_dir(target)?)).is_ok() {
-        writeln!(output, "{} can read {name} now.", who.name)?;
-        return Ok(true);
+        let reset = run::output(&mut command, &[], COMMAND_LIMIT).is_ok_and(|o| o.status.success());
+        if reset {
+            writeln!(output, "Answer the macOS prompt if one appears.")?;
+            let target = path.to_path_buf();
+            if run::limited(PROMPT_LIMIT, move || Ok(fs::read_dir(target)?)).is_ok() {
+                writeln!(output, "{} can read {name} now.", who.name)?;
+                return Ok(true);
+            }
+        }
     }
     let mut command = Command::new("/usr/bin/open");
     command.arg(setting.pane());
     let opened = run::output(&mut command, &[], COMMAND_LIMIT).is_ok_and(|o| o.status.success());
-    let place = setting.place();
-    let start = if opened {
-        format!("In {place}, which is open now")
-    } else {
-        format!("In System Settings, under {place}")
-    };
+    if opened {
+        let pane = match setting {
+            Setting::Folder(..) => "Files & Folders",
+            Setting::Removable | Setting::AllFiles => "Full Disk Access",
+        };
+        writeln!(output, "System Settings is open at {pane}.")?;
+    }
     writeln!(
         output,
-        "{start}, {}. Then run `sublet space list` again.",
-        setting.steps(&who.name)
+        "{}. Then run `sublet space list` again.",
+        advice(setting, who)
     )?;
     Ok(false)
 }
@@ -269,11 +352,46 @@ mod tests {
         assert_eq!(of("/Users/a/sublet"), Setting::AllFiles);
         let documents = of("/Users/a/Documents/sublet");
         assert_eq!(documents.service(), "SystemPolicyDocumentsFolder");
-        assert_eq!(documents.steps("T"), "turn on Documents Folder for T");
+        assert!(
+            documents
+                .steps("T")
+                .contains("turn on Documents Folder for T, then quit")
+        );
+        assert!(
+            of("/Volumes/A")
+                .steps("T")
+                .contains("Removable Volumes for T if it is listed")
+        );
+        assert!(!Setting::AllFiles.can_prompt() && of("/Volumes/A").can_prompt());
+        let pane = of("/Volumes/A").pane();
+        assert!(pane.contains("com.apple.settings.PrivacySecurity.extension?Privacy_AllFiles"));
         assert_eq!(of("/Users/a/Documentsx"), Setting::AllFiles);
         assert_eq!(of("/Users/b/Desktop/x"), Setting::AllFiles);
         let relative = Setting::within(Path::new("Desktop/x"), Some(Path::new("")));
         assert_eq!(relative, Setting::AllFiles);
+    }
+
+    #[test]
+    fn reads_elapsed_times() {
+        assert_eq!(parse_elapsed(" 05:03\n"), Some(303));
+        assert_eq!(parse_elapsed("01:00:00"), Some(3600));
+        assert_eq!(parse_elapsed("2-00:00:01"), Some(172_801));
+        for bad in ["", "5", "a:b", "1:2:3:4", "x-00:01"] {
+            assert_eq!(parse_elapsed(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_updated_app_is_told_to_reopen_first() {
+        let who = |updated| Who {
+            name: "T".into(),
+            app: None,
+            updated,
+        };
+        let text = advice(Setting::AllFiles, &who(true));
+        assert!(text.starts_with("T was updated while it was running, so quit and reopen it"));
+        assert!(text.contains("If that does not help: In System Settings"));
+        assert!(advice(Setting::AllFiles, &who(false)).starts_with("In System Settings"));
     }
 
     #[test]
@@ -299,6 +417,6 @@ mod tests {
         assert!(!asked);
         let text = String::from_utf8(output).unwrap();
         assert!(text.starts_with("macOS does not let ") && text.contains(" read ssd.\n"));
-        assert!(text.ends_with("Ask macOS for access now? [Y/n] "));
+        assert!(text.ends_with("now? [Y/n] "));
     }
 }
