@@ -1,7 +1,7 @@
 //! The dashboard.
 
 use crate::{
-    brand, duration, procs, scan,
+    blocked, brand, duration, procs, scan,
     space::{self, LOCAL},
     store::{Folder, Lease, Shown, Store},
     text,
@@ -186,6 +186,8 @@ enum Update {
     Measured(String, Folder, Result<Measure, String>),
     /// The spaces in the order they are tried, the sublet folder last.
     Places(Vec<Place>),
+    /// Spaces that macOS keeps from an agent's app, one line each.
+    Blocked(Vec<String>),
     /// The result of a change.
     Message(String),
     /// Why records or processes cannot be read, if they cannot.
@@ -294,6 +296,7 @@ struct App {
     message_end: Option<Instant>,
     list_error: Option<String>,
     process_error: Option<String>,
+    blocked: Vec<String>,
     now: u64,
     /// Only the resize message is visible.
     small: bool,
@@ -316,6 +319,7 @@ impl App {
             message_end: None,
             list_error: None,
             process_error: None,
+            blocked: Vec::new(),
             now: scan::now(),
             small: false,
         }
@@ -359,6 +363,7 @@ impl App {
                 self.places = Some(places);
                 self.arrange(row);
             }
+            Update::Blocked(blocked) => self.blocked = blocked,
             Update::Message(message) => {
                 self.message = message;
                 self.message_end = Some(Instant::now() + MESSAGE_TIME);
@@ -416,6 +421,10 @@ impl App {
         };
         if let Some(error) = &self.process_error {
             note = format!("{error}  {note}");
+        }
+        if !self.blocked.is_empty() {
+            let lines = self.blocked.join(". ");
+            note = format!("{lines}. Run `sublet space list`.  {note}");
         }
         if self.bad > 0 {
             note = format!(
@@ -1080,7 +1089,18 @@ fn places(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
         limit: None,
         disk: disk(store.root()),
     });
+    let now = crate::scan::now();
+    let blocked = blocked::load(store, now)
+        .iter()
+        .filter_map(|block| {
+            let place = places
+                .iter()
+                .find(|p| p.id.as_ref() == Some(&block.space))?;
+            Some(blocked::line(block, &place.name, now))
+        })
+        .collect();
     updates.send(Update::Places(places))?;
+    updates.send(Update::Blocked(blocked))?;
     Ok(())
 }
 

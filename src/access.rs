@@ -33,11 +33,11 @@ impl fmt::Display for Denied {
         let setting = Setting::of(&self.path);
         write!(
             f,
-            "macOS does not let {who} read {}; {} under {} in System Settings, or allow it in \
-             the agent's sandbox",
+            "macOS does not let {who} read {}. In System Settings > {}, {}. An agent's \
+             sandbox can also block it",
             self.path.display(),
-            setting.steps(who),
-            setting.place()
+            setting.place(),
+            setting.steps(who)
         )
     }
 }
@@ -49,6 +49,14 @@ pub fn is_denied(error: &io::Error) -> bool {
     error.raw_os_error() == Some(EPERM)
 }
 
+/// What macOS privacy settings refused in `error`, without the context.
+pub fn denial(error: &anyhow::Error) -> Option<String> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Denied>())
+        .map(Denied::to_string)
+}
+
 /// Whether anything in `error` is a refusal by macOS privacy settings.
 pub fn any_denied(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -58,7 +66,7 @@ pub fn any_denied(error: &anyhow::Error) -> bool {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Setting {
-    /// Files & Folders > Removable Volumes, which covers external disks.
+    /// External disks. Full Disk Access covers them too.
     Removable,
     /// A folder in Files & Folders, by its name there and the name `tccutil`
     /// uses.
@@ -112,10 +120,10 @@ impl Setting {
 
     fn pane(self) -> &'static str {
         match self {
-            Self::Removable | Self::Folder(..) => {
+            Self::Folder(..) => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
             }
-            Self::AllFiles => {
+            Self::Removable | Self::AllFiles => {
                 "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
             }
         }
@@ -123,18 +131,26 @@ impl Setting {
 
     fn place(self) -> &'static str {
         match self {
-            Self::Removable | Self::Folder(..) => "Privacy & Security > Files & Folders",
-            Self::AllFiles => "Privacy & Security > Full Disk Access",
+            Self::Folder(..) => "Privacy & Security > Files & Folders",
+            Self::Removable | Self::AllFiles => "Privacy & Security > Full Disk Access",
         }
     }
 
     fn steps(self, who: &str) -> String {
         match self {
-            Self::Removable => format!("turn on Removable Volumes for {who}"),
             Self::Folder(shown, _) => format!("turn on {shown} for {who}"),
-            Self::AllFiles => format!("add {who} and turn it on"),
+            // Files & Folders lists Removable Volumes only for an app that
+            // macOS asked about before, which agents' apps often were not.
+            Self::Removable | Self::AllFiles => {
+                format!("add {who} with + and turn it on, then quit and reopen it")
+            }
         }
     }
+}
+
+/// The name of the program macOS asks about, such as `T3 Code`.
+pub fn app_name() -> &'static str {
+    &who().name
 }
 
 struct Who {
@@ -148,14 +164,16 @@ fn who() -> &'static Who {
     WHO.get_or_init(|| match agent::app() {
         Some(app) => Who {
             name: app
-                .file_stem()
-                .map(|name| name.to_string_lossy().into_owned())
+                .file_name()
+                .map(|name| {
+                    let name = name.to_string_lossy();
+                    name.strip_suffix(".app").unwrap_or(&name).to_string()
+                })
                 .filter(|name| !name.is_empty() && !name.chars().any(char::is_control))
                 .unwrap_or_else(|| "the app you run sublet in".into()),
             app: Some(app),
         },
-        // Scheduled cleanup runs on its own. Under tmux or screen, the
-        // terminal app is not among the parents, but macOS still asks about it.
+        // Scheduled cleanup runs on its own.
         None if service::is_scheduled_run() => Who {
             name: "sublet".into(),
             app: None,

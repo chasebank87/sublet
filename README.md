@@ -80,7 +80,9 @@ A new lease goes to the first space that is connected, below its limit, and has 
 - Cleanup skips folders on a disconnected disk. Releasing one deletes it when the disk is back.
 - The limit is checked when a new folder is leased. A folder that grows later can pass it.
 - The disk must be formatted as APFS or Mac OS Extended. Network folders and exFAT are refused. Sublet recognizes the disk by an ID that it writes there.
-- macOS decides which apps may read an external disk. It asks about the app that runs sublet, such as your terminal or an agent's app, not about sublet itself. Errors name that app and the setting to turn on, under Privacy & Security in System Settings. When `sublet space add` or `sublet space list` runs in a terminal and the disk is blocked, sublet offers to have macOS ask again, and opens the setting if that doesn't work.
+- macOS decides which apps may read an external disk. It asks about the app that runs sublet, such as your terminal or an agent's app, not about sublet itself. Errors name that app and the setting, usually Full Disk Access under Privacy & Security in System Settings. The app has to be quit and reopened afterwards.
+- When a space is blocked, `sublet lease` uses the next one and tells the agent to pass the fix on to you. Sublet also records it, so `sublet top`, `sublet space list` and `sublet service status` show it until a lease from that app gets through. With notifications on, you get a message about it once a day.
+- When `sublet space add` or `sublet space list` runs in a terminal and the disk is blocked, sublet offers to have macOS ask again, and opens the setting if that doesn't work.
 - Scheduled cleanup runs on its own, so macOS asks about sublet there. `sublet service status` shows spaces that it skipped.
 - Many external disks ignore ownership, so other users of the Mac can read folders there.
 - In `sublet top`, `f` switches the free space at the top between the total of every connected disk, each space side by side, and one space at a time. With one space, only its leases are listed, and `tab` goes to the next space.

@@ -16,6 +16,7 @@ macro_rules! warn {
 
 mod access;
 mod agent;
+mod blocked;
 mod brand;
 mod clock;
 mod duration;
@@ -217,7 +218,13 @@ fn main() -> ExitCode {
 fn run(command: Commands) -> Result<()> {
     match command {
         Commands::Lease { idle, name, until } => {
-            let leased = Store::open()?.lease_as(
+            let store = Store::open()?;
+            // Only the person using the Mac can change privacy settings.
+            for (space, why) in blocked::survey(&store) {
+                let why = text::clean(&why, text::unicode());
+                warn!("sublet: skipped storage space {space}. Tell the user: {why}.");
+            }
+            let leased = store.lease_as(
                 &env::current_dir()?,
                 name.as_deref(),
                 idle,

@@ -490,6 +490,8 @@ pub fn remove(store: &Store, name: &str, forget: bool) -> Result<usize> {
 pub fn list(store: &Store) -> Result<()> {
     let spaces = load(store.root())?;
     let unicode = text::unicode();
+    let now = scan::now();
+    let blocks = crate::blocked::load(store, now);
     for (number, space) in spaces.iter().enumerate() {
         say!("{}. {}", number + 1, space.name);
         say!(
@@ -514,6 +516,19 @@ pub fn list(store: &Store) -> Result<()> {
                     say!("  free   {}", text::bytes(free));
                 }
             }
+        }
+        // This app's own refusal is the state above.
+        let others = blocks
+            .iter()
+            .filter(|block| block.space == space.id && block.app != access::app_name());
+        for block in others {
+            let note = format!(
+                "blocked for {} since {} ago. {}.",
+                block.app,
+                crate::duration::format(now.saturating_sub(block.since)),
+                block.message
+            );
+            say!("  note   {}", text::clean(&note, unicode));
         }
         match space.limit {
             Some(limit) => say!("  limit  {}", text::bytes(limit)),

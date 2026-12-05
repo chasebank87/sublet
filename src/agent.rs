@@ -104,9 +104,34 @@ fn from_processes() -> Option<String> {
     })
 }
 
-/// The app that macOS asks about when this process reads a disk: the
-/// outermost app among its parents. A scheduled run has none.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    /// The process that macOS privacy settings hold responsible for `pid`.
+    /// It is not in the SDK headers, but is part of the system library.
+    fn responsibility_get_pid_responsible_for_pid(pid: i32) -> i32;
+}
+
+/// The program that macOS asks about when this process reads a disk: an app,
+/// or a program such as `sshd`. None when that is sublet itself, as in a
+/// scheduled run.
 pub fn app() -> Option<PathBuf> {
+    let me = std::process::id() as i32;
+    #[cfg(target_os = "macos")]
+    // SAFETY: the function takes and returns process IDs, and touches no
+    // memory of ours.
+    let responsible = unsafe { responsibility_get_pid_responsible_for_pid(me) };
+    #[cfg(not(target_os = "macos"))]
+    let responsible = -1;
+    if responsible == me {
+        return None;
+    }
+    if responsible > 0 {
+        let command = ps(&["-ww", "-o", "comm=", "-p", &responsible.to_string()])?;
+        let command = command.trim();
+        let path = bundle(command).unwrap_or(command);
+        return Some(PathBuf::from(path)).filter(|path| path.is_absolute());
+    }
+    // Without an answer, the outermost app among the parents is the best guess.
     let table = ps(&["-axww", "-o", "pid=,ppid=,comm="])?;
     let parent = rustix::process::getppid()?.as_raw_nonzero().get();
     outermost_app(&table, parent).map(PathBuf::from)
@@ -116,11 +141,13 @@ fn outermost_app(table: &str, pid: i32) -> Option<&str> {
     chain(table, pid)
         .into_iter()
         .rev()
-        .find_map(|(_, command)| {
-            // An app's helpers are apps inside it.
-            let end = command.find(".app/Contents/")? + ".app".len();
-            Some(&command[..end]).filter(|path| path.starts_with('/'))
-        })
+        .find_map(|(_, command)| bundle(command))
+}
+
+/// The app that a program belongs to. An app's helpers are apps inside it.
+fn bundle(command: &str) -> Option<&str> {
+    let end = command.find(".app/Contents/")? + ".app".len();
+    Some(&command[..end]).filter(|path| path.starts_with('/'))
 }
 
 /// Each process from `pid` up, with its command.
