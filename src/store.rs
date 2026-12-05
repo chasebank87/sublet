@@ -2825,20 +2825,40 @@ mod tests {
     }
 
     #[test]
-    fn a_rewritten_or_unproven_branch_keeps_the_folder() {
+    fn a_rewritten_branch_ends_only_when_merged_as_it_is() {
         use merge::tests::sh;
         let f = fixture();
         let (repo, lease, path) = merge_lease(&f);
-        sh(&repo, &["reset", "-q", "--hard", "main"]);
-        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "rewritten"]);
+        sh(
+            &repo,
+            &["commit", "-q", "--amend", "--allow-empty", "-m", "amended"],
+        );
         let tip = sh(&repo, &["rev-parse", "HEAD"]);
+        // A pull request that ends somewhere else proves nothing.
+        let elsewhere = merged(&"0".repeat(40));
+        let has_tip = format!(r#"{{"commits":[{{"oid":"{tip}"}}]}}"#);
         for _ in 0..2 {
-            f.reap_with(&mut github(&f, &merged(&tip)));
+            let gh = merge::tests::fake_gh(&f.base, &elsewhere, &has_tip, "");
+            f.reap_with(&mut GitHub::with(Some(gh)));
             skip(&f, QUIET + 100);
         }
         assert!(path.exists());
-        // A new lease covers the rewritten branch.
+        // A new lease covers the rewritten branch, so containing it is enough.
         f.store.lease(&repo, None, None, None).unwrap();
+        for _ in 0..2 {
+            let gh = merge::tests::fake_gh(&f.base, &elsewhere, &has_tip, "");
+            f.reap_with(&mut GitHub::with(Some(gh)));
+            skip(&f, QUIET + 100);
+        }
+        assert!(!path.exists() && f.store.load(&lease.id).is_err());
+        // Without one, the pull request must end at the latest commit.
+        let (lease, path) = f
+            .store
+            .lease(&repo, Some("two"), None, Some(Until::Merge))
+            .unwrap();
+        let amend = ["commit", "-q", "--amend", "--allow-empty", "-m", "again"];
+        sh(&repo, &amend);
+        let tip = sh(&repo, &["rev-parse", "HEAD"]);
         for _ in 0..2 {
             f.reap_with(&mut github(&f, &merged(&tip)));
             skip(&f, QUIET + 100);

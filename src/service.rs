@@ -271,6 +271,17 @@ pub fn status() -> Result<()> {
     } else if loaded {
         say!("No finished run is recorded yet.");
     }
+    let now = scan::now();
+    let spaces = crate::space::load(&root).unwrap_or_default();
+    for block in crate::blocked::load_at(&root, now) {
+        let name = spaces
+            .iter()
+            .find(|space| space.id == block.space)
+            .map_or("a storage space", |space| &space.name);
+        let line = crate::blocked::line(&block, name, now);
+        let line = format!("Agents: {line}. {}.", block.message);
+        say!("{}", text::clean(&line, unicode));
+    }
     if crate::setup::is_outdated() {
         say!("{}", crate::setup::OUTDATED);
     }

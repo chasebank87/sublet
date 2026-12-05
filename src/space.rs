@@ -4,7 +4,7 @@
 //! trash, and is used only while its own ID can be read there.
 
 use crate::{
-    run, scan,
+    access, run, scan,
     store::{self, Store, make_dir, write_atomic},
     text,
 };
@@ -80,10 +80,15 @@ impl Space {
         }
         let text = match fs::read_to_string(marker) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => bail!("it is not connected"),
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => bail!(
-                "reading it is not allowed; allow sublet under Privacy & Security in System \
-                 Settings, or in the agent's sandbox"
-            ),
+            Err(e) if access::is_denied(&e) => {
+                return Err(access::Denied {
+                    path: self.path.clone(),
+                }
+                .into());
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                bail!("its folder's permissions do not let you read it")
+            }
             result => result?,
         };
         ensure!(text == self.marker(), "another disk is in its place");
@@ -424,6 +429,26 @@ pub fn set(store: &Store, name: &str, limit: Option<Limit>, position: Option<usi
     save(store.root(), spaces)
 }
 
+/// Gives a space a new name. Leases refer to spaces by ID, so they stay on it.
+pub fn rename(store: &Store, name: &str, new: &str) -> Result<()> {
+    ensure!(
+        is_name(new),
+        "a name must have 1 to 32 lowercase letters, digits or -, and not be {LOCAL}"
+    );
+    let _lock = store.lock()?;
+    let mut spaces = load(store.root())?;
+    let index = index(&spaces, name)?;
+    if name == new {
+        return Ok(());
+    }
+    ensure!(
+        spaces.iter().all(|space| space.name != new),
+        "there is already a space named {new}"
+    );
+    spaces[index].name = new.into();
+    save(store.root(), spaces)
+}
+
 fn index(spaces: &[Space], name: &str) -> Result<usize> {
     spaces
         .iter()
@@ -465,13 +490,21 @@ pub fn remove(store: &Store, name: &str, forget: bool) -> Result<usize> {
 pub fn list(store: &Store) -> Result<()> {
     let spaces = load(store.root())?;
     let unicode = text::unicode();
+    let now = scan::now();
+    let blocks = crate::blocked::load(store, now);
     for (number, space) in spaces.iter().enumerate() {
         say!("{}. {}", number + 1, space.name);
         say!(
             "  path   {}",
             text::clean(&space.path.display().to_string(), unicode)
         );
-        match space.check() {
+        let mut checked = space.check();
+        if checked.as_ref().is_err_and(access::any_denied)
+            && access::request(&space.name, &space.path)?
+        {
+            checked = space.check();
+        }
+        match checked {
             Err(e) => say!("  state  {}", text::clean(&format!("{e:#}"), unicode)),
             Ok(()) => {
                 let used = match store.used(space, scan::now()) {
@@ -483,6 +516,19 @@ pub fn list(store: &Store) -> Result<()> {
                     say!("  free   {}", text::bytes(free));
                 }
             }
+        }
+        // This app's own refusal is the state above.
+        let others = blocks
+            .iter()
+            .filter(|block| block.space == space.id && block.app != access::app_name());
+        for block in others {
+            let note = format!(
+                "blocked for {} since {} ago. {}.",
+                block.app,
+                crate::duration::format(now.saturating_sub(block.since)),
+                block.message
+            );
+            say!("  note   {}", text::clean(&note, unicode));
         }
         match space.limit {
             Some(limit) => say!("  limit  {}", text::bytes(limit)),
@@ -555,6 +601,25 @@ mod tests {
             fs::write(dir.path().join(CONFIG), &bad).unwrap();
             assert!(load(dir.path()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_space_can_be_renamed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let store = Store::at(&base.join("home")).unwrap();
+        let one = add(&store, &base.join("one"), Some("one".into()), None, None).unwrap();
+        add(&store, &base.join("two"), Some("two".into()), None, None).unwrap();
+        for (from, to) in [("one", "two"), ("one", LOCAL), ("one", "Bad"), ("x", "y")] {
+            assert!(rename(&store, from, to).is_err(), "{from} {to}");
+        }
+        rename(&store, "one", "one").unwrap();
+        rename(&store, "one", "dev-boy").unwrap();
+        let spaces = load(store.root()).unwrap();
+        assert_eq!(spaces[0].name, "dev-boy");
+        assert_eq!((&spaces[0].id, &spaces[0].path), (&one.id, &one.path));
+        assert_eq!(spaces[1].name, "two");
+        spaces[0].check().unwrap();
     }
 
     #[test]

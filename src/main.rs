@@ -14,7 +14,9 @@ macro_rules! warn {
     }};
 }
 
+mod access;
 mod agent;
+mod blocked;
 mod brand;
 mod clock;
 mod duration;
@@ -147,6 +149,8 @@ enum SpaceCommand {
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         priority: Option<u16>,
     },
+    /// Give a space a new name
+    Rename { name: String, new_name: String },
     /// Stop using a space
     Remove {
         name: String,
@@ -214,7 +218,13 @@ fn main() -> ExitCode {
 fn run(command: Commands) -> Result<()> {
     match command {
         Commands::Lease { idle, name, until } => {
-            let leased = Store::open()?.lease_as(
+            let store = Store::open()?;
+            // Only the person using the Mac can change privacy settings.
+            for (space, why) in blocked::survey(&store) {
+                let why = text::clean(&why, text::unicode());
+                warn!("sublet: skipped storage space {space}. Tell the user: {why}.");
+            }
+            let leased = store.lease_as(
                 &env::current_dir()?,
                 name.as_deref(),
                 idle,
@@ -324,7 +334,24 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
             limit,
             priority,
         } => {
-            let space = space::add(store, &path, name, limit, priority.map(usize::from))?;
+            let add = || space::add(store, &path, name.clone(), limit, priority.map(usize::from));
+            let space = match add() {
+                Err(e) if access::any_denied(&e) => {
+                    let folder = path
+                        .parent()
+                        .filter(|_| path.is_absolute())
+                        .unwrap_or(&path);
+                    let shown = text::clean(&folder.display().to_string(), unicode);
+                    if !access::request(&shown, folder)? {
+                        let denied = access::Denied {
+                            path: folder.to_path_buf(),
+                        };
+                        return Err(e.context(denied));
+                    }
+                    add()?
+                }
+                result => result?,
+            };
             let path = text::clean(&space.path.display().to_string(), unicode);
             say!("Added {} at {path}.", space.name);
             say!("`sublet space list` shows the order in which spaces are tried.");
@@ -339,6 +366,11 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
         } => {
             space::set(store, &name, limit, priority.map(usize::from))?;
             space::list(store)
+        }
+        SpaceCommand::Rename { name, new_name } => {
+            space::rename(store, &name, &new_name)?;
+            say!("Renamed {name} to {new_name}.");
+            Ok(())
         }
         SpaceCommand::Remove { name, forget } => {
             match space::remove(store, &name, forget)? {

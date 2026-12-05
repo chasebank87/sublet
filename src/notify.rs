@@ -304,6 +304,27 @@ fn message(deleted: &[Deleted], names: bool) -> String {
     message
 }
 
+/// Tells the person that macOS keeps a storage space from the app an agent
+/// runs in. Without names, the space and its path are left out.
+pub fn blocked(store: &Store, app: &str, message: &str) {
+    let sent = load(store).and_then(|config| match config.ntfy {
+        Some(ntfy) => {
+            let detail = match ntfy.names {
+                true => message.to_string(),
+                false => "Run `sublet space list` to see which.".into(),
+            };
+            ntfy.send(&format!(
+                "macOS keeps a storage space from agents in {app}, so they use the next one. {detail}"
+            ))
+        }
+        None => Ok(()),
+    });
+    if let Err(e) = sent {
+        let e = text::clean(&format!("{e:#}"), text::unicode());
+        warn!("sublet: the notification was not sent: {e}");
+    }
+}
+
 /// Sends one message about a finished cleanup. A failure never matters to it.
 pub fn deleted(store: &Store, deleted: &[Deleted]) {
     if deleted.is_empty() {
