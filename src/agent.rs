@@ -111,10 +111,10 @@ unsafe extern "C" {
     fn responsibility_get_pid_responsible_for_pid(pid: i32) -> i32;
 }
 
-/// The program that macOS asks about when this process reads a disk: an app,
-/// or a program such as `sshd`. None when that is sublet itself, as in a
-/// scheduled run.
-pub fn app() -> Option<PathBuf> {
+/// The program that macOS asks about when this process reads a disk, and its
+/// process: an app, or a program such as `sshd`. None when that is sublet
+/// itself, as in a scheduled run.
+pub fn app() -> Option<(PathBuf, i32)> {
     let me = std::process::id() as i32;
     #[cfg(target_os = "macos")]
     // SAFETY: the function takes and returns process IDs, and touches no
@@ -128,20 +128,20 @@ pub fn app() -> Option<PathBuf> {
     if responsible > 0 {
         let command = ps(&["-ww", "-o", "comm=", "-p", &responsible.to_string()])?;
         let command = command.trim();
-        let path = bundle(command).unwrap_or(command);
-        return Some(PathBuf::from(path)).filter(|path| path.is_absolute());
+        let path = PathBuf::from(bundle(command).unwrap_or(command));
+        return path.is_absolute().then_some((path, responsible));
     }
     // Without an answer, the outermost app among the parents is the best guess.
     let table = ps(&["-axww", "-o", "pid=,ppid=,comm="])?;
     let parent = rustix::process::getppid()?.as_raw_nonzero().get();
-    outermost_app(&table, parent).map(PathBuf::from)
+    outermost_app(&table, parent).map(|(pid, path)| (PathBuf::from(path), pid))
 }
 
-fn outermost_app(table: &str, pid: i32) -> Option<&str> {
+fn outermost_app(table: &str, pid: i32) -> Option<(i32, &str)> {
     chain(table, pid)
         .into_iter()
         .rev()
-        .find_map(|(_, command)| bundle(command))
+        .find_map(|(pid, command)| Some((pid, bundle(command)?)))
 }
 
 /// The app that a program belongs to. An app's helpers are apps inside it.
@@ -246,16 +246,19 @@ mod tests {
     fn the_outermost_app_is_asked() {
         assert_eq!(
             outermost_app(TABLE, 50),
-            Some("/Applications/T3 Code (Nightly).app")
+            Some((10, "/Applications/T3 Code (Nightly).app"))
         );
         assert_eq!(outermost_app(TABLE, 70), None);
         let helpers = "1 0 /sbin/launchd\n\
             2 1 /Applications/Code.app/Contents/MacOS/Electron\n\
             3 2 /Applications/Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper\n\
             4 3 /bin/zsh\n";
-        assert_eq!(outermost_app(helpers, 4), Some("/Applications/Code.app"));
+        assert_eq!(
+            outermost_app(helpers, 4),
+            Some((2, "/Applications/Code.app"))
+        );
         let looped = "5 5 /x/A.app/Contents/MacOS/A\n";
-        assert_eq!(outermost_app(looped, 5), Some("/x/A.app"));
+        assert_eq!(outermost_app(looped, 5), Some((5, "/x/A.app")));
     }
 
     #[test]
