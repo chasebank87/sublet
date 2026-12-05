@@ -80,7 +80,6 @@ pub fn survey(store: &Store) -> Vec<(String, String)> {
         .iter()
         .map(|space| (space.id.clone(), space.check()))
         .collect();
-    let app = access::app_name();
     let now = scan::now();
     let changes: Vec<_> = checked
         .into_iter()
@@ -96,7 +95,12 @@ pub fn survey(store: &Store) -> Vec<(String, String)> {
             Some((space.name.clone(), refusal.clone()?))
         })
         .collect();
-    if let Err(e) = record(store, app, &changes, now) {
+    // Usually nothing is blocked, and finding the app takes a moment.
+    let quiet = changes.iter().all(|(_, refusal)| refusal.is_none());
+    if quiet && load(store, now).is_empty() {
+        return messages;
+    }
+    if let Err(e) = record(store, access::app_name(), &changes, now) {
         warn!("sublet: could not record which spaces are blocked: {e:#}");
     }
     messages
