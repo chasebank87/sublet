@@ -2,6 +2,7 @@
 
 use crate::{
     brand, duration, procs, scan,
+    space::{self, LOCAL},
     store::{Folder, Lease, Shown, Store},
     text,
 };
@@ -16,9 +17,10 @@ use ratatui::{
     widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState, Wrap},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     io::{self, IsTerminal},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -167,11 +169,23 @@ impl Item {
     }
 }
 
+/// A storage space, or the sublet folder, with its free space.
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+    /// The space's ID, or `None` for the sublet folder.
+    id: Option<String>,
+    name: String,
+    limit: Option<u64>,
+    /// Free bytes and the pool they come from, or why the space cannot be used.
+    disk: Result<(u64, String), String>,
+}
+
 enum Update {
     /// The leases that exist, before their folders are measured.
     Leases(Vec<Shown>, usize),
     Measured(String, Folder, Result<Measure, String>),
-    Free(u64),
+    /// The spaces in the order they are tried, the sublet folder last.
+    Places(Vec<Place>),
     /// The result of a change.
     Message(String),
     /// Why records or processes cannot be read, if they cannot.
@@ -238,7 +252,8 @@ struct App {
     items: Vec<Item>,
     loaded: bool,
     bad: usize,
-    free: Option<u64>,
+    /// `None` until the spaces are checked.
+    places: Option<Vec<Place>>,
     sort: Sort,
     selected: Option<String>,
     dialog: Option<Dialog>,
@@ -259,7 +274,7 @@ impl App {
             items: Vec::new(),
             loaded: false,
             bad: 0,
-            free: None,
+            places: None,
             sort: Sort::Due,
             selected: None,
             dialog: None,
@@ -305,7 +320,11 @@ impl App {
                 }
                 self.arrange(index);
             }
-            Update::Free(bytes) => self.free = Some(bytes),
+            Update::Places(places) => {
+                let index = self.index();
+                self.places = Some(places);
+                self.arrange(index);
+            }
             Update::Message(message) => {
                 self.message = message;
                 self.message_end = Some(Instant::now() + MESSAGE_TIME);
@@ -379,6 +398,13 @@ impl App {
     /// that took its place.
     fn arrange(&mut self, index: Option<usize>) {
         let now = self.now;
+        let groups: HashMap<_, _> = self
+            .groups()
+            .into_iter()
+            .enumerate()
+            .map(|(rank, id)| (id, rank))
+            .collect();
+        let group = |item: &Item| groups.get(&item.lease().space).copied();
         // Breaks ties the same way each time.
         let place = |item: &Item| {
             let lease = item.lease();
@@ -387,19 +413,60 @@ impl App {
         match self.sort {
             Sort::Due => self
                 .items
-                .sort_by_cached_key(|i| (i.left(now).unwrap_or(u64::MAX), place(i))),
+                .sort_by_cached_key(|i| (group(i), i.left(now).unwrap_or(u64::MAX), place(i))),
             Sort::Size => self
                 .items
-                .sort_by_cached_key(|i| (std::cmp::Reverse(i.bytes()), place(i))),
+                .sort_by_cached_key(|i| (group(i), std::cmp::Reverse(i.bytes()), place(i))),
             Sort::Used => self
                 .items
-                .sort_by_cached_key(|i| (std::cmp::Reverse(i.last_used(now)), place(i))),
-            Sort::Project => self.items.sort_by_cached_key(place),
+                .sort_by_cached_key(|i| (group(i), std::cmp::Reverse(i.last_used(now)), place(i))),
+            Sort::Project => self.items.sort_by_cached_key(|i| (group(i), place(i))),
         }
         if self.index().is_none() {
             let index = index.unwrap_or(0).min(self.items.len().saturating_sub(1));
             self.selected = self.items.get(index).map(|item| item.lease().id.clone());
         }
+    }
+
+    /// The spaces in the order they are tried, then any that leases name but
+    /// that are not known, then the sublet folder.
+    fn groups(&self) -> Vec<Option<String>> {
+        let mut groups: Vec<_> = self
+            .places
+            .iter()
+            .flatten()
+            .map(|place| place.id.clone())
+            .filter(Option::is_some)
+            .collect();
+        let mut unknown: Vec<_> = self
+            .items
+            .iter()
+            .map(|item| &item.lease().space)
+            .filter(|id| id.is_some() && !groups.contains(id))
+            .cloned()
+            .collect();
+        unknown.sort_unstable();
+        unknown.dedup();
+        groups.extend(unknown);
+        groups.push(None);
+        groups
+    }
+
+    fn place(&self, id: &Option<String>) -> Option<&Place> {
+        self.places.iter().flatten().find(|place| place.id == *id)
+    }
+
+    /// Free space on all connected disks, each pool of free space counted once.
+    fn free(&self) -> Option<u64> {
+        let places = self.places.as_ref()?;
+        let mut disks = HashSet::new();
+        let mut free: u64 = 0;
+        for (bytes, disk) in places.iter().filter_map(|p| p.disk.as_ref().ok()) {
+            if disks.insert(disk) {
+                free = free.saturating_add(*bytes);
+            }
+        }
+        Some(free)
     }
 
     fn step(&mut self, by: isize) {
@@ -592,7 +659,8 @@ impl App {
             1 => "1 lease".to_string(),
             n => format!("{n} leases"),
         };
-        let free = self.free.map_or("-".to_string(), text::bytes);
+        // A space that is not available says so in its own row.
+        let free = self.free().map_or("-".to_string(), text::bytes);
         let summary = format!(
             "{leases}  {}{} leased  {free} free ",
             text::bytes(total),
@@ -625,7 +693,7 @@ impl App {
 
     fn render_table(&self, frame: &mut Frame, area: Rect) {
         let agents = area.width >= AGENT_WIDTH;
-        let rows = self.items.iter().map(|item| {
+        let row = |item: &Item| -> Row<'static> {
             let lease = item.lease();
             let ago = item.last_used(self.now).map_or("-".into(), |used| {
                 duration::format(self.now.saturating_sub(used))
@@ -640,10 +708,42 @@ impl App {
                 Cell::new(Span::styled(status.label(), self.theme.fg(status.color()))),
             ];
             if agents {
-                cells.insert(1, Cell::new(lease.agent.as_deref().unwrap_or("-")));
+                cells.insert(
+                    1,
+                    Cell::new(lease.agent.clone().unwrap_or_else(|| "-".into())),
+                );
             }
             Row::new(cells)
-        });
+        };
+        let groups = self.groups();
+        let selected = self.index();
+        // The first column: the inside of the border, less the selection mark,
+        // the other columns and the gaps between them.
+        let others: u16 = if agents { 11 + 33 + 5 } else { 33 + 4 };
+        let first = usize::from(area.width.saturating_sub(2 + 2 + others).max(14));
+        let (rows, selected) = if groups.len() > 1 {
+            let mut rows = Vec::new();
+            let mut at = None;
+            for id in &groups {
+                let items: Vec<_> = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| item.lease().space == *id)
+                    .collect();
+                let group = self.group_row(id, items.iter().map(|(_, item)| *item), agents, first);
+                rows.push(group);
+                for (index, item) in items {
+                    if Some(index) == selected {
+                        at = Some(rows.len());
+                    }
+                    rows.push(row(item));
+                }
+            }
+            (rows, at)
+        } else {
+            (self.items.iter().map(row).collect(), selected)
+        };
         let mut widths = vec![
             Constraint::Min(14),
             Constraint::Length(9),
@@ -662,8 +762,62 @@ impl App {
             .block(self.theme.block())
             .highlight_symbol("> ")
             .row_highlight_style(Style::new().add_modifier(Modifier::REVERSED));
-        let mut state = TableState::new().with_selected(self.index());
+        let mut state = TableState::new().with_selected(selected);
         frame.render_stateful_widget(table, area, &mut state);
+    }
+
+    /// The row above a space's leases: its name, free space and what they use.
+    fn group_row<'a>(
+        &self,
+        id: &Option<String>,
+        items: impl Iterator<Item = &'a Item>,
+        agents: bool,
+        width: usize,
+    ) -> Row<'static> {
+        let place = self.place(id);
+        let name = match (place, id) {
+            (Some(place), _) => place.name.clone(),
+            (None, None) => LOCAL.into(),
+            (None, Some(_)) if self.places.is_none() => "space".into(),
+            (None, Some(_)) => "unknown space".into(),
+        };
+        // The longest first. A short one is used when the long one does not fit.
+        let details = match place.map(|place| (&place.disk, place.limit)) {
+            None if self.places.is_none() => vec!["checking".into()],
+            None => vec!["not listed".into()],
+            Some((Err(_), _)) => vec!["unavailable".into()],
+            Some((Ok((free, _)), limit)) => {
+                let free = format!("{} free", text::bytes(*free));
+                match limit {
+                    Some(limit) => vec![format!("{free}, limit {}", text::bytes(limit)), free],
+                    None => vec![free],
+                }
+            }
+        };
+        let name = text::clean(&name, self.theme.unicode);
+        let (mut total, mut pending) = (0u64, false);
+        for item in items {
+            match item.bytes() {
+                Some(bytes) => total = total.saturating_add(bytes),
+                None => pending = true,
+            }
+        }
+        let style = self.theme.fg(Color::Cyan).add_modifier(Modifier::BOLD);
+        let mut cells = vec![
+            Cell::new(Span::styled(
+                fit(&name, &details, width, self.theme.unicode),
+                style,
+            )),
+            Cell::new(format!(
+                "{}{}",
+                text::bytes(total),
+                if pending { "+" } else { "" }
+            )),
+        ];
+        if agents {
+            cells.insert(1, Cell::new(""));
+        }
+        Row::new(cells)
     }
 
     fn render_dialog(&self, frame: &mut Frame, area: Rect, dialog: &Dialog) {
@@ -716,6 +870,47 @@ impl App {
     }
 }
 
+/// A space's name and what is known about it, in `width` cells. The name is
+/// cut rather than the detail, so that a space that is away always says so.
+fn fit(name: &str, details: &[String], width: usize, unicode: bool) -> String {
+    let cells = |text: &str| Line::raw(text).width();
+    let ellipsis = if unicode { "\u{2026}" } else { ".." };
+    for detail in details {
+        let Some(room) = width.checked_sub(cells(detail) + 2) else {
+            continue;
+        };
+        if cells(name) <= room {
+            return format!("{name}  {detail}");
+        }
+        if room >= 4 {
+            let mut cut = String::new();
+            for c in name.chars() {
+                if cells(&cut) + cells(&c.to_string()) + cells(ellipsis) > room {
+                    break;
+                }
+                cut.push(c);
+            }
+            return format!("{cut}{ellipsis}  {detail}");
+        }
+    }
+    details.last().cloned().unwrap_or_default()
+}
+
+/// Names the free space a disk draws on. APFS volumes in one container share
+/// it, and their device is the container's, such as /dev/disk3 for
+/// /dev/disk3s5 or /dev/disk3s1s1.
+fn pool(kind: &str, from: &str) -> String {
+    if kind == "apfs"
+        && let Some(rest) = from.strip_prefix("/dev/disk")
+    {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            return format!("/dev/disk{}", &rest[..digits]);
+        }
+    }
+    from.into()
+}
+
 /// Runs `work` every few seconds, or when woken, until the dashboard closes.
 fn repeat(wake: &Receiver<()>, mut work: impl FnMut() -> Result<(), Closed>) {
     while work().is_ok() {
@@ -743,9 +938,51 @@ fn list(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
     if let Ok((leases, bad)) = result {
         updates.send(Update::Leases(leases, bad.len()))?;
     }
-    if let Ok(free) = crate::space::free(store.root()) {
-        updates.send(Update::Free(free))?;
+    Ok(())
+}
+
+/// Checks each space and the sublet folder, which can wait for a slow disk.
+fn places(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
+    fn disk(path: &Path) -> Result<(u64, String), String> {
+        let path = path.to_path_buf();
+        crate::run::limited(space::LIMIT, move || {
+            // `statvfs` cannot count the blocks of a large disk.
+            let stat = rustix::fs::statfs(&path)?;
+            let text = |chars: &[std::ffi::c_char]| -> String {
+                let bytes: Vec<u8> = chars
+                    .iter()
+                    .map(|c| *c as u8)
+                    .take_while(|c| *c != 0)
+                    .collect();
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            let free = stat.f_bavail.saturating_mul(stat.f_bsize.into());
+            let pool = pool(&text(&stat.f_fstypename), &text(&stat.f_mntfromname));
+            Ok((free, pool))
+        })
+        .map_err(|e| format!("{e:#}"))
     }
+    // Records that cannot be read are reported by `list`.
+    let spaces = store.spaces().unwrap_or_default();
+    let mut places: Vec<_> = spaces
+        .into_iter()
+        .map(|space| Place {
+            disk: space
+                .check()
+                .map_err(|e| format!("{e:#}"))
+                .and_then(|()| disk(&space.path)),
+            id: Some(space.id),
+            name: space.name,
+            limit: space.limit,
+        })
+        .collect();
+    places.push(Place {
+        id: None,
+        name: LOCAL.into(),
+        limit: None,
+        disk: disk(store.root()),
+    });
+    updates.send(Update::Places(places))?;
     Ok(())
 }
 
@@ -854,6 +1091,11 @@ fn drive(
     let (updates, inbox) = mpsc::channel();
     let (wake, woken) = mpsc::channel();
     let (wake_measure, woken_measure) = mpsc::channel();
+    let (wake_places, woken_places) = mpsc::channel();
+    {
+        let (store, updates) = (store.clone(), updates.clone());
+        thread::spawn(move || repeat(&woken_places, || places(&store, &updates)));
+    }
     {
         let (store, updates) = (store.clone(), updates.clone());
         thread::spawn(move || repeat(&woken, || list(&store, &updates)));
@@ -901,7 +1143,7 @@ fn drive(
         };
         app.working();
         let (store, updates) = (store.clone(), updates.clone());
-        let wakes = [wake.clone(), wake_measure.clone()];
+        let wakes = [wake.clone(), wake_measure.clone(), wake_places.clone()];
         work.push(thread::spawn(move || {
             let _ = updates.send(Update::Message(job(&store)));
             for wake in wakes {
@@ -1328,6 +1570,197 @@ mod tests {
         let (sent, error) = measured(&store);
         assert_eq!(sent[0].2.as_ref().ok().unwrap().busy, None);
         assert!(error.is_some());
+    }
+
+    fn place(id: Option<&str>, name: &str, disk: Result<(u64, String), String>) -> Place {
+        Place {
+            id: id.map(Into::into),
+            name: name.into(),
+            limit: None,
+            disk,
+        }
+    }
+
+    /// `a` is on the space `ssd`, and `b` in the sublet folder.
+    fn grouped() -> App {
+        let mut app = app(true, true);
+        let mut on_ssd = shown("a", "/x/my-app");
+        on_ssd.lease.space = Some("0123456789abcdef".into());
+        app.update(Update::Leases(vec![shown("b", "/x/api"), on_ssd], 0));
+        let mut ssd = place(
+            Some("0123456789abcdef"),
+            "ssd",
+            Ok((100_000_000_000, "/dev/disk4".into())),
+        );
+        ssd.limit = Some(200_000_000_000);
+        app.update(Update::Places(vec![
+            ssd,
+            place(None, LOCAL, Ok((50_000_000_000, "/dev/disk3".into()))),
+        ]));
+        app
+    }
+
+    #[test]
+    fn free_space_is_shown_for_each_space_and_in_total() {
+        let mut app = grouped();
+        for (width, height) in [(100, 30), (60, 15)] {
+            let (text, _) = draw(&mut app, width, height);
+            for part in ["150.0 GB free", "ssd  100.0 GB free", "local  50.0 GB free"] {
+                assert!(text.contains(part), "{part} at {width}x{height}");
+            }
+        }
+        let text = draw(&mut app, 100, 30).0;
+        assert!(text.contains("limit 200.0 GB"));
+        // Each group comes before its leases, in the order spaces are tried.
+        let at = |part: &str| text.find(part).unwrap();
+        assert!(at("ssd  ") < at("my-app / build"));
+        assert!(at("my-app / build") < at("local  "));
+        assert!(at("local  ") < at("api / build"));
+    }
+
+    #[test]
+    fn sorting_stays_within_a_space_and_selection_follows_the_lease() {
+        let mut app = grouped();
+        for _ in 0..4 {
+            assert_eq!(app.items[0].lease().id, "a");
+            press(&mut app, KeyCode::Char('s'));
+        }
+        app.selected = Some("b".into());
+        let (text, _) = draw(&mut app, 100, 30);
+        let chars: Vec<char> = text.chars().collect();
+        let selected = chars
+            .chunks(100)
+            .map(|line| line.iter().collect::<String>())
+            .find(|line| line.contains("> "))
+            .unwrap();
+        assert!(selected.contains("api / build"), "{selected}");
+        press(&mut app, KeyCode::Home);
+        assert_eq!(app.selected.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_disk_is_counted_once_and_one_that_is_away_is_shown() {
+        let mut app = grouped();
+        app.update(Update::Places(vec![
+            place(Some("0123456789abcdef"), "ssd", Err("not connected".into())),
+            place(
+                Some("fedcba9876543210"),
+                "other",
+                Ok((7_000_000_000, "/dev/disk3".into())),
+            ),
+            place(None, LOCAL, Ok((7_000_000_000, "/dev/disk3".into()))),
+        ]));
+        let text = draw(&mut app, 100, 30).0;
+        for part in ["7.0 GB free", "ssd  unavailable", "other  7.0 GB"] {
+            assert!(text.contains(part), "{part}");
+        }
+    }
+
+    #[test]
+    fn apfs_volumes_share_their_container() {
+        assert_eq!(pool("apfs", "/dev/disk3s5"), "/dev/disk3");
+        assert_eq!(pool("apfs", "/dev/disk3s1s1"), "/dev/disk3");
+        assert_eq!(pool("apfs", "/dev/disk12"), "/dev/disk12");
+        assert_eq!(pool("hfs", "/dev/disk4s2"), "/dev/disk4s2");
+        assert_eq!(pool("apfs", "map auto_home"), "map auto_home");
+    }
+
+    #[test]
+    fn a_long_name_is_cut_so_that_its_state_shows() {
+        let mut app = grouped();
+        let long = "samsung-t7-shield-with-a-long-nam";
+        app.update(Update::Places(vec![
+            place(Some("0123456789abcdef"), &long[..32], Err("away".into())),
+            place(None, LOCAL, Ok((7_000_000_000, "/dev/disk3".into()))),
+        ]));
+        let narrow = draw(&mut app, 60, 15).0;
+        assert!(
+            narrow.contains("unavailable") && narrow.contains("sams"),
+            "{narrow}"
+        );
+        let mut app = grouped();
+        let narrow = draw(&mut app, 60, 15).0;
+        assert!(narrow.contains("ssd  100.0 GB free") && !narrow.contains("limit"));
+        assert!(
+            draw(&mut app, 100, 30)
+                .0
+                .contains("ssd  100.0 GB free, limit 200.0 GB")
+        );
+        let mut app = grouped();
+        app.theme.unicode = false;
+        app.update(Update::Places(vec![
+            place(Some("0123456789abcdef"), &long[..32], Err("away".into())),
+            place(None, LOCAL, Ok((7_000_000_000, "/dev/disk3".into()))),
+        ]));
+        let text = draw(&mut app, 60, 15).0;
+        assert!(
+            text.is_ascii() && text.contains("..  unavailable"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_the_sublet_folder_is_not_grouped() {
+        let mut app = app(true, true);
+        app.update(Update::Places(vec![place(
+            None,
+            LOCAL,
+            Ok((1_000, "/dev/disk3".into())),
+        )]));
+        let text = draw(&mut app, 100, 30).0;
+        assert!(text.contains("1.0 KB free") && !text.contains("local  "));
+    }
+
+    #[test]
+    fn a_space_that_is_not_listed_still_groups_its_leases() {
+        let mut app = grouped();
+        app.places = None;
+        let text = draw(&mut app, 100, 30).0;
+        assert!(text.contains("space  checking") && text.contains("- free"));
+        app.update(Update::Places(vec![place(
+            None,
+            LOCAL,
+            Ok((1, "/dev/disk3".into())),
+        )]));
+        assert!(
+            draw(&mut app, 100, 30)
+                .0
+                .contains("unknown space  not listed")
+        );
+    }
+
+    #[test]
+    fn places_lists_each_space_then_the_sublet_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let store = Store::at(&base.join("home")).unwrap();
+        let disk = base.join("disk");
+        let space = crate::space::add(&store, &disk, Some("d".into()), Some(5), None).unwrap();
+        let listed = || {
+            let (send, receive) = mpsc::channel();
+            assert!(places(&store, &send).is_ok());
+            drop(send);
+            match receive.into_iter().next() {
+                Some(Update::Places(places)) => places,
+                _ => panic!("no places"),
+            }
+        };
+        let found = listed();
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            (found[0].id.as_ref(), found[0].limit),
+            (Some(&space.id), Some(5))
+        );
+        assert_eq!((found[1].id.as_ref(), &*found[1].name), (None, LOCAL));
+        // Both are on the same disk here.
+        let disks: Vec<_> = found.iter().map(|p| &p.disk.as_ref().unwrap().1).collect();
+        assert_eq!(disks[0], disks[1]);
+
+        std::fs::rename(&disk, base.join("off")).unwrap();
+        let found = listed();
+        let reason = found[0].disk.as_ref().unwrap_err();
+        assert!(reason.contains("space d is not available"), "{reason}");
+        assert!(found[1].disk.is_ok());
     }
 
     #[test]
