@@ -344,6 +344,13 @@ pub fn latest(binding: &Binding) -> Result<String> {
     Ok(commit(&binding.git_dir, &binding.branch)?.unwrap_or_else(|| binding.tip.clone()))
 }
 
+/// Whether the tracked Git folder was deleted or replaced, which a later
+/// cleanup cannot fix.
+pub fn is_replaced(binding: &Binding) -> bool {
+    matches!(is_gone(&binding.git_dir), Ok(true))
+        || identity(&binding.git_dir).is_ok_and(|id| id != binding.git_id)
+}
+
 /// Whether `tip` is the leased commit or follows it.
 fn follows(binding: &Binding, tip: &str) -> Result<bool> {
     let args = ["merge-base", "--is-ancestor", &binding.leased, tip];
@@ -416,6 +423,16 @@ struct Pull {
     merged_at: Option<String>,
     head_ref_name: String,
     head_ref_oid: String,
+    /// The head branch is in another repository, such as a fork.
+    #[serde(default)]
+    is_cross_repository: bool,
+    #[serde(default)]
+    head_repository_owner: Option<Owner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+struct Owner {
+    login: String,
 }
 
 #[derive(Deserialize)]
@@ -472,11 +489,16 @@ impl GitHub {
             .into_iter()
             .filter(|pull| pull.head_ref_name == binding.branch)
             .collect();
-        if let Some(pull) = pulls.iter().find(|pull| pull.state == "OPEN") {
-            return Ok(Answer::NotMerged(format!(
-                "pull request {} is open",
-                pull.number
-            )));
+        // `--head` matches the branch name in any fork, so an open pull
+        // request from another repository counts only when it ends at the
+        // latest commit, or comes from the same owner as the merged one.
+        let open: Vec<_> = pulls.iter().filter(|pull| pull.state == "OPEN").collect();
+        let is_open = |number| Ok(Answer::NotMerged(format!("pull request {number} is open")));
+        if let Some(pull) = open
+            .iter()
+            .find(|pull| !pull.is_cross_repository || pull.head_ref_oid == tip)
+        {
+            return is_open(pull.number);
         }
         for pull in &pulls {
             let merged = pull.merged_at.as_deref().and_then(parse_time);
@@ -495,6 +517,13 @@ impl GitHub {
             let contained = pull.head_ref_oid == tip
                 || has(tip)? && (follows(binding, tip).unwrap_or(false) || has(&binding.leased)?);
             if contained {
+                let same_owner = open.iter().find(|other| {
+                    pull.is_cross_repository
+                        && other.head_repository_owner == pull.head_repository_owner
+                });
+                if let Some(other) = same_owner {
+                    return is_open(other.number);
+                }
                 return Ok(Answer::Merged { pull: pull.number });
             }
         }
@@ -521,7 +550,7 @@ impl GitHub {
                 "--limit",
                 &limit,
                 "--json",
-                "number,state,mergedAt,headRefName,headRefOid",
+                "number,state,mergedAt,headRefName,headRefOid,isCrossRepository,headRepositoryOwner",
             ],
         );
         self.pulls.insert(key, result.clone());
@@ -836,8 +865,23 @@ pub mod tests {
         let open = pull("OPEN", "null", &other);
         let both = format!("{},{}", &one[..one.len() - 1], &open[1..]);
         let renamed = one.replace("feat/x", "feat/z");
+        // Someone else's fork with a branch of the same name.
+        let fork = |list: &str, number: u64, owner: &str| {
+            list.replace(
+                r#""number":7,"#,
+                &format!(
+                    r#""number":{number},"isCrossRepository":true,"headRepositoryOwner":{{"login":"{owner}"}},"#
+                ),
+            )
+        };
+        let join = |a: &str, b: &str| format!("{},{}", &a[..a.len() - 1], &b[1..]);
+        let with_fork = join(&one, &fork(&open, 8, "stranger"));
+        let with_fork_at_tip = join(&one, &fork(&pull("OPEN", "null", &tip), 8, "stranger"));
+        // The user's own fork: a merged pull request and a newer open one.
+        let own_fork = join(&fork(&one, 7, "me"), &fork(&open, 8, "me"));
+        let other_forks = join(&fork(&one, 7, "me"), &fork(&open, 8, "stranger"));
         let merged = Answer::Merged { pull: 7 };
-        let cases: [(&str, &str, &str); 12] = [
+        let cases: [(&str, &str, &str); 16] = [
             (&one, "", "merged"),
             (&pull("MERGED", LATER, &other), &has_tip, "merged"),
             (&pull("MERGED", LATER, &other), r#"{"commits":[]}"#, "not"),
@@ -847,6 +891,10 @@ pub mod tests {
             (&pull("OPEN", "null", &tip), "", "not"),
             (&reused, "", "not"),
             (&both, "", "not"),
+            (&with_fork, "", "merged"),
+            (&with_fork_at_tip, "", "not"),
+            (&own_fork, "", "not"),
+            (&other_forks, "", "merged"),
             (&renamed, "", "not"),
             (&too_many, "", "unknown"),
             ("[]", "", "not"),

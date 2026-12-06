@@ -508,7 +508,14 @@ fn reap(store: &Store) -> Result<()> {
     let mut problems = false;
     let mut unchecked = None;
     let mut unavailable = Vec::new();
+    let mut kept = Vec::new();
     let mut gone = Vec::new();
+    // Spaces already away at the last run, which are not logged again.
+    let away_before = if scheduled {
+        service::last_unavailable(store.root())
+    } else {
+        Vec::new()
+    };
     let result = store.reap(false, &mut merge::GitHub::new(), |outcome| {
         let line = match outcome {
             Outcome::Deleted(deleted) => {
@@ -533,7 +540,10 @@ fn reap(store: &Store) -> Result<()> {
             },
             Outcome::Kept { what, reason } => {
                 problems = true;
-                format!("kept {what}: {reason}")
+                let item = format!("{what}: {reason}");
+                let line = format!("kept {item}");
+                kept.push(item);
+                line
             }
             Outcome::Busy { what, reason } => format!("kept {what}: {reason}"),
             Outcome::Unchecked(reason) => {
@@ -541,13 +551,14 @@ fn reap(store: &Store) -> Result<()> {
                 unchecked = Some(reason);
                 line
             }
-            // A disk that is often away should not fill the log.
+            // A disk that is often away should not fill the log, so a
+            // scheduled run logs it only when it was not away before.
             Outcome::Unavailable(reason) => {
                 unavailable.push(reason.clone());
-                if scheduled {
+                if scheduled && away_before.contains(&reason) {
                     return;
                 }
-                reason
+                format!("skipped folders: {reason}")
             }
             Outcome::Emptied { path } => format!("emptied {} from the trash", path.display()),
             Outcome::Fresh { .. } | Outcome::WouldDelete(_) | Outcome::WouldForget { .. } => return,
@@ -556,13 +567,16 @@ fn reap(store: &Store) -> Result<()> {
     });
     notify::deleted(store, &gone);
     if scheduled {
-        service::record_run(
-            store.root(),
-            result.is_ok() && !problems,
-            gone.len(),
+        // Failed merge checks do not fail the run, but they are a problem
+        // for `sublet service status` to show.
+        let run = service::Run {
+            ok: result.is_ok() && !problems && unchecked.is_none(),
+            deleted: gone.len(),
             unchecked,
             unavailable,
-        );
+            kept,
+        };
+        service::record_run(store.root(), run);
     }
     result?;
     ensure!(!problems, "some folders could not be checked");

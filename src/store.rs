@@ -112,6 +112,9 @@ impl Lease {
     }
 
     fn reason(&self, last_used: u64, now: u64) -> Reason {
+        if self.left {
+            return Reason::Left;
+        }
         match self.ended() {
             Some(ended) if now.saturating_sub(last_used) <= self.idle => Reason::Merged(ended.pull),
             _ => Reason::Idle,
@@ -150,6 +153,9 @@ pub enum Reason {
     Idle,
     /// The pull request's number.
     Merged(u64),
+    /// The lease moved to another space or was released, and this folder was
+    /// left behind.
+    Left,
 }
 
 impl Reason {
@@ -157,6 +163,7 @@ impl Reason {
         match self {
             Self::Idle => "idle".into(),
             Self::Merged(pull) => format!("merged in #{pull}"),
+            Self::Left => "left behind after the lease moved".into(),
         }
     }
 }
@@ -1187,7 +1194,9 @@ impl Store {
             let due_now = checked.and_then(|note| Ok((note, self.due(&lease, true)?)));
             match due_now {
                 // Every deletion after a merge needs an answer from this run.
-                Ok((Some(reason), Due::Yes(found))) if found.reason != Reason::Idle => {
+                Ok((Some(reason), Due::Yes(found)))
+                    if matches!(found.reason, Reason::Merged(_)) =>
+                {
                     report(Outcome::Busy {
                         what: lease.id,
                         reason,
@@ -1198,8 +1207,11 @@ impl Store {
                     what: lease.id,
                     reason,
                 }),
-                Ok((note, Due::No(left))) => {
+                Ok((note, Due::No(left, at_least))) => {
                     let mut reason = format!("{} left", duration::format(left));
+                    if at_least {
+                        reason = format!("at least {reason}");
+                    }
                     if let Some(note) = note.or_else(|| lease.merge_note()) {
                         reason = format!("{reason}; {note}");
                     }
@@ -1294,9 +1306,18 @@ impl Store {
             return Ok(None);
         };
         let mut found = binding.clone();
-        // Failures leave only the idle lifespan, so they are not errors.
+        // Failures leave only the idle lifespan, so they are not errors, but
+        // they are reported so that `sublet service status` shows them.
         match merge::latest(&binding) {
-            Err(e) => return Ok(Some(format!("{e:#}"))),
+            Err(e) => {
+                let why = format!("{e:#}");
+                // A deleted or replaced repository would be reported on every
+                // run until the idle lifespan ends, so it is left to --explain.
+                if !merge::is_replaced(&binding) {
+                    report(Outcome::Unchecked(format!("{}: {why}", lease.id)));
+                }
+                return Ok(Some(why));
+            }
             Ok(tip) => found.tip = tip,
         }
         let note = match github.ask(&binding, &found.tip) {
@@ -1363,10 +1384,17 @@ impl Store {
         };
         let list = {
             let dir = dir.clone();
+            // Sublet only makes folders here, and never deletes a file, so a
+            // stray file such as a log is not a problem to report.
             move || -> Result<Vec<String>> {
-                fs::read_dir(dir)?
-                    .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
-                    .collect()
+                let mut names = Vec::new();
+                for entry in fs::read_dir(dir)? {
+                    let entry = entry?;
+                    if !entry.file_type()?.is_file() {
+                        names.push(entry.file_name().to_string_lossy().into_owned());
+                    }
+                }
+                Ok(names)
             }
         };
         // Only a folder that is there before and after the records are read is
@@ -1404,15 +1432,16 @@ impl Store {
         let left = |last_used| lease.due_at(last_used).saturating_sub(now);
         let leased_at = lease.leased_at(now);
         if !lease.is_due(leased_at, now) {
-            return Ok(Due::No(left(leased_at)));
+            // Without a scan, newer use of the folder is not counted.
+            return Ok(Due::No(left(leased_at), true));
         }
         let scan = self.scan(lease, now)?;
         let last_used = lease.last_used(&scan, now);
         if !lease.is_due(last_used, now) {
-            return Ok(Due::No(left(last_used)));
+            return Ok(Due::No(left(last_used), false));
         }
         let reason = lease.reason(last_used, now);
-        if check_branch && reason != Reason::Idle {
+        if check_branch && matches!(reason, Reason::Merged(_)) {
             let binding = lease.merge.as_ref().and_then(|m| m.binding.as_ref());
             let blocked = match binding {
                 Some(binding) => merge::blocked(binding, &lease.project),
@@ -1465,7 +1494,7 @@ impl Store {
         // The process check takes a second, so look for new activity again.
         let found = match self.due(&lease, true)? {
             Due::Yes(found) => found,
-            Due::No(_) => return Ok(None),
+            Due::No(..) => return Ok(None),
             Due::Blocked(reason) => {
                 return Ok(Some(Outcome::Busy {
                     what: id.clone(),
@@ -1622,8 +1651,9 @@ fn empty(space: Option<&Space>, trash: &Path, report: &mut impl FnMut(Outcome)) 
 
 /// What a check of one lease found.
 enum Due {
-    /// Seconds left.
-    No(u64),
+    /// Seconds left, and whether that is only a lower bound because the
+    /// folder was not scanned.
+    No(u64, bool),
     Blocked(String),
     Yes(Found),
 }
@@ -2332,6 +2362,14 @@ mod tests {
     }
 
     #[test]
+    fn stray_files_among_folders_are_left_alone_quietly() {
+        let f = fixture();
+        fs::write(f.store.leases().join("build.log"), "x").unwrap();
+        assert!(f.reap().is_empty());
+        assert!(f.store.leases().join("build.log").exists());
+    }
+
+    #[test]
     fn cleanup_never_changes_linked_files() {
         let f = fixture();
         let outside = f.base.join("outside");
@@ -2431,6 +2469,24 @@ mod tests {
             "{outcomes:?}"
         );
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_branch_git_cannot_read_is_reported_as_unchecked() {
+        let f = fixture();
+        let (repo, lease, path) = merge_lease(&f);
+        fs::write(repo.join(".git/refs/heads/feat/x"), "garbage").unwrap();
+        let tip = binding(&lease).tip.clone();
+        let outcomes = f.reap_with(&mut github(&f, &merged(&tip)));
+        assert!(
+            matches!(&outcomes[..], [Outcome::Unchecked(why)] if why.starts_with(&lease.id)),
+            "{outcomes:?}"
+        );
+        assert!(path.exists());
+        // A deleted repository cannot come back, so it is not reported again.
+        fs::remove_dir_all(&repo).unwrap();
+        assert!(f.reap_with(&mut github(&f, &merged(&tip))).is_empty());
+        assert!(path.exists());
     }
 
     #[test]
@@ -3242,6 +3298,16 @@ mod tests {
         let (lease, _) = f.lease("one");
         let short = Lease { idle: 900, ..lease };
         assert_eq!(f.store.leave(&short).idle, QUIET);
+    }
+
+    #[test]
+    fn a_left_folder_is_deleted_as_left_behind() {
+        let f = fixture();
+        let (lease, _) = f.lease("one");
+        let left = f.store.leave(&lease);
+        let now = left.last_lease + QUIET + 1;
+        assert_eq!(left.reason(left.last_lease, now), Reason::Left);
+        assert_eq!(lease.reason(lease.last_lease, now), Reason::Idle);
     }
 
     #[test]

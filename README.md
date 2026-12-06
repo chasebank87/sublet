@@ -65,7 +65,8 @@ Sublet records the branch that is checked out. Cleanup asks GitHub, through [`gh
 - The idle lifespan still applies, so abandoned branches are cleaned up. It is 30 days unless you give `--idle`.
 - Later `lease` calls keep the setting. `--until idle` turns it off and restores the earlier lifespan unless you chose one.
 - Sublet follows the new branch at the next `lease` call after you switch.
-- It works with github.com. Run `gh auth login` once, because scheduled cleanup does not see a `GH_TOKEN` from your shell. `sublet service status` shows when checks fail.
+- It works with github.com. Run `env -u GH_TOKEN gh auth login` once, because scheduled cleanup does not see a `GH_TOKEN` from your shell, and gh does not save a login while `GH_TOKEN` is set. `sublet service status` shows when checks fail.
+- An open pull request from a fork with the same branch name keeps the folder only when it ends at the branch's latest commit or comes from the same fork as the merged one.
 
 ## Storage spaces
 
@@ -83,7 +84,7 @@ A new lease goes to the first space that is connected, below its limit, and has 
 - macOS decides which apps may read an external disk. It asks about the app that runs sublet, such as your terminal or an agent's app, not about sublet itself. Errors name that app and what to turn on under Privacy & Security in System Settings: Removable Volumes under Files & Folders when the app is listed there, Full Disk Access otherwise. The app has to be quit and reopened afterwards. An app that was updated while it was running often loses access until it is reopened, and sublet says so first.
 - When a space is blocked, `sublet lease` uses the next one and tells the agent to pass the fix on to you. Sublet also records it, so `sublet top`, `sublet space list` and `sublet service status` show it until a lease from that app gets through. With notifications on, you get a message about it once a day.
 - When `sublet space add` or `sublet space list` runs in a terminal and the disk is blocked, sublet offers to have macOS ask again, and opens the setting if that doesn't work.
-- Scheduled cleanup runs on its own, so macOS asks about sublet there, and asks again after an upgrade moves the program. `sublet service status` shows spaces that it skipped.
+- Scheduled cleanup runs on its own, so macOS asks about sublet there, and asks again after an upgrade moves the program. `sublet service status` shows spaces that it skipped, and `reap.log` notes when a space is first skipped.
 - Many external disks ignore ownership, so other users of the Mac can read folders there.
 - In `sublet top`, `f` switches the free space at the top between the total of every connected disk, each space side by side, and one space at a time. With one space, only its leases are listed, and `tab` goes to the next space.
 - `sublet space remove NAME` needs an empty space. `--forget` stops using a lost disk and leaves its folders there.
