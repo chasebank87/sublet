@@ -156,21 +156,27 @@ struct LastRun {
     /// Storage spaces that could not be used.
     #[serde(default)]
     unavailable: Vec<String>,
+    /// Folders kept because they could not be checked, with the reason.
+    #[serde(default)]
+    kept: Vec<String>,
 }
 
-pub fn record_run(
-    store_root: &Path,
-    ok: bool,
-    deleted: usize,
-    unchecked: Option<String>,
-    unavailable: Vec<String>,
-) {
+pub struct Run {
+    pub ok: bool,
+    pub deleted: usize,
+    pub unchecked: Option<String>,
+    pub unavailable: Vec<String>,
+    pub kept: Vec<String>,
+}
+
+pub fn record_run(store_root: &Path, run: Run) {
     let run = LastRun {
         finished: scan::now(),
-        ok,
-        deleted,
-        unchecked,
-        unavailable,
+        ok: run.ok,
+        deleted: run.deleted,
+        unchecked: run.unchecked,
+        unavailable: run.unavailable,
+        kept: run.kept,
     };
     let saved = serde_json::to_vec(&run)
         .map_err(Into::into)
@@ -178,6 +184,15 @@ pub fn record_run(
     if let Err(e) = saved {
         warn!("sublet: {e:#}");
     }
+}
+
+/// The storage spaces the last recorded run could not use.
+pub fn last_unavailable(store_root: &Path) -> Vec<String> {
+    fs::read(store_root.join(LAST_RUN))
+        .ok()
+        .and_then(|text| serde_json::from_slice::<LastRun>(&text).ok())
+        .map(|run| run.unavailable)
+        .unwrap_or_default()
 }
 
 /// The program the LaunchAgent runs.
@@ -268,6 +283,9 @@ pub fn status() -> Result<()> {
         for why in run.unavailable {
             say!("It skipped folders: {}", text::clean(&why, unicode));
         }
+        for why in run.kept {
+            say!("It kept {}", text::clean(&why, unicode));
+        }
     } else if loaded {
         say!("No finished run is recorded yet.");
     }
@@ -355,9 +373,18 @@ mod tests {
     #[test]
     fn runs_are_recorded() {
         let dir = tempfile::tempdir().unwrap();
-        record_run(dir.path(), true, 2, Some("why".into()), Vec::new());
+        let run = Run {
+            ok: true,
+            deleted: 2,
+            unchecked: Some("why".into()),
+            unavailable: vec!["away".into()],
+            kept: vec!["/leases/x: it has no lease record".into()],
+        };
+        record_run(dir.path(), run);
         let text = fs::read(dir.path().join(LAST_RUN)).unwrap();
         let run: LastRun = serde_json::from_slice(&text).unwrap();
         assert!(run.ok && run.deleted == 2 && run.unchecked.as_deref() == Some("why"));
+        assert_eq!(run.kept, ["/leases/x: it has no lease record"]);
+        assert_eq!(last_unavailable(dir.path()), ["away"]);
     }
 }
