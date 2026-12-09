@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const VERSION: u32 = 1;
@@ -510,7 +510,8 @@ impl Store {
         }
         // What could not be removed still takes up space.
         let trash = space.trash();
-        let trash = run::limited(SCAN_LIMIT, move || scan::scan(&trash, now))?;
+        let deadline = Instant::now() + SCAN_LIMIT;
+        let trash = run::limited(SCAN_LIMIT, move || scan::scan_until(&trash, now, deadline))?;
         Ok(bytes.saturating_add(trash.bytes))
     }
 
@@ -1051,8 +1052,11 @@ impl Store {
             Err(e) => Err(e),
             _ if lease.space.is_some() => {
                 self.verify(lease)?;
-                run::limited(SCAN_LIMIT, move || scan::scan(&path, now))
-                    .with_context(|| format!("measure {}", lease.id))
+                {
+                    let deadline = Instant::now() + SCAN_LIMIT;
+                    run::limited(SCAN_LIMIT, move || scan::scan_until(&path, now, deadline))
+                }
+                .with_context(|| format!("measure {}", lease.id))
             }
             _ => scan::scan(&path, now),
         }

@@ -37,9 +37,21 @@ pub fn now() -> u64 {
 /// that cannot be read in full is an error, so that callers keep it.
 pub fn scan(root: &Path, now: u64) -> Result<Scan> {
     #[cfg(target_os = "macos")]
-    return bulk::scan(root, now);
+    return bulk::scan(root, now, None);
     #[cfg(not(target_os = "macos"))]
     return walk(root, now);
+}
+
+/// Like `scan`, but gives up at `deadline`. A caller that stops waiting then
+/// leaves no threads that start on new folders.
+pub fn scan_until(root: &Path, now: u64, deadline: std::time::Instant) -> Result<Scan> {
+    #[cfg(target_os = "macos")]
+    return bulk::scan(root, now, Some(deadline));
+    #[cfg(not(target_os = "macos"))]
+    return {
+        let _ = deadline;
+        walk(root, now)
+    };
 }
 
 /// The plain walk: one `lstat` per entry on one thread. Tests check the macOS
@@ -110,6 +122,7 @@ mod bulk {
         path::{Path, PathBuf},
         sync::{Condvar, Mutex},
         thread,
+        time::Instant,
     };
 
     /// Missing from the `libc` crate: a per-entry error code, packed right
@@ -187,6 +200,7 @@ mod bulk {
     struct Queue {
         state: Mutex<State>,
         ready: Condvar,
+        deadline: Option<Instant>,
     }
 
     struct State {
@@ -204,6 +218,13 @@ mod bulk {
                 if state.error.is_some() {
                     return None;
                 }
+                if let Some(deadline) = self.deadline
+                    && Instant::now() >= deadline
+                {
+                    state.error = Some(anyhow!("measuring took too long"));
+                    self.ready.notify_all();
+                    return None;
+                }
                 if let Some(dir) = state.dirs.pop() {
                     state.busy += 1;
                     return Some(dir);
@@ -211,7 +232,13 @@ mod bulk {
                 if state.busy == 0 {
                     return None;
                 }
-                state = self.ready.wait(state).unwrap();
+                state = match self.deadline {
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        self.ready.wait_timeout(state, left).unwrap().0
+                    }
+                    None => self.ready.wait(state).unwrap(),
+                };
             }
         }
 
@@ -230,7 +257,7 @@ mod bulk {
         }
     }
 
-    pub fn scan(root: &Path, now: u64) -> Result<Scan> {
+    pub fn scan(root: &Path, now: u64, deadline: Option<Instant>) -> Result<Scan> {
         let top = fs::symlink_metadata(root).with_context(|| format!("read {}", root.display()))?;
         if !top.is_dir() {
             bail!("{} is not a folder", root.display());
@@ -252,6 +279,7 @@ mod bulk {
                 error: None,
             }),
             ready: Condvar::new(),
+            deadline,
         };
         let threads = thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
         let tallies: Vec<Tally> = thread::scope(|s| {
@@ -533,6 +561,21 @@ mod tests {
                     .set_modified(at(mtime)),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_passed_deadline_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["a", "b", "a/c"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        let past = std::time::Instant::now();
+        assert!(scan_until(dir.path(), now(), past).is_err());
+        let later = past + Duration::from_secs(60);
+        assert_eq!(
+            scan_until(dir.path(), now(), later).unwrap(),
+            scan(dir.path(), now()).unwrap()
+        );
     }
 
     #[test]
