@@ -7,7 +7,10 @@ use std::{
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -110,6 +113,44 @@ pub fn limited<T: Send + 'static>(
     }
 }
 
+/// How many folders are measured at once.
+pub const MEASURERS: usize = 4;
+
+/// Runs `work` on each item on up to `workers` threads. `done` receives each
+/// result with its index as soon as it is ready, and stops the rest by
+/// returning false.
+pub fn each<T: Sync, R: Send>(
+    items: &[T],
+    workers: usize,
+    work: impl Fn(&T) -> R + Sync,
+    mut done: impl FnMut(usize, R) -> bool,
+) {
+    let next = AtomicUsize::new(0);
+    let (send, receive) = mpsc::channel();
+    thread::scope(|scope| {
+        for _ in 0..workers.clamp(1, items.len().max(1)) {
+            let (send, next, work) = (send.clone(), &next, &work);
+            scope.spawn(move || {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else { break };
+                    if send.send((index, work(item))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(send);
+        for (index, result) in receive {
+            if !done(index, result) {
+                // The workers stop at their next send.
+                next.store(items.len(), Ordering::Relaxed);
+                break;
+            }
+        }
+    });
+}
+
 /// Finds a program by absolute path. launchd gives jobs a PATH without the
 /// Homebrew folders.
 pub fn find(name: &str) -> Option<PathBuf> {
@@ -129,6 +170,35 @@ pub fn is_program(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_runs_every_item_once_and_can_stop() {
+        let items: Vec<u64> = (0..100).collect();
+        let mut seen = vec![0; 100];
+        super::each(
+            &items,
+            4,
+            |n| n * 2,
+            |index, doubled| {
+                assert_eq!(doubled, items[index] * 2);
+                seen[index] += 1;
+                true
+            },
+        );
+        assert!(seen.iter().all(|&count| count == 1));
+        let mut taken = 0;
+        super::each(
+            &items,
+            4,
+            |n| *n,
+            |_, _| {
+                taken += 1;
+                taken < 3
+            },
+        );
+        assert_eq!(taken, 3);
+        super::each(&[] as &[u8], 4, |_| (), |_, ()| true);
+    }
+
     use super::*;
 
     fn sh(script: &str) -> Command {

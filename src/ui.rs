@@ -1105,34 +1105,48 @@ fn places(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
 }
 
 fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
-    let Ok((mut leases, _)) = store.list() else {
+    let Ok((leases, _)) = store.list() else {
         return Ok(());
     };
-    // A disk that is slow comes after the sublet folder, and is waited for once.
-    leases.sort_by_key(|lease| lease.space.is_some());
-    let mut checked: HashMap<_, Result<Option<procs::InUse>, String>> = HashMap::new();
     let mut error = None;
-    for lease in leases {
-        let busy = checked.entry(lease.space.clone()).or_insert_with(|| {
-            store.verify(&lease).map_err(|e| format!("{e:#}"))?;
-            let busy = store.leases_of(&lease).and_then(|dir| procs::in_use(&dir));
-            if busy.is_err() {
-                store.verify(&lease).map_err(|e| format!("{e:#}"))?;
+    // A disk that is slow comes after the sublet folder, and is waited for once.
+    for on_space in [false, true] {
+        let group: Vec<_> = leases
+            .iter()
+            .filter(|lease| lease.space.is_some() == on_space)
+            .collect();
+        let mut checked: HashMap<_, Result<Option<procs::InUse>, String>> = HashMap::new();
+        for lease in &group {
+            checked.entry(lease.space.clone()).or_insert_with(|| {
+                store.verify(lease).map_err(|e| format!("{e:#}"))?;
+                let busy = store.leases_of(lease).and_then(|dir| procs::in_use(&dir));
+                if busy.is_err() {
+                    store.verify(lease).map_err(|e| format!("{e:#}"))?;
+                }
+                error = error
+                    .take()
+                    .or(busy.as_ref().err().map(|e| format!("{e:#}")));
+                Ok(busy.ok())
+            });
+        }
+        // A disk that fails one folder is not waited for again.
+        let away = std::sync::Mutex::new(HashMap::<Option<String>, String>::new());
+        let measure_one = |lease: &&Lease| {
+            let busy = match checked.get(&lease.space) {
+                Some(Ok(busy)) => busy,
+                Some(Err(e)) => return (None, Some(Err(e.clone()))),
+                None => return (None, None),
+            };
+            if let Some(e) = away.lock().unwrap().get(&lease.space) {
+                return (None, Some(Err(e.clone())));
             }
-            error = error
-                .take()
-                .or(busy.as_ref().err().map(|e| format!("{e:#}")));
-            Ok(busy.ok())
-        });
-        let mut folder = None;
-        let measure = match &busy {
-            Err(e) => Err(e.clone()),
-            Ok(busy) => store
-                .folder(&lease)
+            let mut folder = None;
+            let measure = store
+                .folder(lease)
                 .and_then(|before| {
                     folder = before;
-                    let scan = store.scan(&lease, scan::now())?;
-                    Ok((scan, store.folder(&lease)? == before))
+                    let scan = store.scan(lease, scan::now())?;
+                    Ok((scan, store.folder(lease)? == before))
                 })
                 .map_err(|e| format!("{e:#}"))
                 .map(|(scan, same)| {
@@ -1142,21 +1156,42 @@ fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
                         busy: busy.as_ref().map(|busy| busy.contains_key(&lease.id)),
                     };
                     (measure, same)
-                }),
+                });
+            if measure.is_err()
+                && let Err(e) = store.verify(lease)
+            {
+                away.lock()
+                    .unwrap()
+                    .insert(lease.space.clone(), format!("{e:#}"));
+            }
+            let measure = match measure {
+                // Replaced meanwhile, so it is measured next time.
+                Ok((_, false)) => None,
+                Ok((measure, true)) => Some(Ok(measure)),
+                Err(e) => Some(Err(e)),
+            };
+            (folder, measure)
         };
-        if let (Ok(_), Err(_)) = (&busy, &measure)
-            && let Err(e) = store.verify(&lease)
-        {
-            *busy = Err(format!("{e:#}"));
+        let mut closed = false;
+        crate::run::each(
+            &group,
+            crate::run::MEASURERS,
+            measure_one,
+            |index, (folder, measure)| {
+                let Some(measure) = measure else {
+                    return true;
+                };
+                let id = group[index].id.clone();
+                let sent = updates
+                    .send(Update::ProcessError(error.clone()))
+                    .and_then(|()| updates.send(Update::Measured(id, folder, measure)));
+                closed = sent.is_err();
+                !closed
+            },
+        );
+        if closed {
+            return Err(Closed);
         }
-        let measure = match measure {
-            // Replaced meanwhile, so it is measured next time.
-            Ok((_, false)) => continue,
-            Ok((measure, true)) => Ok(measure),
-            Err(e) => Err(e),
-        };
-        updates.send(Update::ProcessError(error.clone()))?;
-        updates.send(Update::Measured(lease.id, folder, measure))?;
     }
     updates.send(Update::ProcessError(error))?;
     Ok(())
