@@ -34,6 +34,7 @@ mod ui;
 
 use anyhow::{Result, anyhow, ensure};
 use clap::{Parser, Subcommand};
+use scan::Scan;
 use std::{
     collections::HashMap,
     env,
@@ -41,7 +42,7 @@ use std::{
     path::PathBuf,
     process::ExitCode,
 };
-use store::{Deleted, Outcome, Store, Until};
+use store::{Deleted, Lease, Outcome, Store, Until};
 
 #[derive(Parser)]
 #[command(
@@ -86,6 +87,15 @@ enum Commands {
         /// Also show why the other folders stay
         #[arg(long, requires = "dry_run")]
         explain: bool,
+    },
+    /// Delete folders unused for this long now, whatever their lifespan
+    Terminate {
+        /// How long a folder must be unused, such as 12h, 2d or 1w
+        #[arg(long, value_parser = duration::parse)]
+        idle: u64,
+        /// Show what would be deleted
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Open the dashboard
     Top,
@@ -281,6 +291,14 @@ fn run(command: Commands) -> Result<()> {
             }
         },
         Commands::Reap { .. } => reap(&Store::open()?),
+        Commands::Terminate { idle, dry_run } => match Store::open_existing()? {
+            Some(store) if dry_run => preview(&store.cap_idle(idle), false),
+            Some(store) => reap(&store.cap_idle(idle)),
+            None => {
+                say!("No leases.");
+                Ok(())
+            }
+        },
         Commands::Top => ui::run(Store::open()?),
         Commands::Instructions { skill } => {
             let text = if skill {
@@ -388,31 +406,48 @@ fn list(store: &Store) -> Result<()> {
     let (leases, bad) = store.list()?;
     let now = scan::now();
     // Each disk is waited for only once.
-    let mut away: HashMap<_, _> = store
+    let away: HashMap<_, _> = store
         .spaces()?
         .into_iter()
         .filter_map(|space| Some((space.check().err()?, space.id)))
         .map(|(error, id)| (Some(id), format!("{error:#}")))
         .collect();
+    let away = std::sync::Mutex::new(away);
     let mut out = io::stdout().lock();
     if leases.is_empty() {
         writeln!(out, "No leases. Create one with `sublet lease --idle 2d`.")?;
     }
-    for lease in leases {
+    let measure = |lease: &Lease| {
+        let reason = away.lock().unwrap().get(&lease.space).cloned();
+        let scan = match reason {
+            Some(reason) => return Err(anyhow!("{reason}")),
+            None => store.scan(lease, now),
+        };
+        if scan.is_err()
+            && let Err(e) = store.verify(lease)
+        {
+            away.lock()
+                .unwrap()
+                .entry(lease.space.clone())
+                .or_insert_with(|| format!("{e:#}"));
+        }
+        scan
+    };
+    let print = |out: &mut io::StdoutLock, lease: &Lease, scan: Result<Scan>| -> io::Result<()> {
         let project = text::clean(&lease.project.display().to_string(), unicode);
         let name = text::clean(&lease.name, unicode);
         writeln!(out, "{}", lease.id)?;
         let gone = if lease.is_orphan() { " (missing)" } else { "" };
         writeln!(out, "  project    {project}{gone}")?;
         writeln!(out, "  name       {name}")?;
-        match store.path(&lease) {
+        match store.path(lease) {
             Ok(path) => {
                 let path = path.display().to_string();
                 writeln!(out, "  path       {}", text::clean(&path, unicode))?;
             }
             Err(e) => warn!("sublet: {}", text::clean(&format!("{e:#}"), unicode)),
         }
-        if let Ok(Some(space)) = store.space(&lease) {
+        if let Ok(Some(space)) = store.space(lease) {
             writeln!(out, "  space      {}", space.name)?;
         }
         writeln!(out, "  lifespan   {}", duration::format(lease.idle))?;
@@ -421,29 +456,35 @@ fn list(store: &Store) -> Result<()> {
         }
         let agent = lease.agent.as_deref().unwrap_or("-");
         writeln!(out, "  agent      {agent}")?;
-        let scan = match away.get(&lease.space) {
-            Some(reason) => Err(anyhow!("{reason}")),
-            None => store.scan(&lease, now),
-        };
-        if scan.is_err()
-            && !away.contains_key(&lease.space)
-            && let Err(e) = store.verify(&lease)
-        {
-            away.insert(lease.space.clone(), format!("{e:#}"));
-        }
         match scan {
             Ok(scan) => {
                 let ago = now.saturating_sub(lease.last_used(&scan, now));
                 writeln!(out, "  size       {}", text::bytes(scan.bytes))?;
-                writeln!(out, "  last used  {} ago", duration::format(ago))?;
+                writeln!(out, "  last used  {} ago", duration::format(ago))
             }
             Err(e) => writeln!(
                 out,
                 "  error      {}",
                 text::clean(&format!("{e:#}"), unicode)
-            )?,
+            ),
         }
-    }
+    };
+    // Folders are measured together, and printed in order as they finish.
+    let mut ready: Vec<Option<Result<Scan>>> = leases.iter().map(|_| None).collect();
+    let mut printed = 0;
+    let mut written = Ok(());
+    run::each(&leases, run::MEASURERS, measure, |index, scan| {
+        ready[index] = Some(scan);
+        while let Some(scan) = ready.get_mut(printed).and_then(Option::take) {
+            written = print(&mut out, &leases[printed], scan);
+            printed += 1;
+            if written.is_err() {
+                return false;
+            }
+        }
+        true
+    });
+    written?;
     for (name, error) in bad {
         warn!(
             "sublet: {}",

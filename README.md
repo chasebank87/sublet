@@ -42,6 +42,7 @@ After an upgrade, run `sublet setup --update`. It updates the rules and skills t
 | `sublet top` | Open the dashboard |
 | `sublet release ID` or `--name NAME` | Delete a folder now |
 | `sublet reap [--dry-run [--explain]]` | Delete idle and merged folders, or show what would happen and why |
+| `sublet terminate --idle 2d [--dry-run]` | Delete every folder unused for that long now, whatever its lifespan |
 | `sublet notify ntfy\|off\|status\|test` | Send a message when cleanup deletes folders |
 | `sublet service install\|status\|uninstall` | Manage scheduled cleanup |
 | `sublet instructions [--skill]` | Print the rule for agents |

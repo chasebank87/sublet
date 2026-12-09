@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const VERSION: u32 = 1;
@@ -279,6 +279,8 @@ pub type BadRecords = Vec<(String, anyhow::Error)>;
 
 pub struct Store {
     root: PathBuf,
+    /// The most a folder may stay unused, below each lease's own lifespan.
+    idle_cap: Option<u64>,
     /// Moves the clock forward in tests, because change times cannot be set.
     #[cfg(test)]
     skew: std::sync::atomic::AtomicU64,
@@ -385,6 +387,7 @@ impl Store {
         }
         let store = Self {
             root,
+            idle_cap: None,
             #[cfg(test)]
             skew: 0.into(),
             #[cfg(test)]
@@ -394,6 +397,13 @@ impl Store {
             make_dir(&dir)?;
         }
         Ok(store)
+    }
+
+    /// Treats every lease as if its lifespan were at most `idle`, so that
+    /// `reap` ends folders unused for that long.
+    pub fn cap_idle(mut self, idle: u64) -> Self {
+        self.idle_cap = Some(idle);
+        self
     }
 
     #[cfg(not(test))]
@@ -500,7 +510,8 @@ impl Store {
         }
         // What could not be removed still takes up space.
         let trash = space.trash();
-        let trash = run::limited(SCAN_LIMIT, move || scan::scan(&trash, now))?;
+        let deadline = Instant::now() + SCAN_LIMIT;
+        let trash = run::limited(SCAN_LIMIT, move || scan::scan_until(&trash, now, deadline))?;
         Ok(bytes.saturating_add(trash.bytes))
     }
 
@@ -1041,8 +1052,11 @@ impl Store {
             Err(e) => Err(e),
             _ if lease.space.is_some() => {
                 self.verify(lease)?;
-                run::limited(SCAN_LIMIT, move || scan::scan(&path, now))
-                    .with_context(|| format!("measure {}", lease.id))
+                {
+                    let deadline = Instant::now() + SCAN_LIMIT;
+                    run::limited(SCAN_LIMIT, move || scan::scan_until(&path, now, deadline))
+                }
+                .with_context(|| format!("measure {}", lease.id))
             }
             _ => scan::scan(&path, now),
         }
@@ -1427,6 +1441,17 @@ impl Store {
     /// Whether the lease is due, with the folder's scan.
     /// `check_branch` also looks for newer work after a merge.
     fn due(&self, lease: &Lease, check_branch: bool) -> Result<Due> {
+        let capped;
+        let lease = match self.idle_cap {
+            Some(cap) if cap < lease.idle => {
+                capped = Lease {
+                    idle: cap,
+                    ..lease.clone()
+                };
+                &capped
+            }
+            _ => lease,
+        };
         self.verify(lease)?;
         let now = self.now();
         let left = |last_used| lease.due_at(last_used).saturating_sub(now);
@@ -1982,10 +2007,24 @@ mod tests {
         }
 
         fn reap_with(&self, github: &mut GitHub) -> Vec<Outcome> {
+            reap_on(&self.store, github)
+        }
+
+        /// A store on the same folder that caps lifespans at `idle`.
+        fn capped(&self, idle: u64) -> Store {
+            let store = Store::at(self.store.root()).unwrap().cap_idle(idle);
+            let skew = self.store.skew.load(Ordering::Relaxed);
+            store.skew.fetch_max(skew, Ordering::Relaxed);
+            store
+        }
+    }
+
+    fn reap_on(store: &Store, github: &mut GitHub) -> Vec<Outcome> {
+        {
             let mut outcomes = Vec::new();
             // A program that another test is starting holds the lock a moment.
             for _ in 0..50 {
-                let result = self.store.reap(false, github, |o| outcomes.push(o));
+                let result = store.reap(false, github, |o| outcomes.push(o));
                 match result {
                     Err(e) if e.to_string().contains("another reap") => {
                         std::thread::sleep(Duration::from_millis(20));
@@ -2114,6 +2153,25 @@ mod tests {
         assert_eq!(fs::read_dir(f.store.trash()).unwrap().count(), 0);
         assert_eq!(f.lease("one").1, idle_path);
         assert_eq!(fs::read_dir(&idle_path).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_cap_ends_leases_before_their_lifespan() {
+        let f = fixture();
+        let (old, old_path) = f.lease("one");
+        let (new, new_path) = f.lease("two");
+        f.age(&old, 5);
+        f.age(&new, 1);
+        assert!(f.reap().is_empty());
+        let outcomes = reap_on(&f.capped(3 * 3600), &mut GitHub::with(None));
+        assert!(matches!(&outcomes[..], [Outcome::Deleted(d)] if d.path == old_path));
+        assert!(!old_path.exists() && new_path.exists());
+        // A cap above a lease's own lifespan changes nothing.
+        let (lease, path) = f.lease("one");
+        f.age(&lease, 47);
+        let outcomes = reap_on(&f.capped(30 * 86_400), &mut GitHub::with(None));
+        assert!(outcomes.is_empty());
+        assert!(path.exists());
     }
 
     #[test]

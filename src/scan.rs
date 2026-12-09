@@ -1,10 +1,7 @@
 //! Reads a folder's size and last activity without changing either.
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use std::{
-    collections::HashSet,
-    fs, io,
-    os::unix::fs::MetadataExt,
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -39,13 +36,37 @@ pub fn now() -> u64 {
 /// Walks `root` without following symlinks or leaving its file system. A folder
 /// that cannot be read in full is an error, so that callers keep it.
 pub fn scan(root: &Path, now: u64) -> Result<Scan> {
+    #[cfg(target_os = "macos")]
+    return bulk::scan(root, now, None);
+    #[cfg(not(target_os = "macos"))]
+    return walk(root, now);
+}
+
+/// Like `scan`, but gives up at `deadline`. A caller that stops waiting then
+/// leaves no threads that start on new folders.
+pub fn scan_until(root: &Path, now: u64, deadline: std::time::Instant) -> Result<Scan> {
+    #[cfg(target_os = "macos")]
+    return bulk::scan(root, now, Some(deadline));
+    #[cfg(not(target_os = "macos"))]
+    return {
+        let _ = deadline;
+        walk(root, now)
+    };
+}
+
+/// The plain walk: one `lstat` per entry on one thread. Tests check the macOS
+/// walk against it.
+#[cfg(any(test, not(target_os = "macos")))]
+fn walk(root: &Path, now: u64) -> Result<Scan> {
+    use anyhow::{Context, bail};
+    use std::{fs, io, os::unix::fs::MetadataExt};
     let top = fs::symlink_metadata(root).with_context(|| format!("read {}", root.display()))?;
     if !top.is_dir() {
         bail!("{} is not a folder", root.display());
     }
     let mut result = Scan::default();
     result.see(top.ctime(), now);
-    let mut linked = HashSet::new();
+    let mut linked = std::collections::HashSet::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -81,13 +102,451 @@ pub fn scan(root: &Path, now: u64) -> Result<Scan> {
     Ok(result)
 }
 
+/// The macOS walk. Threads share a queue of folders and read each one with
+/// `getattrlistbulk(2)`, which returns many entries' attributes per call
+/// instead of one `lstat` each. It counts exactly what `walk` counts.
+#[cfg(target_os = "macos")]
+mod bulk {
+    use super::Scan;
+    use anyhow::{Context, Result, anyhow, bail};
+    use rustix::{
+        fd::{AsRawFd, OwnedFd},
+        fs::{AtFlags, FileType, Mode, OFlags},
+        io::Errno,
+    };
+    use std::{
+        collections::HashMap,
+        ffi::{CStr, OsStr},
+        fs, io,
+        os::unix::{ffi::OsStrExt, fs::MetadataExt},
+        path::{Path, PathBuf},
+        sync::{Condvar, Mutex},
+        thread,
+        time::Instant,
+    };
+
+    /// Missing from the `libc` crate: a per-entry error code, packed right
+    /// after the set of returned attributes.
+    const ATTR_CMN_ERROR: u32 = 0x2000_0000;
+    /// `enum vtype` values from `<sys/vnode.h>`.
+    const VREG: u32 = 1;
+    const VDIR: u32 = 2;
+    const COMMON: u32 = libc::ATTR_CMN_RETURNED_ATTRS
+        | ATTR_CMN_ERROR
+        | libc::ATTR_CMN_NAME
+        | libc::ATTR_CMN_DEVID
+        | libc::ATTR_CMN_OBJTYPE
+        | libc::ATTR_CMN_MODTIME
+        | libc::ATTR_CMN_CHGTIME
+        | libc::ATTR_CMN_ACCTIME
+        | libc::ATTR_CMN_FILEID;
+    const DIR: u32 = libc::ATTR_DIR_MOUNTSTATUS | libc::ATTR_DIR_ALLOCSIZE;
+    const FILE: u32 = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE;
+    /// Room for about a thousand entries per call.
+    const BUFFER: usize = 128 << 10;
+    const THREADS: usize = 8;
+
+    /// What `walk` reads from `lstat` for one entry.
+    struct Entry {
+        dev: i32,
+        kind: Kind,
+        ino: u64,
+        nlink: u64,
+        bytes: u64,
+        ctime: i64,
+        mtime: i64,
+        atime: i64,
+    }
+
+    #[derive(PartialEq)]
+    enum Kind {
+        Dir,
+        File,
+        Other,
+    }
+
+    /// One thread's share of the result.
+    #[derive(Default)]
+    struct Tally {
+        scan: Scan,
+        /// Allocated bytes of each inode with more than one link.
+        linked: HashMap<u64, u64>,
+    }
+
+    impl Tally {
+        fn add(&mut self, entry: &Entry, now: u64) {
+            if entry.nlink < 2 || entry.kind == Kind::Dir {
+                self.scan.bytes += entry.bytes;
+            } else {
+                self.linked.entry(entry.ino).or_insert(entry.bytes);
+            }
+            // The change time also catches files moved in with old times.
+            self.scan.see(entry.ctime, now);
+            if entry.kind == Kind::File {
+                self.scan.see(entry.mtime, now);
+                self.scan.see(entry.atime, now);
+            }
+        }
+
+        /// Adds in each linked inode once.
+        fn finish(self) -> Scan {
+            let mut scan = self.scan;
+            scan.bytes += self.linked.values().sum::<u64>();
+            scan
+        }
+    }
+
+    /// Folders waiting to be read, shared by the threads.
+    struct Queue {
+        state: Mutex<State>,
+        ready: Condvar,
+        deadline: Option<Instant>,
+    }
+
+    struct State {
+        dirs: Vec<PathBuf>,
+        /// Threads reading a folder, which may add more.
+        busy: usize,
+        error: Option<anyhow::Error>,
+    }
+
+    impl Queue {
+        /// The next folder, or `None` once all are read or one failed.
+        fn take(&self) -> Option<PathBuf> {
+            let mut state = self.state.lock().unwrap();
+            loop {
+                if state.error.is_some() {
+                    return None;
+                }
+                if let Some(deadline) = self.deadline
+                    && Instant::now() >= deadline
+                {
+                    state.error = Some(anyhow!("measuring took too long"));
+                    self.ready.notify_all();
+                    return None;
+                }
+                if let Some(dir) = state.dirs.pop() {
+                    state.busy += 1;
+                    return Some(dir);
+                }
+                if state.busy == 0 {
+                    return None;
+                }
+                state = match self.deadline {
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        self.ready.wait_timeout(state, left).unwrap().0
+                    }
+                    None => self.ready.wait(state).unwrap(),
+                };
+            }
+        }
+
+        /// Ends a `take` with the folders it found, or its error.
+        fn done(&self, found: Result<Vec<PathBuf>>) {
+            let mut state = self.state.lock().unwrap();
+            state.busy -= 1;
+            match found {
+                Ok(dirs) => state.dirs.extend(dirs),
+                Err(e) => {
+                    state.error.get_or_insert(e);
+                }
+            }
+            drop(state);
+            self.ready.notify_all();
+        }
+    }
+
+    pub fn scan(root: &Path, now: u64, deadline: Option<Instant>) -> Result<Scan> {
+        let top = fs::symlink_metadata(root).with_context(|| format!("read {}", root.display()))?;
+        if !top.is_dir() {
+            bail!("{} is not a folder", root.display());
+        }
+        // `dev_t` is an `i32`, which `MetadataExt::dev` widens.
+        let dev = top.dev() as i32;
+        let mut tally = Tally::default();
+        tally.scan.see(top.ctime(), now);
+        let mut buf = vec![0; BUFFER];
+        let mut dirs = Vec::new();
+        read(root, true, dev, now, &mut buf, &mut tally, &mut dirs)?;
+        if dirs.is_empty() {
+            return Ok(tally.finish());
+        }
+        let queue = Queue {
+            state: Mutex::new(State {
+                dirs,
+                busy: 0,
+                error: None,
+            }),
+            ready: Condvar::new(),
+            deadline,
+        };
+        let threads = thread::available_parallelism().map_or(1, |n| n.get().min(THREADS));
+        let tallies: Vec<Tally> = thread::scope(|s| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut tally = Tally::default();
+                        let mut buf = vec![0; BUFFER];
+                        while let Some(dir) = queue.take() {
+                            let mut found = Vec::new();
+                            let read =
+                                read(&dir, false, dev, now, &mut buf, &mut tally, &mut found);
+                            queue.done(read.map(|()| found));
+                        }
+                        tally
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        if let Some(e) = queue.state.into_inner().unwrap().error {
+            return Err(e);
+        }
+        for other in tallies {
+            tally.scan.newest = tally.scan.newest.max(other.scan.newest);
+            tally.scan.bytes += other.scan.bytes;
+            for (ino, bytes) in other.linked {
+                tally.linked.entry(ino).or_insert(bytes);
+            }
+        }
+        Ok(tally.finish())
+    }
+
+    /// Reads one folder's entries into `tally` and lists its subfolders in
+    /// `dirs`. A subfolder that is gone is skipped, as in `walk`.
+    fn read(
+        dir: &Path,
+        top: bool,
+        dev: i32,
+        now: u64,
+        buf: &mut [u8],
+        tally: &mut Tally,
+        dirs: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        let context = || format!("read {}", dir.display());
+        // A subfolder was a folder to `lstat`; if it has since become a
+        // symlink, opening it fails rather than following it.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let flags = if top { flags } else { flags | OFlags::NOFOLLOW };
+        let fd = match rustix::fs::open(dir, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if !top => return Ok(()),
+            Err(e) => return Err(io::Error::from(e)).with_context(context),
+        };
+        let mut list = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: COMMON,
+            volattr: 0,
+            dirattr: DIR,
+            fileattr: FILE,
+            forkattr: 0,
+        };
+        loop {
+            // SAFETY: `list` is a valid `attrlist`, and the call writes at
+            // most `buf.len()` bytes into `buf`.
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    fd.as_raw_fd(),
+                    (&raw mut list).cast(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    0,
+                )
+            };
+            if count < 0 {
+                return Err(io::Error::last_os_error()).with_context(context);
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            let mut at = 0;
+            for _ in 0..count {
+                let record = Record::new(buf, at).with_context(context)?;
+                at += record.data.len();
+                let name = record.name().with_context(context)?;
+                let path = || dir.join(OsStr::from_bytes(name.to_bytes()));
+                let entry = match record.entry() {
+                    Some(entry) => entry,
+                    None => match stat(&fd, name) {
+                        Ok(entry) => entry,
+                        Err(Errno::NOENT) => continue,
+                        Err(e) => {
+                            return Err(io::Error::from(e))
+                                .with_context(|| format!("read {}", path().display()));
+                        }
+                    },
+                };
+                if entry.dev != dev {
+                    bail!("{} is on another file system", path().display());
+                }
+                tally.add(&entry, now);
+                if entry.kind == Kind::Dir {
+                    dirs.push(path());
+                }
+            }
+        }
+    }
+
+    /// `lstat` of one entry, for anything the bulk call did not answer.
+    fn stat(dir: &OwnedFd, name: &CStr) -> Result<Entry, Errno> {
+        let meta = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let kind = match FileType::from_raw_mode(meta.st_mode) {
+            FileType::Directory => Kind::Dir,
+            FileType::RegularFile => Kind::File,
+            _ => Kind::Other,
+        };
+        Ok(Entry {
+            dev: meta.st_dev,
+            kind,
+            ino: meta.st_ino,
+            nlink: meta.st_nlink.into(),
+            bytes: u64::try_from(meta.st_blocks).unwrap_or(0) * 512,
+            ctime: meta.st_ctime,
+            mtime: meta.st_mtime,
+            atime: meta.st_atime,
+        })
+    }
+
+    /// One entry's packed attributes, laid out as `getattrlist(2)` describes:
+    /// a length, the set of attributes returned, then each returned attribute
+    /// in bit order. Values are not aligned, so they are copied out.
+    struct Record<'a> {
+        data: &'a [u8],
+        common: u32,
+        dir: u32,
+        file: u32,
+        /// Where the next attribute starts.
+        at: usize,
+    }
+
+    fn malformed() -> anyhow::Error {
+        anyhow!("malformed directory listing")
+    }
+
+    impl<'a> Record<'a> {
+        fn new(buf: &'a [u8], at: usize) -> Result<Self> {
+            let len = buf.get(at..at + 4).ok_or_else(malformed)?;
+            let len = u32::from_ne_bytes(len.try_into().unwrap()) as usize;
+            let data = buf.get(at..at + len).ok_or_else(malformed)?;
+            let mut record = Record {
+                data,
+                common: 0,
+                dir: 0,
+                file: 0,
+                at: 4,
+            };
+            // `attribute_set_t`: common, volume, directory, file, fork.
+            let mut set = || record.u32().ok_or_else(malformed);
+            let [common, _, dir, file, _] = [set()?, set()?, set()?, set()?, set()?];
+            (record.common, record.dir, record.file) = (common, dir, file);
+            if len == 0 || common & libc::ATTR_CMN_NAME == 0 {
+                return Err(malformed());
+            }
+            Ok(record)
+        }
+
+        fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+            let bytes = self.data.get(self.at..self.at.checked_add(N)?)?;
+            self.at += N;
+            bytes.try_into().ok()
+        }
+
+        fn u32(&mut self) -> Option<u32> {
+            self.take().map(u32::from_ne_bytes)
+        }
+
+        fn u64(&mut self) -> Option<u64> {
+            self.take().map(u64::from_ne_bytes)
+        }
+
+        /// The seconds of a `struct timespec`.
+        fn time(&mut self) -> Option<i64> {
+            let seconds = self.take().map(i64::from_ne_bytes)?;
+            self.take::<8>()?;
+            Some(seconds)
+        }
+
+        /// The entry's name, which its `attrreference_t` locates relative to
+        /// itself. It follows the attribute set and any error code.
+        fn name(&self) -> Result<&'a CStr> {
+            let at = if self.common & ATTR_CMN_ERROR != 0 {
+                28
+            } else {
+                24
+            };
+            let field =
+                |at: usize| -> Option<[u8; 4]> { self.data.get(at..at + 4)?.try_into().ok() };
+            let offset = field(at).map(i32::from_ne_bytes).ok_or_else(malformed)?;
+            let len = field(at + 4)
+                .map(u32::from_ne_bytes)
+                .ok_or_else(malformed)?;
+            let start = usize::try_from(offset).ok().and_then(|o| o.checked_add(at));
+            let bytes = start
+                .and_then(|start| self.data.get(start..start.checked_add(len as usize)?))
+                .ok_or_else(malformed)?;
+            CStr::from_bytes_with_nul(bytes).map_err(|_| malformed())
+        }
+
+        /// The entry, if the call returned all that `walk` reads and it is not
+        /// a mount point, whose attributes come from the covered folder.
+        fn entry(mut self) -> Option<Entry> {
+            let has = |set: u32, bits: u32| set & bits == bits;
+            if self.common & ATTR_CMN_ERROR != 0 && self.u32()? != 0 {
+                return None;
+            }
+            if !has(self.common, COMMON & !ATTR_CMN_ERROR) {
+                return None;
+            }
+            self.take::<8>()?; // the name's reference
+            let dev = self.u32()? as i32;
+            let kind = match self.u32()? {
+                VDIR => Kind::Dir,
+                VREG => Kind::File,
+                _ => Kind::Other,
+            };
+            let mtime = self.time()?;
+            let ctime = self.time()?;
+            let atime = self.time()?;
+            let ino = self.u64()?;
+            let (nlink, alloc) = if kind == Kind::Dir {
+                if !has(self.dir, DIR) || self.file != 0 {
+                    return None;
+                }
+                if self.u32()? & libc::DIR_MNTSTATUS_MNTPOINT != 0 {
+                    return None;
+                }
+                (0, self.u64()?)
+            } else {
+                if !has(self.file, FILE) || self.dir != 0 {
+                    return None;
+                }
+                (u64::from(self.u32()?), self.u64()?)
+            };
+            Some(Entry {
+                dev,
+                kind,
+                ino,
+                nlink,
+                // `stat` counts whole 512-byte blocks.
+                bytes: alloc.div_ceil(512) * 512,
+                ctime,
+                mtime,
+                atime,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{
-        fs::{File, FileTimes},
-        os::unix::fs::symlink,
+        fs::{self, File, FileTimes},
+        os::unix::fs::{MetadataExt, symlink},
         process::Command,
+        time::Instant,
     };
 
     fn set(path: &Path, atime: u64, mtime: u64) {
@@ -102,6 +561,21 @@ mod tests {
                     .set_modified(at(mtime)),
             )
             .unwrap();
+    }
+
+    #[test]
+    fn a_passed_deadline_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["a", "b", "a/c"] {
+            fs::create_dir(dir.path().join(sub)).unwrap();
+        }
+        let past = std::time::Instant::now();
+        assert!(scan_until(dir.path(), now(), past).is_err());
+        let later = past + Duration::from_secs(60);
+        assert_eq!(
+            scan_until(dir.path(), now(), later).unwrap(),
+            scan(dir.path(), now()).unwrap()
+        );
     }
 
     #[test]
@@ -179,6 +653,125 @@ mod tests {
         fs::create_dir(&locked).unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
         assert!(scan(dir.path(), now()).is_err());
+        assert!(walk(dir.path(), now()).is_err());
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    /// Builds a tree with every kind of entry the walk treats differently.
+    fn tricky(root: &Path, start: u64) {
+        let deep = root.join("a/b/c/d/e/f/g");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(root.join("empty/inner")).unwrap();
+        fs::write(deep.join("data"), vec![7; 300_000]).unwrap();
+        fs::write(root.join("a/odd"), vec![7; 1_234]).unwrap();
+        fs::write(root.join("a/zero"), "").unwrap();
+        let shared = root.join("a/b/shared");
+        fs::write(&shared, vec![3; 700_000]).unwrap();
+        fs::hard_link(&shared, root.join("a/b/c/again")).unwrap();
+        fs::hard_link(&shared, root.join("empty/again")).unwrap();
+        fs::hard_link(&shared, root.join("third")).unwrap();
+        symlink(root.join("a"), root.join("to-dir")).unwrap();
+        symlink(&shared, root.join("a/to-file")).unwrap();
+        symlink("/nowhere", root.join("dangling")).unwrap();
+        // A hard link to a symlink itself: `linkat` without following.
+        rustix::fs::linkat(
+            rustix::fs::CWD,
+            root.join("dangling"),
+            rustix::fs::CWD,
+            root.join("a/b/dangling-again"),
+            rustix::fs::AtFlags::empty(),
+        )
+        .unwrap();
+        let fifo = root.join("a/b/fifo");
+        assert!(
+            Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let future = root.join("a/b/c/future");
+        fs::write(&future, "x").unwrap();
+        set(&future, start + 100_000, start + 50_000);
+        let past = root.join("a/past");
+        fs::write(&past, "x").unwrap();
+        set(&past, 1_000, 2_000);
+        let many = root.join("many");
+        fs::create_dir(&many).unwrap();
+        for i in 0..3_000 {
+            let name = format!("{i:04}-{}", "n".repeat(i % 200));
+            fs::write(many.join(name), vec![1; i % 5_000]).unwrap();
+        }
+        for i in 0..40 {
+            fs::create_dir(many.join(format!("dir{i}"))).unwrap();
+            fs::write(many.join(format!("dir{i}/f")), vec![2; i * 1_000]).unwrap();
+        }
+    }
+
+    #[test]
+    fn matches_the_plain_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = now();
+        tricky(dir.path(), start);
+        for now in [start, start + 60_000, start + 200_000] {
+            let old = walk(dir.path(), now).unwrap();
+            assert_eq!(scan(dir.path(), now).unwrap(), old);
+        }
+        for inner in ["a", "a/b/c/d/e/f/g", "empty", "many"] {
+            let path = dir.path().join(inner);
+            assert_eq!(scan(&path, start).unwrap(), walk(&path, start).unwrap());
+        }
+        for bad in ["to-dir", "a/to-file", "dangling", "a/b/fifo", "missing"] {
+            let path = dir.path().join(bad);
+            assert!(walk(&path, start).is_err());
+            assert!(scan(&path, start).is_err());
+        }
+    }
+
+    /// Compares both walks on real folders named in `SUBLET_SCAN_DIRS`,
+    /// separated by `:`, without changing them.
+    #[test]
+    #[ignore]
+    fn matches_the_plain_walk_on_real_folders() {
+        let dirs = std::env::var("SUBLET_SCAN_DIRS").unwrap();
+        let now = now();
+        for dir in dirs.split(':').map(Path::new) {
+            let started = Instant::now();
+            let old = walk(dir, now);
+            let old_time = started.elapsed();
+            let started = Instant::now();
+            let new = scan(dir, now);
+            let new_time = started.elapsed();
+            println!(
+                "{}: old {old_time:?} {old:?}, new {new_time:?} {new:?}",
+                dir.display()
+            );
+            assert_eq!(old.unwrap(), new.unwrap());
+        }
+    }
+
+    /// A mounted disk image inside the folder is another file system.
+    #[test]
+    #[ignore]
+    fn refuses_mounted_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("disk.dmg");
+        let mount = dir.path().join("mnt");
+        fs::create_dir(&mount).unwrap();
+        let hdiutil = |args: &[&str], path: &Path| {
+            let status = Command::new("hdiutil").args(args).arg(path).status();
+            assert!(status.unwrap().success());
+        };
+        hdiutil(&["create", "-size", "2m", "-fs", "APFS", "-quiet"], &image);
+        let image_arg = image.to_str().unwrap();
+        hdiutil(
+            &["attach", "-quiet", "-nobrowse", image_arg, "-mountpoint"],
+            &mount,
+        );
+        let old = walk(dir.path(), now());
+        let new = scan(dir.path(), now());
+        hdiutil(&["detach", "-quiet"], &mount);
+        assert!(old.unwrap_err().to_string().contains("another file system"));
+        assert!(new.unwrap_err().to_string().contains("another file system"));
     }
 }
