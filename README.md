@@ -116,7 +116,7 @@ Each one takes `none` to turn it off. `sublet space list` shows the settings.
 - `--max` caps each lease, and defaults to 50 GB. `sublet lease --max SIZE` can lower it, not raise it. `sublet space set NAME --max` sets one for a space, which has none otherwise.
 - Cleanup deletes a folder over its max once it is unused for 15 minutes. `lease` warns at 80%.
 - When the disk is below the floor or over the limit, cleanup deletes unused leases there that were last used over an hour ago, oldest first. `sublet service status` says when that was not enough.
-- Local snapshots can hold deleted files for a day, so free space may not rise at once. For a day, cleanup and `lease` count what cleanup deleted there as free, until free space shows it.
+- Local snapshots can hold deleted files for a day, so free space may not rise at once. For a day, cleanup and `lease` count what cleanup deleted there as free, until free space shows it. They count only bytes that deleting gives back. A file that is also linked from outside the lease, or cloned from a cache such as uv's, does not count.
 
 ### A separate volume for the fallback
 

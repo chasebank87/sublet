@@ -638,6 +638,7 @@ pub fn list(store: &Store) -> Result<()> {
     let unicode = text::unicode();
     let now = scan::now();
     let blocks = crate::blocked::load(store, now);
+    let since = crate::usage::mark(store.root());
     let mut measured = Vec::new();
     for (number, space) in spaces.iter().enumerate() {
         say!("{}. {}", number + 1, space.name);
@@ -701,7 +702,7 @@ pub fn list(store: &Store) -> Result<()> {
         Err(e) => text::clean(&format!("unknown, {e:#}"), unicode),
     };
     say!("  used   {used}");
-    crate::usage::record(store.root(), &measured, &[], now);
+    crate::usage::record(store.root(), since, &measured, &[], now);
     if let Ok(free) = free(store.root()) {
         say!("  free   {}", text::bytes(free));
     }

@@ -147,6 +147,7 @@ impl Item {
         let scan = scan::Scan {
             newest: found.newest,
             bytes: found.bytes,
+            own: found.bytes,
         };
         Some(self.lease().last_used(&scan, now))
     }

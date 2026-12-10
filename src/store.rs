@@ -215,6 +215,9 @@ pub struct Deleted {
     pub path: PathBuf,
     pub lease: Lease,
     pub bytes: u64,
+    /// The part of `bytes` that deleting the folder gives back to the disk,
+    /// as `Scan::own` counts it.
+    pub freed: u64,
     pub reason: Reason,
 }
 
@@ -1473,6 +1476,8 @@ impl Store {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         };
+        // Sizes measured from here on are saved unless a release changes them.
+        let since = usage::mark(&self.root);
         // The sublet folder is finished before other disks are touched.
         let mut sizes = Vec::new();
         let mut gone = Gone::default();
@@ -1494,7 +1499,7 @@ impl Store {
         };
         self.reap_part(true, dry_run, github, &mut sizes, &mut note)?;
         if !dry_run {
-            self.refresh_usage(&sizes, &gone.places);
+            self.refresh_usage(since, &sizes, &gone.places);
         }
         if let Some(reason) = &github.stopped {
             report(Outcome::Unchecked(reason.clone()));
@@ -1504,10 +1509,17 @@ impl Store {
 
     /// Measures each place with a limit again once its total is old, so that
     /// a lease call rarely has to. Saves those totals with `sizes`, the sizes
-    /// of leases measured in this run. `changed` has the places where folders
-    /// were deleted, by space ID or `None`, so their totals are old now.
-    fn refresh_usage(&self, sizes: &[(String, u64)], changed: &HashSet<Option<String>>) {
+    /// of leases measured in this run since `since`. `changed` has the places
+    /// where folders were deleted, by space ID or `None`, so their totals are
+    /// old now.
+    fn refresh_usage(
+        &self,
+        since: usage::Mark,
+        sizes: &[(String, u64)],
+        changed: &HashSet<Option<String>>,
+    ) {
         let now = self.now();
+        let measuring = usage::mark(&self.root);
         let spaces = self.spaces().unwrap_or_default();
         let local = self.local_limit().ok().flatten();
         let limited = spaces
@@ -1527,8 +1539,11 @@ impl Store {
                 measured.push((key, bytes));
             }
         }
-        if !measured.is_empty() || !sizes.is_empty() {
-            usage::record(&self.root, &measured, sizes, now);
+        if !measured.is_empty() {
+            usage::record(&self.root, measuring, &measured, &[], now);
+        }
+        if !sizes.is_empty() {
+            usage::record(&self.root, since, &[], sizes, now);
         }
     }
 
@@ -1541,7 +1556,10 @@ impl Store {
     ///
     /// Free space is not read again after a deletion, because Time Machine's
     /// local snapshots can keep deleted files for a day. So the bytes that
-    /// free space does not show yet are saved for the next runs.
+    /// free space does not show yet are saved for the next runs. Only bytes
+    /// that deleting gives back count: not those of files linked from
+    /// outside the folder or cloned from elsewhere, such as from a package
+    /// cache.
     fn relieve(
         &self,
         dry_run: bool,
@@ -1551,31 +1569,25 @@ impl Store {
     ) -> Result<()> {
         let now = self.now();
         let free = self.raw_free()?;
-        let earlier = usage::freed(&self.root).map_or(0, |freed| freed.pending(free, now));
+        let saved = usage::freed(&self.root);
+        let earlier = saved.as_ref().map_or(0, |freed| freed.pending(free, now));
         // What the pass before deleted, beyond what free space rose by since.
         let before = gone
-            .bytes
+            .freed
             .saturating_sub(free.saturating_sub(start.unwrap_or(free)));
         let free0 = free.saturating_add(earlier).saturating_add(before);
         let freed = self.relieve_from(dry_run, free0, gone, report)?;
         if !dry_run {
-            let pending = earlier.saturating_add(before).saturating_add(freed);
-            let at = match (before.saturating_add(freed), usage::freed(&self.root)) {
-                (0, Some(old)) => old.at,
-                _ => now,
-            };
-            let record = (pending > 0).then_some(usage::Freed {
-                bytes: pending,
-                free,
-                at,
-            });
+            // Each deletion counts for a day from when it happened.
+            let record =
+                usage::Freed::next(saved.as_ref(), free, now, before.saturating_add(freed));
             usage::record_freed(&self.root, record);
         }
         Ok(())
     }
 
     /// Deletes as `relieve` does, from the free space `free0`, and returns
-    /// the bytes deleted.
+    /// the bytes that the deletions give back.
     fn relieve_from(
         &self,
         dry_run: bool,
@@ -1600,8 +1612,12 @@ impl Store {
             (Some(limit), Some(used)) => used.saturating_sub(limit),
             _ => 0,
         };
-        let need = floor.saturating_sub(free0).max(over);
-        if need == 0 {
+        // Free space rises only by what deletions give back, while the limit
+        // counts every byte of the folders.
+        let lacking = floor.saturating_sub(free0);
+        let (mut freed, mut dropped) = (0_u64, 0_u64);
+        let done = |freed: u64, dropped: u64| freed >= lacking && dropped >= over;
+        if done(0, 0) {
             return Ok(0);
         }
         let (mut leases, _) = self.list()?;
@@ -1623,9 +1639,8 @@ impl Store {
                 return Ok(0);
             }
         };
-        let mut freed = 0_u64;
         for (lease, _) in quiet {
-            if freed >= need {
+            if done(freed, dropped) {
                 break;
             }
             if busy.contains_key(&lease.id) {
@@ -1637,12 +1652,13 @@ impl Store {
                 Err(e) => kept(&lease.id, &e),
             };
             if let Outcome::Deleted(deleted) | Outcome::WouldDelete(deleted) = &outcome {
-                freed = freed.saturating_add(deleted.bytes);
+                freed = freed.saturating_add(deleted.freed);
+                dropped = dropped.saturating_add(deleted.bytes);
             }
             gone.note(&outcome);
             report(outcome);
         }
-        if freed >= need {
+        if done(freed, dropped) {
             return Ok(freed);
         }
         let free = free0.saturating_add(freed);
@@ -1650,7 +1666,7 @@ impl Store {
             (Some(limit), Some(used)) if free >= floor => format!(
                 "leases on the internal disk use {}, over their limit of {}, and the others are \
                  in use or were used in the last hour",
-                text::bytes(used.saturating_sub(freed)),
+                text::bytes(used.saturating_sub(dropped)),
                 text::bytes(limit)
             ),
             _ => format!(
@@ -2037,6 +2053,7 @@ impl Store {
             }
             return Ok(Due::Yes(Found {
                 bytes: scan.bytes,
+                own: scan.own,
                 reason,
                 folder: self.folder(lease)?,
             }));
@@ -2045,6 +2062,7 @@ impl Store {
         let oversize = |max| {
             Ok(Due::Yes(Found {
                 bytes: scan.bytes,
+                own: scan.own,
                 reason: Reason::Oversize(max),
                 folder: self.folder(lease)?,
             }))
@@ -2080,6 +2098,7 @@ impl Store {
         }
         Ok(Due::Yes(Found {
             bytes: scan.bytes,
+            own: scan.own,
             reason,
             folder: self.folder(lease)?,
         }))
@@ -2143,6 +2162,7 @@ impl Store {
             path: path.clone(),
             lease,
             bytes: found.bytes,
+            freed: found.own,
             reason: found.reason,
         };
         if dry_run {
@@ -2157,11 +2177,18 @@ impl Store {
         Ok(Some(match trashed {
             None => Outcome::Forgotten { lease, path },
             Some(trashed) => match remove_on(space.as_ref(), &trashed) {
-                Ok(()) => Outcome::Deleted(deleted(lease)),
+                Ok(()) => {
+                    // Cleanup measures this place again. A measurement that
+                    // began before must not be saved.
+                    let key = space.as_ref().map_or(usage::LOCAL_KEY, |space| &space.id);
+                    usage::deleted(&self.root, key, id);
+                    Outcome::Deleted(deleted(lease))
+                }
                 Err(e) => Outcome::Trashed {
                     deleted: Deleted {
                         // Unknown until the rest is gone.
                         bytes: 0,
+                        freed: 0,
                         ..deleted(lease)
                     },
                     reason: format!("{e:#}"),
@@ -2303,6 +2330,8 @@ fn empty(space: Option<&Space>, trash: &Path, report: &mut impl FnMut(Outcome)) 
 struct Gone {
     /// Bytes in the sublet folder.
     bytes: u64,
+    /// The part of `bytes` that the internal disk gets back.
+    freed: u64,
     /// IDs in the sublet folder, and whether each was a left folder.
     folders: HashSet<(String, bool)>,
     /// The places that lost a folder, by space ID or `None`.
@@ -2318,6 +2347,7 @@ impl Gone {
             && deleted.lease.space.is_none()
         {
             self.bytes = self.bytes.saturating_add(deleted.bytes);
+            self.freed = self.freed.saturating_add(deleted.freed);
             let lease = &deleted.lease;
             self.folders.insert((lease.id.clone(), lease.left));
         }
@@ -2360,6 +2390,7 @@ impl Due {
 
 struct Found {
     bytes: u64,
+    own: u64,
     reason: Reason,
     folder: Folder,
 }
@@ -3726,7 +3757,13 @@ mod tests {
         assert_eq!(first.size, None);
         assert_eq!(first.max, Some(space::LOCAL_MAX));
         let id = first.lease.id;
-        usage::record(f.store.root(), &[], &[(id.clone(), 42)], f.store.now());
+        usage::record(
+            f.store.root(),
+            usage::mark(f.store.root()),
+            &[],
+            &[(id.clone(), 42)],
+            f.store.now(),
+        );
         let again = lease("build");
         assert_eq!((again.size, again.max), (Some(42), Some(space::LOCAL_MAX)));
         // A folder made after a release starts with no size.
@@ -4383,7 +4420,13 @@ mod tests {
         assert_eq!(lease("one").unwrap().1, path);
         // A fresh total is trusted.
         let now = f.store.now();
-        usage::record(f.store.root(), &[(usage::LOCAL_KEY.into(), 0)], &[], now);
+        usage::record(
+            f.store.root(),
+            usage::mark(f.store.root()),
+            &[(usage::LOCAL_KEY.into(), 0)],
+            &[],
+            now,
+        );
         assert_eq!(lease("two").unwrap().1.parent().unwrap(), f.store.leases());
     }
 
@@ -5189,7 +5232,13 @@ mod tests {
         };
         let root = f.store.root();
         let now = f.store.now();
-        usage::record(root, &[(a.id.clone(), 2_000_000)], &[], now);
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), 2_000_000)],
+            &[],
+            now,
+        );
         let full = lease("first");
         assert_eq!(full.path.parent().unwrap(), f.store.leases());
         assert!(
@@ -5198,10 +5247,16 @@ mod tests {
                 .any(|why| why.contains("over its limit"))
         );
         fs::write(a.trash().join("f"), vec![1; 2_000_000]).unwrap();
-        usage::record(root, &[(a.id.clone(), 0)], &[], now);
+        usage::record(root, usage::mark(root), &[(a.id.clone(), 0)], &[], now);
         assert_eq!(lease("second").path.parent().unwrap(), a.leases());
         // An old total is measured again.
-        usage::record(root, &[(a.id.clone(), 0)], &[], now - usage::FRESH);
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), 0)],
+            &[],
+            now - usage::FRESH,
+        );
         assert_eq!(lease("third").path.parent().unwrap(), f.store.leases());
     }
 
@@ -5239,11 +5294,17 @@ mod tests {
         fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
         let root = f.store.root();
         let now = f.store.now();
-        usage::record(root, &[(a.id.clone(), 5)], &[], now);
+        usage::record(root, usage::mark(root), &[(a.id.clone(), 5)], &[], now);
         f.reap();
         // A recent total is kept.
         assert_eq!(usage::place(root, &a.id, now), Some(5));
-        usage::record(root, &[(a.id.clone(), 5)], &[], now - usage::REFRESH);
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), 5)],
+            &[],
+            now - usage::REFRESH,
+        );
         f.reap();
         let total = usage::place(root, &a.id, f.store.now()).unwrap();
         assert!(total >= 2_000_000, "{total}");
@@ -5259,7 +5320,13 @@ mod tests {
         fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
         f.age(&lease, 49);
         let root = f.store.root();
-        usage::record(root, &[(a.id.clone(), 2_000_000)], &[], f.store.now());
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), 2_000_000)],
+            &[],
+            f.store.now(),
+        );
         let outcomes = f.reap();
         assert!(
             matches!(&outcomes[..], [Outcome::Deleted(d)] if d.path == path),
@@ -5281,6 +5348,7 @@ mod tests {
         let used = f.store.used(Some(&a), now).unwrap();
         usage::record(
             root,
+            usage::mark(root),
             &[(a.id.clone(), used)],
             &[(lease.id.clone(), used)],
             now,
@@ -5351,7 +5419,13 @@ mod tests {
         // A saved total that a later run must not count again.
         let now = f.store.now();
         let used = f.store.used(None, now).unwrap();
-        usage::record(f.store.root(), &[(usage::LOCAL_KEY.into(), used)], &[], now);
+        usage::record(
+            f.store.root(),
+            usage::mark(f.store.root()),
+            &[(usage::LOCAL_KEY.into(), used)],
+            &[],
+            now,
+        );
         let outcomes = f.reap();
         assert!(
             matches!(&outcomes[..], [Outcome::Deleted(d)] if d.reason == Reason::Pressure && d.lease.id == a.id),
@@ -5447,6 +5521,35 @@ mod tests {
         f.store.free.store(free + 4_100_000, Ordering::Relaxed);
         assert!(f.reap().is_empty());
         assert_eq!(usage::freed(f.store.root()), None);
+    }
+
+    /// A folder whose files are also linked from elsewhere, such as a package
+    /// store, gives back nothing when it goes.
+    #[test]
+    fn pressure_counts_only_bytes_given_back() {
+        let f = fixture();
+        let (_, a) = filled(&f, "a", 0);
+        let store = f.base.join("store");
+        fs::write(&store, vec![0; 2_000_000]).unwrap();
+        fs::hard_link(&store, a.join("g")).unwrap();
+        skip(&f, 100);
+        let (_, b) = filled(&f, "b", 2_000_000);
+        skip(&f, 100);
+        let (_, c) = filled(&f, "c", 2_000_000);
+        skip(&f, QUIET + 100);
+        let free = 10_000_000_000;
+        f.store.free.store(free, Ordering::Relaxed);
+        set_floor(&f, Some(free + 1_000_000));
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(x), Outcome::Deleted(y)]
+                if x.reason == Reason::Pressure && x.freed < 100_000 && x.bytes >= 2_000_000
+                    && y.reason == Reason::Pressure && y.freed >= 2_000_000),
+            "{outcomes:?}"
+        );
+        assert!(!a.exists() && !b.exists() && c.exists());
+        let saved = usage::freed(f.store.root()).unwrap();
+        assert!(saved.pending(free, f.store.now()) < 2_100_000, "{saved:?}");
     }
 
     #[test]

@@ -538,6 +538,7 @@ mod tests {
             path: "/secret/path".into(),
             lease,
             bytes: 1_000,
+            freed: 1_000,
             reason: Reason::Idle,
         };
         let many = vec![one.clone(); 7];

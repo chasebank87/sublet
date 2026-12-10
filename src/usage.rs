@@ -3,14 +3,27 @@
 //! Cleanup and `space list` write the totals, and a release takes its folder
 //! out of them. A lease call only reads them, so its own measurement cannot
 //! hide later growth.
+//!
+//! A measurement can take a minute, and a folder may be deleted meanwhile.
+//! So each deletion is numbered, and a measurement that began before the
+//! last deletion in its place is not saved: it may still count that folder.
 
 use crate::store::write_atomic;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File as LockFile, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+};
 
 const FILE: &str = "usage.json";
+/// Held while the file is read and written again, so that no change is lost.
+const LOCK: &str = "usage.lock";
 const VERSION: u32 = 1;
+/// The most deletions kept per list. Older ones only raise `dropped`.
+const KEPT: usize = 256;
 /// A total younger than this is used instead of measuring.
 pub const FRESH: u64 = 2 * 3600;
 /// Cleanup measures a place with a limit again after this.
@@ -36,27 +49,86 @@ struct File {
     /// yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freed: Option<Freed>,
+    /// The number of the last deletion.
+    #[serde(default)]
+    deletions: u64,
+    /// The number of the last deletion in each place, by space ID or `local`.
+    #[serde(default)]
+    deleted_places: BTreeMap<String, u64>,
+    /// The number of the deletion of each lease's folder, by lease ID.
+    #[serde(default)]
+    deleted_leases: BTreeMap<String, u64>,
+    /// The highest number that was dropped from the lists to keep them short.
+    #[serde(default)]
+    dropped: u64,
 }
 
-/// Bytes deleted in the sublet folder, and the free space when they were
-/// counted.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// Bytes deleted in the sublet folder that free space may not show yet, and
+/// the free space when they were last counted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Freed {
-    pub bytes: u64,
     pub free: u64,
+    /// Oldest first.
+    pub parts: Vec<Part>,
+}
+
+/// Bytes deleted by one run, and when.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Part {
+    pub bytes: u64,
     pub at: u64,
 }
 
 impl Freed {
-    /// The bytes that free space does not show yet: those beyond what it
-    /// rose by since. None once snapshots no longer hold them.
-    pub fn pending(&self, free: u64, now: u64) -> u64 {
-        if now.saturating_sub(self.at) >= PINNED {
-            return 0;
-        }
-        self.bytes.saturating_sub(free.saturating_sub(self.free))
+    /// The parts that snapshots may still hold.
+    fn held(&self, now: u64) -> impl Iterator<Item = &Part> {
+        self.parts
+            .iter()
+            .filter(move |part| now.saturating_sub(part.at) < PINNED)
     }
+
+    /// The bytes that free space does not show yet: those beyond what it
+    /// rose by since. Each part stops counting a day after its deletion.
+    pub fn pending(&self, free: u64, now: u64) -> u64 {
+        let held = self.held(now).map(|part| part.bytes).sum::<u64>();
+        held.saturating_sub(free.saturating_sub(self.free))
+    }
+
+    /// What to save after a run at `free` and `now` that deleted `bytes`:
+    /// what is still pending from `old`, counted from `free`, and `bytes` as
+    /// a new part. The rise in free space is taken from the newest parts, so
+    /// that what is left stops counting sooner. None when nothing is pending.
+    pub fn next(old: Option<&Freed>, free: u64, now: u64, bytes: u64) -> Option<Freed> {
+        let (mut parts, mut rise) = match old {
+            Some(old) => (
+                old.held(now).copied().collect::<Vec<_>>(),
+                free.saturating_sub(old.free),
+            ),
+            None => (Vec::new(), 0),
+        };
+        for part in parts.iter_mut().rev() {
+            let shown = part.bytes.min(rise);
+            part.bytes -= shown;
+            rise -= shown;
+        }
+        parts.retain(|part| part.bytes > 0);
+        if bytes > 0 {
+            parts.push(Part { bytes, at: now });
+        }
+        (!parts.is_empty()).then_some(Freed { free, parts })
+    }
+}
+
+/// How far the deletions had got when a measurement began. `record` needs
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Mark(u64);
+
+/// Taken before measuring.
+pub fn mark(root: &Path) -> Mark {
+    Mark(read(root).deletions)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -100,54 +172,117 @@ pub fn freed(root: &Path) -> Option<Freed> {
 
 /// Replaces what cleanup deleted in the sublet folder.
 pub fn record_freed(root: &Path, freed: Option<Freed>) {
-    let mut file = read(root);
-    if file.freed == freed {
-        return;
-    }
-    file.version = VERSION;
-    file.freed = freed;
-    if let Err(e) = save(root, &file) {
-        warn!("sublet: could not save sizes: {e:#}");
-    }
+    change(root, |file| {
+        if file.freed == freed {
+            return false;
+        }
+        file.freed = freed;
+        true
+    });
 }
 
 /// Takes a deleted folder out of the total of its place, so that the place
 /// does not stay full until it is measured again.
 pub fn forget(root: &Path, key: &str, id: &str, bytes: u64) {
-    let mut file = read(root);
-    let had = file.leases.remove(id).is_some();
-    let place = file.places.get_mut(key);
-    if !had && place.is_none() {
-        return;
+    change(root, |file| {
+        file.note_deletion(key, id);
+        file.leases.remove(id);
+        if let Some(place) = file.places.get_mut(key) {
+            place.bytes = place.bytes.saturating_sub(bytes);
+        }
+        true
+    });
+}
+
+/// Notes that a folder was deleted, without changing the total of its
+/// place, which cleanup measures again.
+pub fn deleted(root: &Path, key: &str, id: &str) {
+    change(root, |file| {
+        file.note_deletion(key, id);
+        true
+    });
+}
+
+/// Saves totals of places and sizes of leases, by key, that were measured
+/// since `since`. A total or size that a deletion may have changed since
+/// then is left out.
+pub fn record(
+    root: &Path,
+    since: Mark,
+    places: &[(String, u64)],
+    leases: &[(String, u64)],
+    now: u64,
+) {
+    change(root, |file| {
+        // Deletions after `since` may have been dropped from the lists.
+        if since.0 < file.dropped {
+            return false;
+        }
+        let after = |list: &BTreeMap<String, u64>, key: &str| {
+            list.get(key).is_some_and(|number| *number > since.0)
+        };
+        let size = |bytes| Size { bytes, at: now };
+        for (key, bytes) in places {
+            if !after(&file.deleted_places, key) {
+                file.places.insert(key.clone(), size(*bytes));
+            }
+        }
+        for (key, bytes) in leases {
+            if !after(&file.deleted_leases, key) {
+                file.leases.insert(key.clone(), size(*bytes));
+            }
+        }
+        file.leases
+            .retain(|_, size| now.saturating_sub(size.at) < LEASE_STALE);
+        true
+    });
+}
+
+impl File {
+    fn note_deletion(&mut self, key: &str, id: &str) {
+        self.deletions += 1;
+        self.deleted_places.insert(key.into(), self.deletions);
+        self.deleted_leases.insert(id.into(), self.deletions);
+        for list in [&mut self.deleted_places, &mut self.deleted_leases] {
+            while list.len() > KEPT {
+                let Some((key, number)) = list.iter().min_by_key(|(_, number)| **number) else {
+                    break;
+                };
+                let (key, number) = (key.clone(), *number);
+                list.remove(&key);
+                self.dropped = self.dropped.max(number);
+            }
+        }
     }
-    if let Some(place) = place {
-        place.bytes = place.bytes.saturating_sub(bytes);
-    }
-    if let Err(e) = save(root, &file) {
+}
+
+/// Reads the file, lets `edit` change it, and saves it if `edit` says so,
+/// all under a lock.
+fn change(root: &Path, edit: impl FnOnce(&mut File) -> bool) {
+    let result = lock(root).and_then(|_lock| {
+        let mut file = read(root);
+        if !edit(&mut file) {
+            return Ok(());
+        }
+        file.version = VERSION;
+        save(root, &file)
+    });
+    if let Err(e) = result {
         warn!("sublet: could not save sizes: {e:#}");
     }
 }
 
-/// Saves totals of places and sizes of leases, by key.
-pub fn record(root: &Path, places: &[(String, u64)], leases: &[(String, u64)], now: u64) {
-    if let Err(e) = write(root, places, leases, now) {
-        warn!("sublet: could not save sizes: {e:#}");
-    }
-}
-
-fn write(root: &Path, places: &[(String, u64)], leases: &[(String, u64)], now: u64) -> Result<()> {
-    let mut file = read(root);
-    file.version = VERSION;
-    let size = |bytes| Size { bytes, at: now };
-    for (key, bytes) in places {
-        file.places.insert(key.clone(), size(*bytes));
-    }
-    for (key, bytes) in leases {
-        file.leases.insert(key.clone(), size(*bytes));
-    }
-    file.leases
-        .retain(|_, size| now.saturating_sub(size.at) < LEASE_STALE);
-    save(root, &file)
+/// Dropping the file unlocks.
+fn lock(root: &Path) -> Result<LockFile> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(root.join(LOCK))
+        .with_context(|| format!("open {LOCK}"))?;
+    file.lock().with_context(|| format!("lock {LOCK}"))?;
+    Ok(file)
 }
 
 fn save(root: &Path, file: &File) -> Result<()> {
@@ -164,8 +299,20 @@ mod tests {
     fn totals_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        record(root, &[("s1".into(), 10), (LOCAL_KEY.into(), 20)], &[], 100);
-        record(root, &[("s2".into(), 30)], &[("l1".into(), 5)], 200);
+        record(
+            root,
+            mark(root),
+            &[("s1".into(), 10), (LOCAL_KEY.into(), 20)],
+            &[],
+            100,
+        );
+        record(
+            root,
+            mark(root),
+            &[("s2".into(), 30)],
+            &[("l1".into(), 5)],
+            200,
+        );
         assert_eq!(place(root, "s1", 200), Some(10));
         assert_eq!(place(root, LOCAL_KEY, 200), Some(20));
         assert_eq!(place(root, "s2", 200), Some(30));
@@ -183,7 +330,7 @@ mod tests {
     fn an_old_total_is_not_used() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        record(root, &[("s1".into(), 10)], &[], 100);
+        record(root, mark(root), &[("s1".into(), 10)], &[], 100);
         assert_eq!(place(root, "s1", 100 + FRESH - 1), Some(10));
         assert_eq!(place(root, "s1", 100 + FRESH), None);
         assert_eq!(place_age(root, "s1", 100 + FRESH), Some(FRESH));
@@ -193,8 +340,14 @@ mod tests {
     fn old_lease_sizes_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        record(root, &[], &[("old".into(), 1)], 100);
-        record(root, &[], &[("new".into(), 2)], 100 + LEASE_STALE);
+        record(root, mark(root), &[], &[("old".into(), 1)], 100);
+        record(
+            root,
+            mark(root),
+            &[],
+            &[("new".into(), 2)],
+            100 + LEASE_STALE,
+        );
         let leases = read(root).leases;
         assert_eq!(leases.keys().collect::<Vec<_>>(), ["new"]);
     }
@@ -204,12 +357,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         assert_eq!(freed(root), None);
-        let saved = Freed {
-            bytes: 30,
-            free: 100,
-            at: 1000,
-        };
-        record_freed(root, Some(saved));
+        let saved = Freed::next(None, 100, 1000, 30).unwrap();
+        record_freed(root, Some(saved.clone()));
         let found = freed(root).unwrap();
         assert_eq!(found, saved);
         // Snapshots still hold them.
@@ -220,8 +369,10 @@ mod tests {
         assert_eq!(found.pending(140, 1000), 0);
         assert_eq!(found.pending(100, 1000 + PINNED), 0);
         // Other totals are kept.
-        record(root, &[("s1".into(), 10)], &[], 1000);
+        record(root, mark(root), &[("s1".into(), 10)], &[], 1000);
         assert_eq!(freed(root), Some(saved));
+        assert_eq!(Freed::next(Some(&found), 100, 1000, 0), Some(found));
+        assert_eq!(Freed::next(None, 100, 1000, 0), None);
         record_freed(root, None);
         assert_eq!(freed(root), None);
         assert_eq!(place(root, "s1", 1000), Some(10));
@@ -232,14 +383,109 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         forget(root, "s1", "l1", 5);
-        assert!(!root.join(FILE).exists());
-        record(root, &[("s1".into(), 10)], &[("l1".into(), 4)], 100);
+        assert_eq!(place(root, "s1", 100), None);
+        record(
+            root,
+            mark(root),
+            &[("s1".into(), 10)],
+            &[("l1".into(), 4)],
+            100,
+        );
         forget(root, "s1", "l1", 4);
         assert_eq!(place(root, "s1", 100), Some(6));
         assert_eq!(place_age(root, "s1", 100), Some(0));
         assert_eq!(lease(root, "l1", 100), None);
         forget(root, "s1", "l2", 100);
         assert_eq!(place(root, "s1", 100), Some(0));
+    }
+
+    /// One run's deletions must not keep an earlier run's counting past its
+    /// day.
+    #[test]
+    fn each_run_counts_for_its_own_day() {
+        let first = Freed::next(None, 100, 1000, 30).unwrap();
+        let later = 1000 + PINNED - 10;
+        let both = Freed::next(Some(&first), 100, later, 20).unwrap();
+        assert_eq!(both.pending(100, later), 50);
+        assert_eq!(both.pending(100, 1000 + PINNED), 20);
+        assert_eq!(both.pending(100, later + PINNED), 0);
+        // A rise in free space is taken from the newest bytes first.
+        let risen = Freed::next(Some(&both), 125, later, 0).unwrap();
+        assert_eq!(
+            risen,
+            Freed {
+                free: 125,
+                parts: vec![Part {
+                    bytes: 25,
+                    at: 1000
+                }],
+            }
+        );
+        assert_eq!(risen.pending(125, 1000 + PINNED), 0);
+        assert_eq!(Freed::next(Some(&both), 150, later, 0), None);
+        // A part that stopped counting is dropped.
+        let next = Freed::next(Some(&both), 100, 1000 + PINNED, 5).unwrap();
+        assert_eq!(next.parts.len(), 2);
+        assert_eq!(next.pending(100, 1000 + PINNED), 25);
+    }
+
+    /// A release while cleanup or `space list` measures must not be undone
+    /// by the older measurement.
+    #[test]
+    fn a_measurement_from_before_a_deletion_is_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        record(
+            root,
+            mark(root),
+            &[("s1".into(), 100)],
+            &[("l1".into(), 40)],
+            100,
+        );
+        let since = mark(root);
+        // The measurement counted l1, which is released meanwhile.
+        forget(root, "s1", "l1", 40);
+        let other = [("s2".into(), 7)];
+        record(
+            root,
+            since,
+            &[("s1".into(), 100), other[0].clone()],
+            &[("l1".into(), 40), ("l2".into(), 3)],
+            200,
+        );
+        assert_eq!(place(root, "s1", 200), Some(60));
+        assert_eq!(place_age(root, "s1", 200), Some(100));
+        assert_eq!(lease(root, "l1", 200), None);
+        // Other places and leases are saved.
+        assert_eq!(place(root, "s2", 200), Some(7));
+        assert_eq!(lease(root, "l2", 200), Some(3));
+        // A measurement that began after the deletion is saved.
+        record(root, mark(root), &[("s1".into(), 60)], &[], 300);
+        assert_eq!(place_age(root, "s1", 300), Some(0));
+        // So is one that began before a deletion elsewhere.
+        let since = mark(root);
+        deleted(root, "s2", "l3");
+        record(root, since, &[("s1".into(), 61)], &[], 400);
+        assert_eq!(place(root, "s1", 400), Some(61));
+        record(root, since, &[("s2".into(), 1)], &[], 400);
+        assert_eq!(place(root, "s2", 400), Some(7));
+    }
+
+    #[test]
+    fn deletions_dropped_from_the_lists_refuse_older_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let since = mark(root);
+        for i in 0..=KEPT {
+            deleted(root, &format!("s{i}"), &format!("l{i}"));
+        }
+        let file = read(root);
+        assert_eq!(file.deleted_places.len(), KEPT);
+        assert_eq!(file.dropped, 1);
+        record(root, since, &[("other".into(), 1)], &[], 100);
+        assert_eq!(place(root, "other", 100), None);
+        record(root, mark(root), &[("other".into(), 1)], &[], 100);
+        assert_eq!(place(root, "other", 100), Some(1));
     }
 
     #[test]
@@ -252,7 +498,7 @@ mod tests {
         fs::write(root.join(FILE), other).unwrap();
         assert_eq!(place(root, "s1", 100), None);
         // It is replaced on the next write.
-        record(root, &[("s1".into(), 7)], &[], 100);
+        record(root, mark(root), &[("s1".into(), 7)], &[], 100);
         assert_eq!(place(root, "s1", 100), Some(7));
     }
 }

@@ -15,6 +15,11 @@ pub struct Scan {
     pub newest: u64,
     /// Allocated bytes, counting each inode once.
     pub bytes: u64,
+    /// The part of `bytes` that deleting the folder gives back to the disk.
+    /// It leaves out an inode that is also linked from outside the folder,
+    /// and on macOS the blocks a file may share with a clone, such as one
+    /// copied from a package cache.
+    pub own: u64,
 }
 
 impl Scan {
@@ -66,7 +71,8 @@ fn walk(root: &Path, now: u64) -> Result<Scan> {
     }
     let mut result = Scan::default();
     result.see(top.ctime(), now);
-    let mut linked = std::collections::HashSet::new();
+    // Each inode with more than one link: its bytes, links and links seen.
+    let mut linked = std::collections::HashMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(dir) = pending.pop() {
         let entries = match fs::read_dir(&dir) {
@@ -86,8 +92,13 @@ fn walk(root: &Path, now: u64) -> Result<Scan> {
             if meta.dev() != top.dev() {
                 bail!("{} is on another file system", path.display());
             }
-            if meta.nlink() < 2 || meta.is_dir() || linked.insert(meta.ino()) {
-                result.bytes += meta.blocks() * 512;
+            let bytes = meta.blocks() * 512;
+            if meta.nlink() < 2 || meta.is_dir() {
+                result.bytes += bytes;
+                result.own += bytes;
+            } else {
+                let (_, _, seen) = linked.entry(meta.ino()).or_insert((bytes, meta.nlink(), 0));
+                *seen += 1;
             }
             // The change time also catches files moved in with old times.
             result.see(meta.ctime(), now);
@@ -99,12 +110,19 @@ fn walk(root: &Path, now: u64) -> Result<Scan> {
             }
         }
     }
+    for (bytes, links, seen) in linked.into_values() {
+        result.bytes += bytes;
+        if seen >= links {
+            result.own += bytes;
+        }
+    }
     Ok(result)
 }
 
 /// The macOS walk. Threads share a queue of folders and read each one with
 /// `getattrlistbulk(2)`, which returns many entries' attributes per call
-/// instead of one `lstat` each. It counts exactly what `walk` counts.
+/// instead of one `lstat` each. It counts what `walk` counts, and it also
+/// leaves blocks shared with clones out of `own`, which `lstat` cannot see.
 #[cfg(target_os = "macos")]
 mod bulk {
     use super::Scan;
@@ -142,6 +160,17 @@ mod bulk {
         | libc::ATTR_CMN_FILEID;
     const DIR: u32 = libc::ATTR_DIR_MOUNTSTATUS | libc::ATTR_DIR_ALLOCSIZE;
     const FILE: u32 = libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE;
+    /// From `<sys/attr.h>`: asks for the extended common attributes, which
+    /// take the place of the fork attributes.
+    const FSOPT_ATTR_CMN_EXTENDED: u64 = 0x20;
+    /// The bytes that deleting the file would free now: not those shared
+    /// with a clone, and not those a snapshot holds.
+    const ATTR_CMNEXT_PRIVATESIZE: u32 = 0x08;
+    const ATTR_CMNEXT_EXT_FLAGS: u32 = 0x200;
+    /// From `<sys/stat.h>`: the file may share blocks with another file.
+    const EF_MAY_SHARE_BLOCKS: u64 = 0x01;
+    /// Only APFS answers these. Other file systems leave them out.
+    const EXTENDED: u32 = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS;
     /// Room for about a thousand entries per call.
     const BUFFER: usize = 128 << 10;
     const THREADS: usize = 8;
@@ -153,6 +182,8 @@ mod bulk {
         ino: u64,
         nlink: u64,
         bytes: u64,
+        /// The part of `bytes` that is not shared with a clone.
+        own: u64,
         ctime: i64,
         mtime: i64,
         atime: i64,
@@ -165,20 +196,30 @@ mod bulk {
         Other,
     }
 
+    /// An inode with more than one link.
+    struct Linked {
+        bytes: u64,
+        own: u64,
+        links: u64,
+        /// How many of its links the walk found.
+        seen: u64,
+    }
+
     /// One thread's share of the result.
     #[derive(Default)]
     struct Tally {
         scan: Scan,
-        /// Allocated bytes of each inode with more than one link.
-        linked: HashMap<u64, u64>,
+        /// Each inode with more than one link.
+        linked: HashMap<u64, Linked>,
     }
 
     impl Tally {
         fn add(&mut self, entry: &Entry, now: u64) {
             if entry.nlink < 2 || entry.kind == Kind::Dir {
                 self.scan.bytes += entry.bytes;
+                self.scan.own += entry.own;
             } else {
-                self.linked.entry(entry.ino).or_insert(entry.bytes);
+                self.link(entry.ino, entry.bytes, entry.own, entry.nlink, 1);
             }
             // The change time also catches files moved in with old times.
             self.scan.see(entry.ctime, now);
@@ -188,10 +229,26 @@ mod bulk {
             }
         }
 
-        /// Adds in each linked inode once.
+        fn link(&mut self, ino: u64, bytes: u64, own: u64, links: u64, seen: u64) {
+            let linked = self.linked.entry(ino).or_insert(Linked {
+                bytes,
+                own,
+                links,
+                seen: 0,
+            });
+            linked.seen += seen;
+        }
+
+        /// Adds in each linked inode once. Deleting the folder frees one only
+        /// when the folder holds all its links.
         fn finish(self) -> Scan {
             let mut scan = self.scan;
-            scan.bytes += self.linked.values().sum::<u64>();
+            for linked in self.linked.values() {
+                scan.bytes += linked.bytes;
+                if linked.seen >= linked.links {
+                    scan.own += linked.own;
+                }
+            }
             scan
         }
     }
@@ -306,8 +363,9 @@ mod bulk {
         for other in tallies {
             tally.scan.newest = tally.scan.newest.max(other.scan.newest);
             tally.scan.bytes += other.scan.bytes;
-            for (ino, bytes) in other.linked {
-                tally.linked.entry(ino).or_insert(bytes);
+            tally.scan.own += other.scan.own;
+            for (ino, linked) in other.linked {
+                tally.link(ino, linked.bytes, linked.own, linked.links, linked.seen);
             }
         }
         Ok(tally.finish())
@@ -341,7 +399,7 @@ mod bulk {
             volattr: 0,
             dirattr: DIR,
             fileattr: FILE,
-            forkattr: 0,
+            forkattr: EXTENDED,
         };
         loop {
             // SAFETY: `list` is a valid `attrlist`, and the call writes at
@@ -352,7 +410,7 @@ mod bulk {
                     (&raw mut list).cast(),
                     buf.as_mut_ptr().cast(),
                     buf.len(),
-                    0,
+                    FSOPT_ATTR_CMN_EXTENDED,
                 )
             };
             if count < 0 {
@@ -397,12 +455,14 @@ mod bulk {
             FileType::RegularFile => Kind::File,
             _ => Kind::Other,
         };
+        let bytes = u64::try_from(meta.st_blocks).unwrap_or(0) * 512;
         Ok(Entry {
             dev: meta.st_dev,
             kind,
             ino: meta.st_ino,
             nlink: meta.st_nlink.into(),
-            bytes: u64::try_from(meta.st_blocks).unwrap_or(0) * 512,
+            bytes,
+            own: bytes,
             ctime: meta.st_ctime,
             mtime: meta.st_mtime,
             atime: meta.st_atime,
@@ -417,6 +477,7 @@ mod bulk {
         common: u32,
         dir: u32,
         file: u32,
+        extended: u32,
         /// Where the next attribute starts.
         at: usize,
     }
@@ -435,12 +496,15 @@ mod bulk {
                 common: 0,
                 dir: 0,
                 file: 0,
+                extended: 0,
                 at: 4,
             };
-            // `attribute_set_t`: common, volume, directory, file, fork.
+            // `attribute_set_t`: common, volume, directory, file, and fork,
+            // which holds the extended common attributes.
             let mut set = || record.u32().ok_or_else(malformed);
-            let [common, _, dir, file, _] = [set()?, set()?, set()?, set()?, set()?];
+            let [common, _, dir, file, extended] = [set()?, set()?, set()?, set()?, set()?];
             (record.common, record.dir, record.file) = (common, dir, file);
+            record.extended = extended;
             if len == 0 || common & libc::ATTR_CMN_NAME == 0 {
                 return Err(malformed());
             }
@@ -524,13 +588,34 @@ mod bulk {
                 }
                 (u64::from(self.u32()?), self.u64()?)
             };
+            // `stat` counts whole 512-byte blocks.
+            let bytes = alloc.div_ceil(512) * 512;
+            // The extended attributes come last, in bit order. A file that
+            // may share blocks frees only its private size. That size also
+            // leaves out what snapshots hold, so it is used for those files
+            // alone: the bytes of other files still count once snapshots
+            // let go of them.
+            let mut own = bytes;
+            if kind != Kind::Dir {
+                let private = match self.extended & ATTR_CMNEXT_PRIVATESIZE != 0 {
+                    true => Some(self.u64()?),
+                    false => None,
+                };
+                let flags = match self.extended & ATTR_CMNEXT_EXT_FLAGS != 0 {
+                    true => self.u64()?,
+                    false => 0,
+                };
+                if flags & EF_MAY_SHARE_BLOCKS != 0 {
+                    own = own.min(private.unwrap_or(0));
+                }
+            }
             Some(Entry {
                 dev,
                 kind,
                 ino,
                 nlink,
-                // `stat` counts whole 512-byte blocks.
-                bytes: alloc.div_ceil(512) * 512,
+                bytes,
+                own,
                 ctime,
                 mtime,
                 atime,
@@ -625,7 +710,42 @@ mod tests {
         set(&file, 10, 20);
         let first = scan(dir.path(), now()).unwrap();
         assert!(first.bytes < 2 << 20);
+        assert_eq!(first.own, first.bytes);
         assert_eq!(scan(dir.path(), now()).unwrap(), first);
+    }
+
+    #[test]
+    fn a_file_linked_from_outside_is_not_freed() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = other.path().join("f");
+        fs::write(&file, vec![1; 1 << 20]).unwrap();
+        fs::hard_link(&file, dir.path().join("f")).unwrap();
+        fs::write(dir.path().join("g"), vec![1; 1000]).unwrap();
+        for result in [scan(dir.path(), now()), walk(dir.path(), now())] {
+            let result = result.unwrap();
+            assert!(result.bytes > 1 << 20, "{result:?}");
+            assert!(result.own < 1 << 19, "{result:?}");
+        }
+    }
+
+    /// A clone shares its blocks, as when uv copies a package from its cache.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_clone_is_not_freed() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = other.path().join("f");
+        fs::write(&file, vec![1; 1 << 20]).unwrap();
+        let copied = Command::new("/bin/cp")
+            .arg("-c")
+            .arg(&file)
+            .arg(dir.path().join("f"))
+            .status();
+        assert!(copied.unwrap().success());
+        fs::write(dir.path().join("g"), vec![1; 1000]).unwrap();
+        let result = scan(dir.path(), now()).unwrap();
+        assert!(result.bytes > 1 << 20, "{result:?}");
+        assert!(result.own < 1 << 19, "{result:?}");
+        assert_eq!(result.bytes, walk(dir.path(), now()).unwrap().bytes);
     }
 
     #[test]
@@ -746,7 +866,10 @@ mod tests {
                 "{}: old {old_time:?} {old:?}, new {new_time:?} {new:?}",
                 dir.display()
             );
-            assert_eq!(old.unwrap(), new.unwrap());
+            // Only the macOS walk sees blocks shared with clones.
+            let (old, new) = (old.unwrap(), new.unwrap());
+            assert_eq!((old.newest, old.bytes), (new.newest, new.bytes));
+            assert!(new.own <= old.own);
         }
     }
 
