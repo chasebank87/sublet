@@ -1071,7 +1071,6 @@ fn places(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
     }
     // Records that cannot be read are reported by `list`.
     let spaces = store.spaces().unwrap_or_default();
-    let has_spaces = !spaces.is_empty();
     let mut places: Vec<_> = spaces
         .into_iter()
         .map(|space| Place {
@@ -1087,9 +1086,7 @@ fn places(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
     places.push(Place {
         id: None,
         name: LOCAL.into(),
-        limit: space::load_local(store.root())
-            .ok()
-            .and_then(|local| local.limit(has_spaces)),
+        limit: store.local_limit().ok().flatten(),
         disk: disk(store.root()),
     });
     let now = crate::scan::now();

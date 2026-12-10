@@ -482,6 +482,64 @@ impl Store {
         space::load(&self.root)
     }
 
+    /// The free space to keep on the internal disk. Tests do not depend on
+    /// the machine's free space unless they set a floor.
+    fn floor(&self) -> Result<u64> {
+        let local = space::load_local(&self.root)?;
+        if cfg!(test) && local.min_free.is_none() {
+            return Ok(0);
+        }
+        Ok(local.min_free(space::disk_size(&self.root)?))
+    }
+
+    /// The most bytes the folders in the sublet folder should use.
+    pub fn local_limit(&self) -> Result<Option<u64>> {
+        Ok(space::load_local(&self.root)?.limit(!self.spaces()?.is_empty()))
+    }
+
+    /// Fails unless a folder may be in the sublet folder. The floor applies to
+    /// every lease there, and the limit only to one that is new there.
+    /// `skipped` says why each space was passed over.
+    fn check_local(&self, renewal: bool, skipped: &[String], now: u64) -> Result<()> {
+        let others = match skipped.is_empty() {
+            true => String::new(),
+            false => format!(", and {}", skipped.join(", and ")),
+        };
+        let free = space::free(&self.root)?;
+        let floor = self.floor()?;
+        if free < floor {
+            bail!(
+                "nothing was leased, because the internal disk has {} free and Sublet keeps {} \
+                 free there{others}. Tell the user",
+                text::bytes(free),
+                text::bytes(floor)
+            );
+        }
+        if renewal {
+            return Ok(());
+        }
+        let Some(limit) = self.local_limit()? else {
+            return Ok(());
+        };
+        let used = match usage::place(&self.root, usage::LOCAL_KEY, now) {
+            Some(used) => used,
+            None => match self.used(None, now) {
+                Ok(used) => used,
+                // A folder that cannot be measured does not make it full.
+                Err(_) => return Ok(()),
+            },
+        };
+        if used >= limit {
+            bail!(
+                "nothing was leased, because leases on the internal disk use {} and their limit \
+                 is {}{others}. Tell the user",
+                text::bytes(used),
+                text::bytes(limit)
+            );
+        }
+        Ok(())
+    }
+
     /// The space that has the lease's folder, or `None` for the sublet folder.
     pub fn space(&self, lease: &Lease) -> Result<Option<Space>> {
         let Some(id) = &lease.space else {
@@ -614,7 +672,11 @@ impl Store {
         let mut skipped = Vec::new();
         if let Some(current) = current {
             let Some(id) = current else {
-                return Ok(self.pick_from_local(lease_id, &spaces));
+                let placement = self.pick_from_local(lease_id, &spaces);
+                if placement.space.is_none() {
+                    self.check_local(true, &placement.skipped, self.now())?;
+                }
+                return Ok(placement);
             };
             let space = spaces
                 .iter()
@@ -659,7 +721,7 @@ impl Store {
         }
         // Moving to a disk that is just as full would only lose the files.
         if let Some(Some(id)) = current
-            && space::free(&self.root)? < self.reserve()
+            && space::free(&self.root)? < self.reserve().max(self.floor()?)
             && spaces
                 .iter()
                 .any(|space| space.id == *id && space.check_writable().is_ok())
@@ -670,6 +732,7 @@ impl Store {
                 skipped: Vec::new(),
             });
         }
+        self.check_local(false, &skipped, now)?;
         Ok(Placement {
             space: None,
             moved,
@@ -1306,9 +1369,7 @@ impl Store {
     fn refresh_usage(&self) {
         let now = self.now();
         let spaces = self.spaces().unwrap_or_default();
-        let local = space::load_local(&self.root)
-            .ok()
-            .and_then(|local| local.limit(!spaces.is_empty()));
+        let local = self.local_limit().ok().flatten();
         let limited = spaces
             .iter()
             .filter(|space| space.limit.is_some() && space.check().is_ok())
@@ -3618,6 +3679,98 @@ mod tests {
         f.store.reserve.store(u64::MAX, Ordering::Relaxed);
         assert_eq!(f.lease("one").1, path);
         assert_eq!(f.lease("two").1.parent().unwrap(), f.store.leases());
+    }
+
+    fn set_local(f: &Fixture, change: space::Change) {
+        space::set(&f.store, LOCAL, change).unwrap();
+    }
+
+    fn set_floor(f: &Fixture, floor: Option<u64>) {
+        let change = space::Change {
+            min_free: Some(space::Limit(floor)),
+            ..Default::default()
+        };
+        set_local(f, change);
+    }
+
+    const HUGE: u64 = 1_000_000_000_000_000;
+
+    #[test]
+    fn below_the_floor_nothing_is_leased() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = |name| f.store.lease(&cwd, Some(name), None, None);
+        let (old, _) = lease("old").unwrap();
+        set_floor(&f, Some(HUGE));
+        let error = format!("{:#}", lease("new").unwrap_err());
+        assert!(
+            error.contains("nothing was leased") && error.contains("keeps"),
+            "{error}"
+        );
+        let id = make_id(&cwd, "new");
+        assert!(is_missing(&f.store.load(&id).unwrap_err()));
+        assert!(!f.store.leases().join(&id).exists());
+        // Renewals fail too.
+        let error = format!("{:#}", lease("old").unwrap_err());
+        assert!(error.contains("nothing was leased"), "{error}");
+        assert_eq!(f.store.load(&old.id).unwrap(), old);
+        set_floor(&f, None);
+        assert_eq!(lease("new").unwrap().0.id, id);
+        assert_eq!(lease("old").unwrap().0.id, old.id);
+    }
+
+    #[test]
+    fn the_floor_names_the_skipped_spaces() {
+        let f = fixture();
+        unplug(&space(&f, "a", None));
+        set_floor(&f, Some(HUGE));
+        let cwd = f.base.join("one");
+        let error = format!("{:#}", f.store.lease(&cwd, None, None, None).unwrap_err());
+        assert!(
+            error.contains("keeps") && error.contains("storage space a is not available"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn at_the_limit_only_renewals_work() {
+        let f = fixture();
+        unplug(&space(&f, "a", None));
+        let change = space::Change {
+            limit: Some(space::Limit(Some(1_000_000))),
+            ..Default::default()
+        };
+        set_local(&f, change);
+        let cwd = f.base.join("one");
+        let lease = |name| f.store.lease(&cwd, Some(name), None, None);
+        let (_, path) = lease("one").unwrap();
+        assert_eq!(path.parent().unwrap(), f.store.leases());
+        fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
+        let error = format!("{:#}", lease("two").unwrap_err());
+        assert!(error.contains("their limit"), "{error}");
+        assert!(!f.store.leases().join(make_id(&cwd, "two")).exists());
+        assert_eq!(lease("one").unwrap().1, path);
+        // A fresh total is trusted.
+        let now = f.store.now();
+        usage::record(f.store.root(), &[(usage::LOCAL_KEY.into(), 0)], &[], now);
+        assert_eq!(lease("two").unwrap().1.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn a_lease_stays_on_its_space_when_local_is_below_the_floor() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (_, path) = f.lease("one");
+        assert_eq!(path.parent().unwrap(), a.leases());
+        f.store.reserve.store(u64::MAX, Ordering::Relaxed);
+        set_floor(&f, Some(HUGE));
+        assert_eq!(f.lease("one").1, path);
+        let cwd = f.base.join("two");
+        let error = format!("{:#}", f.store.lease(&cwd, None, None, None).unwrap_err());
+        assert!(
+            error.contains("keeps") && error.contains("storage space a is almost full"),
+            "{error}"
+        );
     }
 
     #[test]
