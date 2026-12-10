@@ -4,7 +4,7 @@
 - [x] 1.4 Settings for `local` and a per-space max in `spaces.json`, with `space set` and `space list`
 - [x] 1.5 Cached totals, a stall retry, and no "full" from a measuring error
 - [x] 1.6 Warn, log and notify when a lease is on the internal disk
-- [ ] 1.7 Move leases off the internal disk, with left records for `local`
+- [x] 1.7 Move leases off the internal disk, with left records for `local`
 - [ ] 1.8 Enforce the floor and limit of `local` when leasing
 - [ ] 1.9 `--max` and oversize cleanup, shown in `list`, `top` and `--explain`
 - [ ] 1.10 Pressure cleanup on the internal disk

@@ -40,6 +40,8 @@ const REMOVE_LIMIT: Duration = Duration::from_secs(600);
 /// The lifespan of a lease that ends after a merge.
 pub const MERGE_DEFAULT: u64 = 30 * 86_400;
 const MARKER: &str = "CACHEDIR.TAG";
+/// Names the sublet folder in left records. A space ID has 16 hex digits.
+const LOCAL: &str = "local";
 pub const MARKER_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by sublet.\n";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -521,10 +523,17 @@ impl Store {
     }
 
     fn record(&self, lease: &Lease) -> PathBuf {
-        match (&lease.space, lease.left) {
-            (Some(space), true) => self.left().join(format!("{space}-{}.json", lease.id)),
-            _ => self.records().join(format!("{}.json", lease.id)),
+        match lease.left {
+            true => self.left_record(lease.space.as_deref(), &lease.id),
+            false => self.records().join(format!("{}.json", lease.id)),
         }
+    }
+
+    /// The record of a folder left on a space, or in the sublet folder when
+    /// `space` is `None`.
+    fn left_record(&self, space: Option<&str>, id: &str) -> PathBuf {
+        let place = space.unwrap_or(LOCAL);
+        self.left().join(format!("{place}-{id}.json"))
     }
 
     /// What the leased folders and the trash on a space use, or on the sublet
@@ -598,18 +607,14 @@ impl Store {
     }
 
     /// Where a folder goes: the first space that is available and not full, or
-    /// the sublet folder. `current` is where the folder is now.
-    fn pick(&self, current: Option<&Option<String>>) -> Result<Placement> {
+    /// the sublet folder. `current` is where the folder of `lease_id` is now.
+    fn pick(&self, lease_id: &str, current: Option<&Option<String>>) -> Result<Placement> {
         let spaces = self.spaces()?;
         let mut moved = None;
         let mut skipped = Vec::new();
         if let Some(current) = current {
             let Some(id) = current else {
-                return Ok(Placement {
-                    space: None,
-                    moved: None,
-                    skipped,
-                });
+                return Ok(self.pick_from_local(lease_id, &spaces));
             };
             let space = spaces
                 .iter()
@@ -670,6 +675,49 @@ impl Store {
             moved,
             skipped,
         })
+    }
+
+    /// Where a lease in the sublet folder goes: the first space with room,
+    /// unless a process uses its folder. Otherwise it stays.
+    fn pick_from_local(&self, id: &str, spaces: &[Space]) -> Placement {
+        let now = self.now();
+        let mut skipped = Vec::new();
+        for space in spaces {
+            if let Err(why) = self.has_room(space, now) {
+                skipped.push(why);
+                continue;
+            }
+            match procs::in_use(&self.leases()) {
+                Ok(busy) => match busy.get(id) {
+                    None => {
+                        return Placement {
+                            space: Some(space.id.clone()),
+                            moved: Some(format!(
+                                "it moved from the internal disk to storage space {}",
+                                space.name
+                            )),
+                            skipped,
+                        };
+                    }
+                    Some(process) => skipped.push(format!(
+                        "it is in use by {process}, so it moves to storage space {} at a later \
+                         lease call",
+                        space.name
+                    )),
+                },
+                Err(e) => {
+                    skipped.push(format!(
+                        "Sublet could not check whether it is in use: {e:#}"
+                    ));
+                }
+            }
+            break;
+        }
+        Placement {
+            space: None,
+            moved: None,
+            skipped,
+        }
     }
 
     /// Drops the records of a space's folders. The caller holds the lock.
@@ -808,7 +856,7 @@ impl Store {
             let bound = wanted.then(|| merge::bind(&project, self.now()));
             // Looking at disks can be slow too.
             let before = self.load(&id).ok().map(|lease| lease.space);
-            let picked = self.pick(before.as_ref())?;
+            let picked = self.pick(&id, before.as_ref())?;
             let lock = self.lock()?;
             let existing = match self.load(&id) {
                 Ok(lease) => Some(lease),
@@ -897,7 +945,7 @@ impl Store {
             left: true,
             ..lease.clone()
         };
-        let left = self.record(&left).exists() && lease.space.is_some();
+        let left = self.record(&left).exists();
         let is_here = existing
             .as_ref()
             .is_some_and(|old| old.space == lease.space);
@@ -1058,15 +1106,19 @@ impl Store {
         Self::parse(id, &text)
     }
 
-    /// Reads the record of a folder that was left on a space. One whose folder
-    /// its lease uses again counts as missing.
-    fn load_left(&self, space: &str, id: &str) -> Result<Lease> {
-        ensure!(is_id(id) && is_id(space), "{id:?} is not a lease ID");
-        let path = self.left().join(format!("{space}-{id}.json"));
+    /// Reads the record of a folder that was left on a space, or in the sublet
+    /// folder when `space` is `None`. One whose folder its lease uses again
+    /// counts as missing.
+    fn load_left(&self, space: Option<&str>, id: &str) -> Result<Lease> {
+        ensure!(
+            is_id(id) && space.is_none_or(is_id),
+            "{id:?} is not a lease ID"
+        );
+        let path = self.left_record(space, id);
         let text = fs::read(&path).with_context(|| format!("no folder {id} was left"))?;
         let mut lease = Self::parse(id, &text)?;
         ensure!(
-            lease.space.as_deref() == Some(space) && lease.merge.is_none(),
+            lease.space.as_deref() == space && lease.merge.is_none(),
             "the record for {id} is not valid"
         );
         match self.load(id) {
@@ -1082,9 +1134,9 @@ impl Store {
     }
 
     fn reload(&self, lease: &Lease) -> Result<Lease> {
-        match &lease.space {
-            Some(space) if lease.left => self.load_left(space, &lease.id),
-            _ => self.load(&lease.id),
+        match lease.left {
+            true => self.load_left(lease.space.as_deref(), &lease.id),
+            false => self.load(&lease.id),
         }
     }
 
@@ -1121,8 +1173,11 @@ impl Store {
     /// Every folder that its lease no longer uses.
     fn list_left(&self) -> Result<(Vec<Lease>, BadRecords)> {
         Self::list_in(&self.left(), |name| {
+            if let Some(id) = name.strip_prefix(LOCAL).and_then(|id| id.strip_prefix('-')) {
+                return self.load_left(None, id);
+            }
             let (space, id) = name.split_at_checked(16).unwrap_or_default();
-            self.load_left(space, id.strip_prefix('-').unwrap_or_default())
+            self.load_left(Some(space), id.strip_prefix('-').unwrap_or_default())
         })
     }
 
@@ -1563,7 +1618,7 @@ impl Store {
             let id = space.map(|space| &space.id);
             // A record that cannot be read is reported already.
             let here = main && self.load(&name).map_or(true, |l| l.space.as_ref() == id)
-                || id.is_some_and(|id| self.left().join(format!("{id}-{name}.json")).exists());
+                || self.left_record(id.map(String::as_str), &name).exists();
             if !here {
                 names.push(name);
             }
@@ -1773,7 +1828,7 @@ impl Store {
         };
         fs::remove_file(self.record(lease))?;
         // One that the lease made invisible describes the same folder.
-        if let (Some(_), false) = (&lease.space, lease.left) {
+        if !lease.left {
             let _ = fs::remove_file(self.record(&Lease {
                 left: true,
                 ..lease.clone()
@@ -3387,7 +3442,8 @@ mod tests {
         };
         space::set(&f.store, "b", to_front).unwrap();
         assert_eq!(lease("fourth").parent().unwrap(), b.leases());
-        assert_eq!(lease("third").parent().unwrap(), f.store.leases());
+        // It leaves the internal disk.
+        assert_eq!(lease("third").parent().unwrap(), b.leases());
         // Inside a space is inside a lease.
         let (again, path) = f.store.lease(&first, None, None, None).unwrap();
         assert_eq!((&*again.name, path), ("first", first));
@@ -3439,14 +3495,95 @@ mod tests {
         assert_eq!(new.path.parent().unwrap(), f.store.leases());
         assert!(lease().moved.is_none());
         plug(&a);
-        // It stays where it is, and the old folder goes after an hour.
-        assert_eq!(lease().path, new.path);
+        // It goes back with its files, and the internal copy goes after an hour.
+        let back = lease();
+        assert_eq!(back.path, old.path);
+        assert!(back.taken_back && old.path.join("f").exists());
+        assert!(back.moved.unwrap().contains("moved from the internal disk"));
         assert!(f.reap().is_empty(), "{:?}", f.reap());
         skip(&f, QUIET + 100);
-        assert!(matches!(&f.reap()[..], [Outcome::Deleted(d)] if d.path == old.path));
-        assert!(new.path.exists());
+        assert!(matches!(
+            &f.reap()[..],
+            [Outcome::Deleted(d)] if d.path == new.path && d.reason == Reason::Left
+        ));
+        assert!(old.path.exists() && !new.path.exists());
         assert_eq!(f.store.list().unwrap().0.len(), 1);
         assert_eq!(fs::read_dir(f.store.left()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_local_lease_moves_to_a_new_space() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = || f.store.lease_as(&cwd, None, None, None, None).unwrap();
+        let old = lease();
+        assert_eq!(old.path.parent().unwrap(), f.store.leases());
+        fs::write(old.path.join("f"), "x").unwrap();
+        let a = space(&f, "a", None);
+        let new = lease();
+        assert_eq!(new.path.parent().unwrap(), a.leases());
+        assert!(fs::read_dir(&new.path).unwrap().next().is_none());
+        assert!(!new.taken_back);
+        assert!(new.moved.unwrap().contains("storage space a"));
+        // The internal folder has a record, so it is not unknown.
+        assert!(f.reap().is_empty(), "{:?}", f.reap());
+        skip(&f, QUIET + 100);
+        assert!(matches!(
+            &f.reap()[..],
+            [Outcome::Deleted(d)] if d.path == old.path && d.reason == Reason::Left
+        ));
+        assert!(!old.path.exists() && new.path.exists());
+        assert_eq!(fs::read_dir(f.store.left()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_local_lease_in_use_stays() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = || f.store.lease_as(&cwd, None, None, None, None).unwrap();
+        let old = lease();
+        fs::write(old.path.join("f"), "x").unwrap();
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(File::open(old.path.join("f")).unwrap())
+            .spawn()
+            .unwrap();
+        let a = space(&f, "a", None);
+        let stayed = lease();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(stayed.path, old.path);
+        assert!(stayed.moved.is_none());
+        assert!(
+            stayed.skipped.iter().any(|why| why.contains("in use")),
+            "{:?}",
+            stayed.skipped
+        );
+        assert_eq!(lease().path.parent().unwrap(), a.leases());
+    }
+
+    #[test]
+    fn local_left_records_round_trip() {
+        let f = fixture();
+        let left = || fs::read_dir(f.store.left()).unwrap().count();
+        let (lease, _) = f.lease("one");
+        f.store.save(&f.store.leave(&lease)).unwrap();
+        let record = f.store.left().join(format!("local-{}.json", lease.id));
+        assert!(record.exists());
+        // It is ignored while the lease uses that folder.
+        assert!(f.store.list_left().unwrap().0.is_empty());
+        assert!(is_missing(&f.store.load_left(None, &lease.id).unwrap_err()));
+        // And ends with the lease.
+        f.store.release(&lease.id).unwrap();
+        assert_eq!(left(), 0);
+        let (lease, _) = f.lease("one");
+        space(&f, "a", None);
+        let (moved, _) = f.lease("one");
+        assert!(moved.space.is_some() && record.exists());
+        let (found, bad) = f.store.list_left().unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
+        assert!(matches!(&found[..], [l] if l.id == lease.id && l.space.is_none() && l.left));
+        assert_eq!(f.store.reload(&found[0]).unwrap(), found[0]);
     }
 
     #[test]
