@@ -59,6 +59,12 @@ pub fn place_age(root: &Path, key: &str, now: u64) -> Option<u64> {
     Some(now.saturating_sub(size.at))
 }
 
+/// The size of a lease, if it was measured less than `FRESH` ago.
+pub fn lease(root: &Path, id: &str, now: u64) -> Option<u64> {
+    let size = read(root).leases.get(id).copied()?;
+    (now.saturating_sub(size.at) < FRESH).then_some(size.bytes)
+}
+
 /// Saves totals of places and sizes of leases, by key.
 pub fn record(root: &Path, places: &[(String, u64)], leases: &[(String, u64)], now: u64) {
     if let Err(e) = write(root, places, leases, now) {
@@ -99,6 +105,9 @@ mod tests {
         assert_eq!(place(root, "s3", 200), None);
         assert_eq!(place_age(root, "s1", 250), Some(150));
         assert_eq!(read(root).leases["l1"], Size { bytes: 5, at: 200 });
+        assert_eq!(lease(root, "l1", 200 + FRESH - 1), Some(5));
+        assert_eq!(lease(root, "l1", 200 + FRESH), None);
+        assert_eq!(lease(root, "l2", 200), None);
         let meta = fs::metadata(root.join(FILE)).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }

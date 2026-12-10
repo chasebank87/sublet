@@ -69,6 +69,9 @@ enum Commands {
         /// What ends the lease. A merge lease defaults to 30d idle [default: idle]
         #[arg(long, value_enum)]
         until: Option<Until>,
+        /// Delete the folder once it is larger than this and unused for 15m, such as 50gb [default: 50gb on the internal disk]
+        #[arg(long, value_parser = space::parse_size)]
+        max: Option<u64>,
     },
     /// List leases
     List,
@@ -244,7 +247,12 @@ fn main() -> ExitCode {
 
 fn run(command: Commands) -> Result<()> {
     match command {
-        Commands::Lease { idle, name, until } => {
+        Commands::Lease {
+            idle,
+            name,
+            until,
+            max,
+        } => {
             let store = Store::open()?;
             // Only the person using the Mac can change privacy settings.
             for (space, why) in blocked::survey(&store) {
@@ -256,6 +264,7 @@ fn run(command: Commands) -> Result<()> {
                 name.as_deref(),
                 idle,
                 until,
+                max,
                 agent::detect(),
             )?;
             let path = leased.path;
@@ -283,6 +292,22 @@ fn run(command: Commands) -> Result<()> {
                 warn!("sublet: scheduled cleanup skips SUBLET_HOME; run `sublet reap` yourself");
             } else if !service::is_installed() {
                 warn!("sublet: nothing is deleted until you run `sublet service install`");
+            }
+            if let (Some(size), Some(max)) = (leased.size, leased.max) {
+                let (shown, cap) = (text::bytes(size), text::bytes(max));
+                if size >= max {
+                    warn!(
+                        "sublet: this folder uses {shown}, over its max of {cap}. Cleanup deletes \
+                         it once it is unused for 15m. Delete old files in it now, such as with \
+                         `cargo clean`."
+                    );
+                } else if size.saturating_mul(10) >= max.saturating_mul(8) {
+                    warn!(
+                        "sublet: this folder uses {shown} of its {cap} max. Cleanup deletes it \
+                         once it is over the max and unused for 15m. Delete old files in it now, \
+                         such as with `cargo clean`."
+                    );
+                }
             }
             // Agents read this line, so print the exact path.
             let mut line = path.into_os_string().into_encoded_bytes();
@@ -497,12 +522,22 @@ fn list(store: &Store) -> Result<()> {
         if let Some(note) = lease.merge_note() {
             writeln!(out, "  or until   {}", text::clean(&note, unicode))?;
         }
+        let max = store.max_of(lease).ok().flatten();
+        writeln!(
+            out,
+            "  max        {}",
+            max.map_or("none".into(), text::bytes)
+        )?;
         let agent = lease.agent.as_deref().unwrap_or("-");
         writeln!(out, "  agent      {agent}")?;
         match scan {
             Ok(scan) => {
                 let ago = now.saturating_sub(lease.last_used(&scan, now));
-                writeln!(out, "  size       {}", text::bytes(scan.bytes))?;
+                let over = match max.is_some_and(|max| scan.bytes > max) {
+                    true => ", over its max",
+                    false => "",
+                };
+                writeln!(out, "  size       {}{over}", text::bytes(scan.bytes))?;
                 writeln!(out, "  last used  {} ago", duration::format(ago))
             }
             Err(e) => writeln!(

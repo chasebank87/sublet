@@ -3,7 +3,7 @@
 use crate::{
     blocked, brand, duration, procs, scan,
     space::{self, LOCAL},
-    store::{Folder, Lease, Shown, Store},
+    store::{Folder, Lease, OVERSIZE_QUIET, Shown, Store},
     text,
 };
 use anyhow::{Result, ensure};
@@ -149,9 +149,20 @@ impl Item {
         Some(self.lease().last_used(&scan, now))
     }
 
+    /// Whether the folder is larger than its max.
+    fn is_over(&self) -> bool {
+        self.bytes()
+            .zip(self.shown.max)
+            .is_some_and(|(bytes, max)| bytes > max)
+    }
+
     fn left(&self, now: u64) -> Option<u64> {
-        let due = self.lease().due_at(self.last_used(now)?);
-        Some(due.saturating_sub(now))
+        let used = self.last_used(now)?;
+        let left = self.lease().due_at(used).saturating_sub(now);
+        Some(match self.is_over() {
+            true => left.min(OVERSIZE_QUIET.saturating_sub(now.saturating_sub(used))),
+            false => left,
+        })
     }
 
     fn status(&self, now: u64) -> Status {
@@ -163,6 +174,9 @@ impl Item {
             })) => Status::Active,
             Some(Ok(_)) => match self.last_used(now) {
                 Some(used) if self.lease().is_due(used, now) => Status::Due,
+                Some(used) if self.is_over() && now.saturating_sub(used) >= OVERSIZE_QUIET => {
+                    Status::Due
+                }
                 _ => Status::Idle,
             },
         }
@@ -412,6 +426,9 @@ impl App {
                 note.push_str(&lease.project.display().to_string());
                 if let Some(merge) = lease.merge_note() {
                     note = format!("until: {merge}  {note}");
+                }
+                if let Some(max) = item.shown.max.filter(|_| item.is_over()) {
+                    note = format!("over max {}  {note}", text::bytes(max));
                 }
                 if let Some(Err(error)) = &item.measure {
                     note = format!("{error}  {note}");
@@ -1335,6 +1352,7 @@ mod tests {
             lease: lease(id, project),
             folder: FOLDER,
             orphan: false,
+            max: None,
         }
     }
 
@@ -1367,6 +1385,31 @@ mod tests {
 
     fn press(app: &mut App, code: KeyCode) -> Action {
         app.key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn a_folder_over_its_max_is_due_once_quiet() {
+        let mut app = app(true, true);
+        let mut big = shown("c", "/x/big");
+        big.max = Some(1_000);
+        app.update(Update::Leases(vec![big], 0));
+        app.selected = Some("c".into());
+        for (newest, status) in [(999_500, Status::Idle), (999_000, Status::Due)] {
+            let measure = Measure {
+                bytes: 5_000,
+                newest,
+                busy: Some(false),
+            };
+            app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
+            let item = &app.items[app.index().unwrap()];
+            assert_eq!(item.status(app.now), status);
+            assert!(item.left(app.now).unwrap() <= OVERSIZE_QUIET);
+            assert!(
+                app.note().starts_with("over max 1.0 KB  "),
+                "{}",
+                app.note()
+            );
+        }
     }
 
     #[test]

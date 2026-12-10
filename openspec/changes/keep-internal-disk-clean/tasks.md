@@ -6,7 +6,7 @@
 - [x] 1.6 Warn, log and notify when a lease is on the internal disk
 - [x] 1.7 Move leases off the internal disk, with left records for `local`
 - [x] 1.8 Enforce the floor and limit of `local` when leasing
-- [ ] 1.9 `--max` and oversize cleanup, shown in `list`, `top` and `--explain`
+- [x] 1.9 `--max` and oversize cleanup, shown in `list`, `top` and `--explain`
 - [ ] 1.10 Pressure cleanup on the internal disk
 - [ ] 1.11 Rule
 - [ ] 1.12 README
