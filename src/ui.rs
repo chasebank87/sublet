@@ -5,7 +5,7 @@ use crate::{
     merge::GitHub,
     procs, scan,
     space::{self, LOCAL},
-    store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store},
+    store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store, Target},
     text,
 };
 use anyhow::{Result, ensure};
@@ -289,8 +289,10 @@ enum Dialog {
     },
     /// Asks how long a folder must be unused to be terminated.
     Cutoff { input: String, error: bool },
-    /// Confirms terminating folders unused for `idle` seconds.
-    Terminate { idle: u64, tally: Tally },
+    /// Confirms terminating folders unused for `idle` seconds. Opens while
+    /// they are counted, with no tally, so that no key pressed before the
+    /// count is shown can confirm it.
+    Terminate { idle: u64, tally: Option<Tally> },
 }
 
 #[derive(PartialEq, Debug)]
@@ -301,7 +303,8 @@ enum Action {
     SetIdle(String, Folder, u64),
     /// Counts what terminating would delete, without deleting it.
     Preview(u64),
-    Terminate(u64),
+    /// Deletes the folders that a preview counted, if they are still due.
+    Terminate(u64, Tally),
 }
 
 /// What `sublet terminate --idle` deletes, or would delete.
@@ -313,6 +316,8 @@ struct Tally {
     in_use: usize,
     /// Due but kept for another reason, or not checked.
     others: usize,
+    /// The folders counted in `folders`.
+    targets: HashSet<Target>,
 }
 
 impl Tally {
@@ -323,6 +328,7 @@ impl Tally {
             | Outcome::Trashed { deleted, .. } => {
                 self.folders += 1;
                 self.bytes = self.bytes.saturating_add(deleted.bytes);
+                self.targets.insert(deleted.target());
             }
             Outcome::Busy { reason, .. } if reason.starts_with("in use") => self.in_use += 1,
             Outcome::Busy { .. } | Outcome::Kept { .. } => self.others += 1,
@@ -351,26 +357,42 @@ impl Tally {
         })
     }
 
-    /// The result of a run.
-    fn done(&self) -> String {
-        let mut text = match self.folders {
+    /// The result of a run that was to delete `planned` folders.
+    fn done(&self, planned: usize) -> String {
+        let bytes = text::bytes(self.bytes);
+        let text = match self.folders {
             0 => "Deleted nothing.".into(),
-            _ => format!("Deleted {}, {}.", self.folders(), text::bytes(self.bytes)),
+            n if n < planned => format!("Deleted {n} of {planned} folders, {bytes}."),
+            _ => format!("Deleted {}, {bytes}.", self.folders()),
         };
-        if let Some(stays) = self.stays() {
-            text = format!("{text} {stays}");
+        match planned.saturating_sub(self.folders) {
+            0 => text,
+            1 => format!(
+                "{text} 1 stays, because it was used since the check or could not be deleted."
+            ),
+            n => format!(
+                "{text} {n} stay, because they were used since the check or could not be deleted."
+            ),
         }
-        text
     }
 }
 
-/// Runs `sublet terminate --idle`. With `dry_run`, only counts what it would
-/// delete.
-fn terminate(store: &Store, idle: u64, dry_run: bool, github: &mut GitHub) -> Result<Tally> {
+/// Runs `sublet terminate --idle`. Without `only`, only counts what it would
+/// delete. With `only`, deletes those folders that are still due, and no
+/// others.
+fn terminate(
+    store: &Store,
+    idle: u64,
+    only: Option<HashSet<Target>>,
+    github: &mut GitHub,
+) -> Result<Tally> {
     let mut tally = Tally::default();
-    store
-        .capped(idle)
-        .reap(dry_run, github, |outcome| tally.add(&outcome))?;
+    let dry_run = only.is_none();
+    let mut store = store.capped(idle);
+    if let Some(only) = only {
+        store = store.only(only);
+    }
+    store.reap(dry_run, github, |outcome| tally.add(&outcome))?;
     Ok(tally)
 }
 
@@ -465,6 +487,10 @@ impl App {
                 self.message_end = Some(Instant::now() + MESSAGE_TIME);
             }
             Update::Preview(idle, result) => {
+                let waiting = matches!(
+                    &self.dialog,
+                    Some(Dialog::Terminate { idle: shown, tally: None }) if *shown == idle
+                );
                 let message = match result {
                     Err(e) => e,
                     Ok(tally) if tally.folders == 0 => {
@@ -475,16 +501,20 @@ impl App {
                         }
                         text
                     }
-                    // A key meant for another dialog must not confirm this one.
-                    Ok(_) if self.dialog.is_some() => {
-                        "Terminate was canceled, because a dialog was open".into()
-                    }
+                    // The count was canceled.
+                    Ok(_) if !waiting => "Terminate was canceled".into(),
                     Ok(tally) => {
-                        self.dialog = Some(Dialog::Terminate { idle, tally });
+                        self.dialog = Some(Dialog::Terminate {
+                            idle,
+                            tally: Some(tally),
+                        });
                         self.message.clear();
                         return;
                     }
                 };
+                if waiting {
+                    self.dialog = None;
+                }
                 self.update(Update::Message(message));
             }
             Update::ListError(error) => self.list_error = error,
@@ -781,7 +811,11 @@ impl App {
                 match key.code {
                     KeyCode::Esc => return Action::None,
                     KeyCode::Enter => match duration::parse(&input) {
-                        Ok(idle) => return Action::Preview(idle),
+                        Ok(idle) => {
+                            // Keys go to this dialog while the folders are counted.
+                            self.dialog = Some(Dialog::Terminate { idle, tally: None });
+                            return Action::Preview(idle);
+                        }
                         Err(_) => error = true,
                     },
                     KeyCode::Backspace => {
@@ -796,10 +830,11 @@ impl App {
                 }
                 self.dialog = Some(Dialog::Cutoff { input, error });
             }
-            Some(Dialog::Terminate { idle, tally }) => match key.code {
-                KeyCode::Char('y' | 'Y') => return Action::Terminate(idle),
-                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {}
-                _ => self.dialog = Some(Dialog::Terminate { idle, tally }),
+            Some(Dialog::Terminate { idle, tally }) => match (key.code, tally) {
+                (KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc, _) => {}
+                // Only once the count is shown.
+                (KeyCode::Char('y' | 'Y'), Some(tally)) => return Action::Terminate(idle, tally),
+                (_, tally) => self.dialog = Some(Dialog::Terminate { idle, tally }),
             },
             None => {
                 let chosen = self.index().map(|i| &self.items[i].shown);
@@ -1162,7 +1197,23 @@ impl App {
                     Line::raw("Enter check   Esc cancel"),
                 ],
             ),
-            Dialog::Terminate { idle, tally } => (
+            Dialog::Terminate { idle, tally: None } => (
+                " Terminate ",
+                vec![
+                    Line::raw(format!(
+                        "Counting folders unused for {} or more.",
+                        duration::format(*idle)
+                    )),
+                    Line::raw(""),
+                    Line::raw(""),
+                    Line::raw(""),
+                    Line::raw("Esc cancel"),
+                ],
+            ),
+            Dialog::Terminate {
+                idle,
+                tally: Some(tally),
+            } => (
                 " Terminate ",
                 vec![
                     Line::raw(format!(
@@ -1485,12 +1536,14 @@ fn drive(
                 })
             }),
             Action::Preview(idle) => Box::new(move |store| {
-                let tally = terminate(store, idle, true, &mut GitHub::new());
+                let tally = terminate(store, idle, None, &mut GitHub::new());
                 Update::Preview(idle, tally.map_err(|e| format!("{e:#}")))
             }),
-            Action::Terminate(idle) => Box::new(move |store| {
-                Update::Message(match terminate(store, idle, false, &mut GitHub::new()) {
-                    Ok(tally) => tally.done(),
+            Action::Terminate(idle, preview) => Box::new(move |store| {
+                let planned = preview.targets.len();
+                let only = Some(preview.targets);
+                Update::Message(match terminate(store, idle, only, &mut GitHub::new()) {
+                    Ok(tally) => tally.done(planned),
                     Err(e) => format!("{e:#}"),
                 })
             }),
@@ -1752,6 +1805,7 @@ mod tests {
             bytes: 12_300_000_000,
             in_use,
             others,
+            ..Tally::default()
         }
     }
 
@@ -1765,8 +1819,20 @@ mod tests {
         assert!(draw(&mut app, 60, 15).0.contains("15m to 365d"));
         press(&mut app, KeyCode::Char('d'));
         assert_eq!(press(&mut app, KeyCode::Enter), Action::Preview(THREE_DAYS));
-        assert_eq!(app.dialog, None);
         app.working();
+        assert!(
+            draw(&mut app, 60, 15)
+                .0
+                .contains("Counting folders unused for 3d")
+        );
+        // Keys pressed while counting cannot confirm what is not shown yet.
+        for code in [KeyCode::Char('y'), KeyCode::Enter, KeyCode::Char('x')] {
+            assert_eq!(press(&mut app, code), Action::None);
+        }
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Terminate { tally: None, .. })
+        ));
         app.update(Update::Preview(THREE_DAYS, Ok(tally(2, 1, 0))));
         let text = draw(&mut app, 60, 15).0;
         for part in [
@@ -1781,13 +1847,27 @@ mod tests {
         assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
         assert_eq!(
             press(&mut app, KeyCode::Char('y')),
-            Action::Terminate(THREE_DAYS)
+            Action::Terminate(THREE_DAYS, tally(2, 1, 0))
         );
+        let count = |app: &mut App| {
+            for code in [KeyCode::Char('t'), KeyCode::Char('3'), KeyCode::Char('d')] {
+                press(app, code);
+            }
+            assert_eq!(press(app, KeyCode::Enter), Action::Preview(THREE_DAYS));
+        };
         for cancel in [KeyCode::Char('n'), KeyCode::Char('q'), KeyCode::Esc] {
+            count(&mut app);
             app.update(Update::Preview(THREE_DAYS, Ok(tally(1, 0, 0))));
             assert_eq!(press(&mut app, cancel), Action::None);
             assert_eq!(app.dialog, None);
         }
+        // Canceled while counting, so the count opens nothing.
+        count(&mut app);
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        app.update(Update::Preview(THREE_DAYS, Ok(tally(1, 0, 0))));
+        assert_eq!(app.dialog, None);
+        assert!(draw(&mut app, 100, 20).0.contains("Terminate was canceled"));
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Action::None);
         press(&mut app, KeyCode::Char('t'));
         assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
         assert_eq!(app.dialog, None);
@@ -1796,6 +1876,10 @@ mod tests {
     #[test]
     fn terminate_does_not_ask_when_nothing_would_go() {
         let mut app = app(true, true);
+        app.dialog = Some(Dialog::Terminate {
+            idle: THREE_DAYS,
+            tally: None,
+        });
         app.update(Update::Preview(THREE_DAYS, Ok(tally(0, 2, 1))));
         assert_eq!(app.dialog, None);
         assert!(
@@ -1829,12 +1913,18 @@ mod tests {
 
     #[test]
     fn terminate_results_read_plainly() {
-        assert_eq!(tally(3, 0, 0).done(), "Deleted 3 folders, 12.3 GB.");
+        assert_eq!(tally(3, 0, 0).done(3), "Deleted 3 folders, 12.3 GB.");
+        assert_eq!(tally(1, 1, 0).done(1), "Deleted 1 folder, 12.3 GB.");
         assert_eq!(
-            tally(1, 1, 0).done(),
-            "Deleted 1 folder, 12.3 GB. 1 in use stays."
+            tally(1, 0, 0).done(2),
+            "Deleted 1 of 2 folders, 12.3 GB. 1 stays, because it was used since the check \
+             or could not be deleted."
         );
-        assert_eq!(tally(0, 0, 2).done(), "Deleted nothing. 2 others stay.");
+        assert_eq!(
+            tally(0, 0, 0).done(2),
+            "Deleted nothing. 2 stay, because they were used since the check or could not be \
+             deleted."
+        );
         assert_eq!(
             tally(2, 3, 1).stays().unwrap(),
             "3 in use and 1 other stay."
@@ -1849,27 +1939,47 @@ mod tests {
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join(".git"), "gitdir: x").unwrap();
         let store = Store::at(&base.join("home")).unwrap();
-        let (_, path) = store
-            .lease(&project, Some("default"), Some(7 * 86_400), None)
-            .unwrap();
+        let lease = |name| {
+            let (_, path) = store
+                .lease(&project, Some(name), Some(7 * 86_400), None)
+                .unwrap();
+            path
+        };
+        let path = lease("default");
         std::fs::write(path.join("f"), vec![0; 10_000]).unwrap();
         store.advance(3 * 3600);
         // A program that another test is starting holds the lock a moment.
-        let run = |idle: u64, dry_run: bool| loop {
-            match terminate(&store, idle, dry_run, &mut GitHub::with(None)) {
+        let run = |idle: u64, only: Option<HashSet<Target>>| loop {
+            match terminate(&store, idle, only.clone(), &mut GitHub::with(None)) {
                 Err(e) if e.to_string().contains("another reap") => {
                     thread::sleep(Duration::from_millis(20));
                 }
                 result => break result.unwrap(),
             }
         };
-        assert_eq!(run(86_400, true).folders, 0);
-        let preview = run(3600, true);
+        assert_eq!(run(86_400, None).folders, 0);
+        let preview = run(3600, None);
         assert_eq!(preview.folders, 1);
         assert!(preview.bytes >= 10_000, "{preview:?}");
         assert!(path.exists());
-        assert_eq!(run(3600, false), preview);
+        assert_eq!(run(3600, Some(preview.targets.clone())), preview);
         assert!(!path.exists());
+
+        // Only the folders counted go, and only while they are still due.
+        let (kept, used, late) = (lease("kept"), lease("used"), lease("late"));
+        store.advance(3 * 3600);
+        lease("late");
+        let preview = run(3600, None);
+        assert_eq!(preview.folders, 2, "{preview:?}");
+        store.advance(3 * 3600);
+        lease("used");
+        let done = run(3600, Some(preview.targets.clone()));
+        assert_eq!(done.folders, 1, "{done:?}");
+        assert!(!kept.exists() && used.exists() && late.exists());
+        assert!(
+            done.done(preview.targets.len())
+                .starts_with("Deleted 1 of 2 folders")
+        );
     }
 
     #[test]

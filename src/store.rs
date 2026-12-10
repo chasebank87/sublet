@@ -219,7 +219,20 @@ pub struct Deleted {
     /// as `Scan::own` counts it.
     pub freed: u64,
     pub reason: Reason,
+    /// The folder found due.
+    pub folder: Folder,
 }
+
+impl Deleted {
+    /// Names this folder for `Store::only`.
+    pub fn target(&self) -> Target {
+        (self.lease.id.clone(), self.lease.left, self.folder)
+    }
+}
+
+/// A folder that a reap may delete: its lease ID, whether its lease left it,
+/// and the folder itself.
+pub type Target = (String, bool, Folder);
 
 /// Identifies one folder, so that a later folder at the same path is not
 /// mistaken for it. `None` when the folder is missing.
@@ -343,6 +356,8 @@ pub struct Store {
     root: PathBuf,
     /// The most a folder may stay unused, below each lease's own lifespan.
     idle_cap: Option<u64>,
+    /// The only folders that a reap may delete, if limited.
+    only: Option<HashSet<Target>>,
     /// Moves the clock forward in tests, because change times cannot be set.
     #[cfg(test)]
     skew: std::sync::atomic::AtomicU64,
@@ -453,6 +468,7 @@ impl Store {
         let store = Self {
             root,
             idle_cap: None,
+            only: None,
             #[cfg(test)]
             skew: 0.into(),
             #[cfg(test)]
@@ -478,6 +494,7 @@ impl Store {
         Self {
             root: self.root.clone(),
             idle_cap: Some(idle),
+            only: self.only.clone(),
             #[cfg(test)]
             skew: self.skew.load(Ordering::Relaxed).into(),
             #[cfg(test)]
@@ -485,6 +502,21 @@ impl Store {
             #[cfg(test)]
             free: self.free.load(Ordering::Relaxed).into(),
         }
+    }
+
+    /// Limits `reap` to these folders, such as those a dry run found. Each
+    /// is still checked, and stays unless it is still due.
+    pub fn only(mut self, folders: HashSet<Target>) -> Self {
+        self.only = Some(folders);
+        self
+    }
+
+    /// Whether `only` lets a reap consider the lease.
+    fn may_reap(&self, lease: &Lease) -> bool {
+        self.only.as_ref().is_none_or(|only| {
+            only.iter()
+                .any(|(id, left, _)| *id == lease.id && *left == lease.left)
+        })
     }
 
     /// Moves the clock forward by `seconds`.
@@ -1152,8 +1184,10 @@ impl Store {
             None => picked.skipped,
             Some(_) => Vec::new(),
         };
-        // Only cleanup measures folders. A new folder has no size yet.
-        let size = (is_here || has_files)
+        // Only cleanup measures folders. A new folder has no size yet. A size
+        // is saved by lease ID, so a folder taken back from another place
+        // would get the size of the folder the lease just left.
+        let size = is_here
             .then(|| usage::lease(&self.root, &lease.id, self.now()))
             .flatten();
         Ok(Leased {
@@ -1624,7 +1658,7 @@ impl Store {
         leases.extend(self.list_left()?.0);
         let mut quiet: Vec<(Lease, u64)> = leases
             .into_iter()
-            .filter(|lease| lease.space.is_none() && !gone.has(lease))
+            .filter(|lease| lease.space.is_none() && !gone.has(lease) && self.may_reap(lease))
             .filter(|lease| matches!(self.folder(lease), Ok(Some(_))))
             .filter_map(|lease| {
                 let last_used = lease.last_used(&self.scan(&lease, now).ok()?, now);
@@ -1715,7 +1749,7 @@ impl Store {
         for (name, error) in bad.into_iter().filter(|_| !on_spaces) {
             report(kept(name, &error));
         }
-        leases.retain(|lease| lease.space.is_some() == on_spaces);
+        leases.retain(|lease| lease.space.is_some() == on_spaces && self.may_reap(lease));
         let local = (!on_spaces).then_some(None);
         for space in local.into_iter().chain(ready.iter().map(Some)) {
             match self.unrecorded(space) {
@@ -2154,7 +2188,9 @@ impl Store {
                 }));
             }
         };
-        if found.folder != first.folder {
+        let target = (id.clone(), lease.left, found.folder);
+        let allowed = self.only.as_ref().is_none_or(|only| only.contains(&target));
+        if found.folder != first.folder || !allowed {
             return Ok(None);
         }
         let path = self.path(&lease)?;
@@ -2164,6 +2200,7 @@ impl Store {
             bytes: found.bytes,
             freed: found.own,
             reason: found.reason,
+            folder: found.folder,
         };
         if dry_run {
             return Ok(Some(match found.folder {
@@ -4189,6 +4226,36 @@ mod tests {
         assert!(old.path.exists() && !new.path.exists());
         assert_eq!(f.store.list().unwrap().0.len(), 1);
         assert_eq!(fs::read_dir(f.store.left()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_folder_taken_back_has_no_size_from_the_one_it_left() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let cwd = f.base.join("one");
+        let lease = || {
+            f.store
+                .lease_as(&cwd, None, None, None, None, None)
+                .unwrap()
+        };
+        let old = lease();
+        fs::write(old.path.join("f"), "x").unwrap();
+        unplug(&a);
+        let new = lease();
+        assert_eq!(new.size, None);
+        // Cleanup measured the internal folder, which has the same lease ID.
+        usage::record(
+            f.store.root(),
+            usage::mark(f.store.root()),
+            &[],
+            &[(new.lease.id.clone(), 42)],
+            f.store.now(),
+        );
+        assert_eq!(lease().size, Some(42));
+        plug(&a);
+        let back = lease();
+        assert!(back.taken_back && back.path == old.path);
+        assert_eq!(back.size, None);
     }
 
     #[test]

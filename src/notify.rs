@@ -540,6 +540,7 @@ mod tests {
             bytes: 1_000,
             freed: 1_000,
             reason: Reason::Idle,
+            folder: None,
         };
         let many = vec![one.clone(); 7];
         assert_eq!(message(&many[..1], false), "Deleted 1 folder, 1.0 KB.");
