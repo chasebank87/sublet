@@ -2,24 +2,51 @@
 
 Worktrees are only for the codebase. Put anything else you create that could be
 forgotten and take up space in a folder leased from `sublet`: build output, test
-data, scratch databases, datasets, caches and temporary files.
+data, scratch databases, datasets, caches, temporary files, throwaway clones and
+extra checkouts. Never use the session scratchpad, `/tmp` or a scratch folder of
+your own for these.
 
 ```sh
-dir=$(sublet lease --name build --idle 2d) && CARGO_TARGET_DIR="$dir" cargo test
+dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" cargo test
 ```
 
 - Run `sublet lease` before each use, including later reads. It prints the same
   path for the same worktree and name, unless its disk is full or away, and
   restarts the idle clock. Join it with `&&` so nothing runs if it fails.
-- Use one `--name` per purpose, such as `build`, `test-db` or `fixtures`.
+- If `sublet lease` fails or says the folder is on the internal disk, stop and
+  tell the user what it printed.
+- Use one `--name` per purpose, such as `cargo`, `test-db` or `fixtures`. Use one
+  `cargo` lease per worktree for every cargo command.
 - `--idle` takes 15m to 365d, in `m`, `h`, `d`, `w` or `mo`. Choose more than the
-  longest gap you expect between uses. Sublet deletes the folder after that.
+  longest gap you expect between uses. Sublet deletes the folder after that. Use
+  `1d` for build output and test temp files, which are cheap to rebuild and grow
+  fast. Use longer only for small data you reuse, such as a venv or downloaded
+  browsers.
 - On a feature branch, add `--until merge` to delete the folder an hour after the
   branch's GitHub pull request merges and the folder is no longer used. The idle
   lifespan still applies, and is 30d unless you give `--idle`.
-- Never keep the only copy of anything needed in a leased folder.
+- Cargo never deletes old build files. If `sublet lease` says a folder is near or
+  over its max, delete old files in it, such as with
+  `cargo clean --target-dir "$dir"`. Cleanup deletes the whole folder once it is
+  over its max and unused for 15 minutes.
+- Run every test suite with `TMPDIR` in a lease, because test suites leave temp
+  folders behind:
+
+  ```sh
+  dir=$(sublet lease --name tmp --idle 1d) && TMPDIR="$dir" npm test
+  ```
+
+- Tests must not start the user's Google Chrome. Use the browser the test tool
+  installs, with `PLAYWRIGHT_BROWSERS_PATH` in a lease, and stop every browser
+  you start.
+- Do not create Docker volumes or Colima or other VM disks. Sublet cannot clean
+  them. Use what the project already has, and remove what you created.
+- Write logs inside the leased folder, never next to it.
+- Never keep the only copy of anything needed in a leased folder. Push work from
+  an extra checkout before its lease can end, and run `git worktree prune` after
+  it does.
 - A container can hide its use of a folder, so lease again while it runs.
-- When you finish for good, run `sublet release --name build` in the same project.
+- When you finish for good, run `sublet release --name cargo` in the same project.
 
 Set the folder with the tool's own option or variable:
 
@@ -28,16 +55,19 @@ Set the folder with the tool's own option or variable:
 | Cargo | `CARGO_TARGET_DIR="$dir"` |
 | Go | `go build -o "$dir/app"` |
 | SwiftPM | `SWIFTPM_BUILD_DIR="$dir"` |
+| Xcode | `xcodebuild -derivedDataPath "$dir"` |
 | Zig | `ZIG_LOCAL_CACHE_DIR="$dir/cache" zig build --prefix "$dir/out"` |
 | SQLite | `sqlite3 "$dir/test.db"` |
 | Temporary files | `TMPDIR="$dir"` |
+| Playwright | `PLAYWRIGHT_BROWSERS_PATH="$dir"` |
+| Extra checkout | `git worktree add --detach "$dir/wt"` |
 
 If a tool can only write inside the worktree, link that path to a subfolder with
 the same name. Use a different `--name` for each package. This stops if something
 else is already at the path:
 
 ```sh
-dir=$(sublet lease --name web --idle 2d) && mkdir -p "$dir/dist" &&
+dir=$(sublet lease --name web --idle 1d) && mkdir -p "$dir/dist" &&
   link="/$(git rev-parse --show-prefix | sed 's/[][\\*?]/\\&/g')dist" &&
   exclude=$(git rev-parse --git-path info/exclude) && mkdir -p "$(dirname "$exclude")" &&
   { grep -qxF "$link" "$exclude" 2>/dev/null || printf '\n%s\n' "$link" >> "$exclude"; } &&

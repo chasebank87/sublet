@@ -480,7 +480,7 @@ fn list(store: &Store) -> Result<()> {
     let away = std::sync::Mutex::new(away);
     let mut out = io::stdout().lock();
     if leases.is_empty() {
-        writeln!(out, "No leases. Create one with `sublet lease --idle 2d`.")?;
+        writeln!(out, "No leases. Create one with `sublet lease --idle 1d`.")?;
     }
     let measure = |lease: &Lease| {
         let reason = away.lock().unwrap().get(&lease.space).cloned();

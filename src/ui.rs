@@ -898,7 +898,7 @@ impl App {
             lines.push(Line::raw(format!("  {}", brand::TAGLINE)));
             lines.push(Line::raw(""));
             lines.push(Line::raw("  No leases yet. Create one with:"));
-            lines.push(Line::raw("  sublet lease --idle 2d"));
+            lines.push(Line::raw("  sublet lease --idle 1d"));
         } else {
             lines.push(Line::raw("  Loading"));
         }
@@ -1466,7 +1466,7 @@ mod tests {
         app.dialog = None;
         app.update(Update::Leases(vec![], 0));
         let (text, _) = draw(&mut app, 80, 20);
-        assert!(text.is_ascii() && text.contains("sublet lease --idle 2d"));
+        assert!(text.is_ascii() && text.contains("sublet lease --idle 1d"));
     }
 
     #[test]

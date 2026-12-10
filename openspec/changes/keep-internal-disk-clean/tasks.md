@@ -8,5 +8,5 @@
 - [x] 1.8 Enforce the floor and limit of `local` when leasing
 - [x] 1.9 `--max` and oversize cleanup, shown in `list`, `top` and `--explain`
 - [x] 1.10 Pressure cleanup on the internal disk
-- [ ] 1.11 Rule
+- [x] 1.11 Rule
 - [ ] 1.12 README
