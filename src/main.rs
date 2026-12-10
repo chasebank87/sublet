@@ -607,6 +607,7 @@ fn preview(store: &Store, explain: bool) -> Result<()> {
             Outcome::Fresh { what, reason } if explain => format!("would keep {what}: {reason}"),
             Outcome::Unchecked(reason) => format!("could not check for merges: {reason}"),
             Outcome::Unavailable(reason) => reason,
+            Outcome::LowSpace(reason) => reason,
             Outcome::Fresh { .. }
             | Outcome::Deleted(_)
             | Outcome::Emptied { .. }
@@ -629,6 +630,7 @@ fn reap(store: &Store) -> Result<()> {
     let mut unavailable = Vec::new();
     let mut kept = Vec::new();
     let mut gone = Vec::new();
+    let mut low_space = None;
     // Spaces already away at the last run, which are not logged again.
     let away_before = if scheduled {
         service::last_unavailable(store.root())
@@ -680,6 +682,11 @@ fn reap(store: &Store) -> Result<()> {
                 format!("skipped folders: {reason}")
             }
             Outcome::Emptied { path } => format!("emptied {} from the trash", path.display()),
+            Outcome::LowSpace(reason) => {
+                let line = format!("low on space: {reason}");
+                low_space = Some(reason);
+                line
+            }
             Outcome::Fresh { .. } | Outcome::WouldDelete(_) | Outcome::WouldForget { .. } => return,
         };
         log(&format!("{} {line}", clock::format(scan::now())));
@@ -694,6 +701,7 @@ fn reap(store: &Store) -> Result<()> {
             unchecked,
             unavailable,
             kept,
+            low_space,
         };
         service::record_run(store.root(), run);
     }

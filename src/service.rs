@@ -159,6 +159,9 @@ struct LastRun {
     /// Folders kept because they could not be checked, with the reason.
     #[serde(default)]
     kept: Vec<String>,
+    /// Why the internal disk stayed low on space.
+    #[serde(default)]
+    low_space: Option<String>,
 }
 
 pub struct Run {
@@ -167,6 +170,7 @@ pub struct Run {
     pub unchecked: Option<String>,
     pub unavailable: Vec<String>,
     pub kept: Vec<String>,
+    pub low_space: Option<String>,
 }
 
 pub fn record_run(store_root: &Path, run: Run) {
@@ -177,6 +181,7 @@ pub fn record_run(store_root: &Path, run: Run) {
         unchecked: run.unchecked,
         unavailable: run.unavailable,
         kept: run.kept,
+        low_space: run.low_space,
     };
     let saved = serde_json::to_vec(&run)
         .map_err(Into::into)
@@ -286,6 +291,12 @@ pub fn status() -> Result<()> {
         for why in run.kept {
             say!("It kept {}", text::clean(&why, unicode));
         }
+        if let Some(why) = run.low_space {
+            say!(
+                "The internal disk was low on space: {}",
+                text::clean(&why, unicode)
+            );
+        }
     } else if loaded {
         say!("No finished run is recorded yet.");
     }
@@ -379,12 +390,17 @@ mod tests {
             unchecked: Some("why".into()),
             unavailable: vec!["away".into()],
             kept: vec!["/leases/x: it has no lease record".into()],
+            low_space: Some("the internal disk has 1 GB free".into()),
         };
         record_run(dir.path(), run);
         let text = fs::read(dir.path().join(LAST_RUN)).unwrap();
         let run: LastRun = serde_json::from_slice(&text).unwrap();
         assert!(run.ok && run.deleted == 2 && run.unchecked.as_deref() == Some("why"));
         assert_eq!(run.kept, ["/leases/x: it has no lease record"]);
+        assert_eq!(
+            run.low_space.as_deref(),
+            Some("the internal disk has 1 GB free")
+        );
         assert_eq!(last_unavailable(dir.path()), ["away"]);
     }
 }
