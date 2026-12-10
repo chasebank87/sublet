@@ -145,12 +145,21 @@ enum SpaceCommand {
         /// Its place in the order, where 1 is tried first [default: after the others]
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         priority: Option<u16>,
+        /// The most one lease may use before cleanup deletes it, such as 100gb
+        #[arg(long, value_parser = space::parse_size)]
+        max: Option<u64>,
     },
     /// Show the spaces in the order they are tried
     List,
     /// Change a space
-    #[command(group(clap::ArgGroup::new("what").required(true).multiple(true).args(["limit", "priority"])))]
+    #[command(group(
+        clap::ArgGroup::new("what")
+            .required(true)
+            .multiple(true)
+            .args(["limit", "priority", "max", "min_free"])
+    ))]
     Set {
+        /// The space, or `local` for the sublet folder
         name: String,
         /// The new limit, or `none`
         #[arg(long, value_parser = space::parse_limit)]
@@ -158,6 +167,12 @@ enum SpaceCommand {
         /// Its new place in the order
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         priority: Option<u16>,
+        /// The most one lease may use before cleanup deletes it, or `none`
+        #[arg(long, value_parser = space::parse_limit)]
+        max: Option<space::Limit>,
+        /// Free space to keep on the internal disk, or `none`. Only for local
+        #[arg(long, value_parser = space::parse_limit)]
+        min_free: Option<space::Limit>,
     },
     /// Give a space a new name
     Rename { name: String, new_name: String },
@@ -351,6 +366,7 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
             name,
             limit,
             priority,
+            max,
         } => {
             let add = || space::add(store, &path, name.clone(), limit, priority.map(usize::from));
             let space = match add() {
@@ -370,6 +386,13 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
                 }
                 result => result?,
             };
+            if let Some(max) = max {
+                let change = space::Change {
+                    max: Some(space::Limit(Some(max))),
+                    ..Default::default()
+                };
+                space::set(store, &space.name, change)?;
+            }
             let path = text::clean(&space.path.display().to_string(), unicode);
             say!("Added {} at {path}.", space.name);
             say!("`sublet space list` shows the order in which spaces are tried.");
@@ -381,8 +404,16 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
             name,
             limit,
             priority,
+            max,
+            min_free,
         } => {
-            space::set(store, &name, limit, priority.map(usize::from))?;
+            let change = space::Change {
+                limit,
+                priority: priority.map(usize::from),
+                max,
+                min_free,
+            };
+            space::set(store, &name, change)?;
             space::list(store)
         }
         SpaceCommand::Rename { name, new_name } => {

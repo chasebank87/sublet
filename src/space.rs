@@ -30,6 +30,14 @@ pub const LIMIT: Duration = Duration::from_secs(10);
 #[cfg_attr(test, expect(dead_code))]
 pub const RESERVE: u64 = 1_000_000_000;
 pub const LOCAL: &str = "local";
+/// The default limit of the sublet folder while any space exists.
+pub const LOCAL_LIMIT: u64 = 100_000_000_000;
+/// The default max of a lease in the sublet folder.
+pub const LOCAL_MAX: u64 = 50_000_000_000;
+/// The default floor is this share of the internal disk, in percent...
+const FLOOR_PERCENT: u64 = 10;
+/// ...and at most this much.
+pub const FLOOR_MOST: u64 = 100_000_000_000;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +49,74 @@ pub struct Space {
     /// The most bytes its folders should use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
+    /// The most one lease on it may use. None by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
+}
+
+/// Settings for the sublet folder. A missing field means the default, and
+/// `null` means none.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Local {
+    /// The most bytes its folders should use.
+    #[serde(
+        default,
+        deserialize_with = "explicit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub limit: Option<Option<u64>>,
+    /// The free space to keep on the internal disk.
+    #[serde(
+        default,
+        deserialize_with = "explicit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_free: Option<Option<u64>>,
+    /// The most one lease may use.
+    #[serde(
+        default,
+        deserialize_with = "explicit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max: Option<Option<u64>>,
+}
+
+/// Keeps `null` apart from a missing field.
+fn explicit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<u64>>, D::Error> {
+    Option::<u64>::deserialize(d).map(Some)
+}
+
+impl Local {
+    /// With a space, the sublet folder is only a fallback.
+    pub fn limit(&self, has_spaces: bool) -> Option<u64> {
+        match self.limit {
+            Some(limit) => limit,
+            None => has_spaces.then_some(LOCAL_LIMIT),
+        }
+    }
+
+    /// The floor for a disk of this size. None is 0.
+    pub fn min_free(&self, disk_size: u64) -> u64 {
+        match self.min_free {
+            Some(floor) => floor.unwrap_or(0),
+            None => (disk_size / 100 * FLOOR_PERCENT).min(FLOOR_MOST),
+        }
+    }
+
+    pub fn max(&self) -> Option<u64> {
+        self.max.unwrap_or(Some(LOCAL_MAX))
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn is_valid(&self) -> bool {
+        [self.limit, self.min_free, self.max]
+            .iter()
+            .all(|value| *value != Some(Some(0)))
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -49,6 +125,8 @@ struct Config {
     version: u32,
     /// The most preferred first. The sublet folder itself comes last.
     spaces: Vec<Space>,
+    #[serde(default, skip_serializing_if = "Local::is_default")]
+    local: Local,
 }
 
 impl Space {
@@ -134,6 +212,7 @@ impl Space {
             && self.id.bytes().all(|b| b.is_ascii_hexdigit())
             && is_name(&self.name)
             && self.path.is_absolute()
+            && self.max != Some(0)
     }
 }
 
@@ -144,6 +223,15 @@ pub fn free(path: &Path) -> Result<u64> {
         // `statvfs` cannot count the blocks of a large disk.
         let stat = rustix::fs::statfs(&path)?;
         Ok(stat.f_bavail.saturating_mul(stat.f_bsize.into()))
+    })
+}
+
+/// The size of the disk that has `path`.
+pub fn disk_size(path: &Path) -> Result<u64> {
+    let path = path.to_path_buf();
+    run::limited(LIMIT, move || {
+        let stat = rustix::fs::statfs(&path)?;
+        Ok(stat.f_blocks.saturating_mul(stat.f_bsize.into()))
     })
 }
 
@@ -158,8 +246,23 @@ fn is_name(name: &str) -> bool {
 /// The spaces, most preferred first. A file that cannot be trusted is an error,
 /// because folders could be in a space that it should list.
 pub fn load(root: &Path) -> Result<Vec<Space>> {
+    read(root).map(|config| config.spaces)
+}
+
+/// The settings for the sublet folder.
+pub fn load_local(root: &Path) -> Result<Local> {
+    read(root).map(|config| config.local)
+}
+
+fn read(root: &Path) -> Result<Config> {
     let text = match fs::read(root.join(CONFIG)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(Config {
+                version: VERSION,
+                spaces: Vec::new(),
+                local: Local::default(),
+            });
+        }
         result => result.with_context(|| format!("read {CONFIG}"))?,
     };
     let config: Config =
@@ -173,21 +276,18 @@ pub fn load(root: &Path) -> Result<Vec<Space>> {
         config.version == VERSION
             && config.spaces.iter().all(Space::is_valid)
             && unique(|space| &space.id)
-            && unique(|space| &space.name),
+            && unique(|space| &space.name)
+            && config.local.is_valid(),
         "{CONFIG} is not valid"
     );
-    Ok(config.spaces)
+    Ok(config)
 }
 
-/// Replaces the list. The caller holds the store's lock.
-pub fn save(root: &Path, spaces: Vec<Space>) -> Result<()> {
-    let config = Config {
-        version: VERSION,
-        spaces,
-    };
+/// Replaces the file. The caller holds the store's lock.
+fn save(root: &Path, config: &Config) -> Result<()> {
     write_atomic(
         &root.join(CONFIG),
-        &serde_json::to_vec_pretty(&config)?,
+        &serde_json::to_vec_pretty(config)?,
         0o600,
     )
 }
@@ -265,7 +365,8 @@ pub fn add(
         String::from_utf8_lossy(&kind)
     );
     let _lock = store.lock()?;
-    let mut spaces = load(store.root())?;
+    let mut config = read(store.root())?;
+    let spaces = &mut config.spaces;
     ensure!(
         spaces.iter().all(|space| space.name != name),
         "there is already a space named {name}"
@@ -307,11 +408,12 @@ pub fn add(
         name,
         path,
         limit,
+        max: None,
     };
     prepare(&space)?;
     let place = position.map_or(spaces.len(), |p| p.saturating_sub(1).min(spaces.len()));
     spaces.insert(place, space.clone());
-    save(store.root(), spaces)?;
+    save(store.root(), &config)?;
     Ok(space)
 }
 
@@ -414,19 +516,52 @@ fn default_name(path: &Path) -> String {
     name.trim_matches('-').into()
 }
 
-/// Changes a space's limit or position.
-pub fn set(store: &Store, name: &str, limit: Option<Limit>, position: Option<usize>) -> Result<()> {
+/// What `set` changes. Fields left out stay as they are.
+#[derive(Default)]
+pub struct Change {
+    pub limit: Option<Limit>,
+    /// A 1-based position.
+    pub priority: Option<usize>,
+    pub max: Option<Limit>,
+    pub min_free: Option<Limit>,
+}
+
+/// Changes a space, or the settings of `local`.
+pub fn set(store: &Store, name: &str, change: Change) -> Result<()> {
     let _lock = store.lock()?;
-    let mut spaces = load(store.root())?;
-    let index = index(&spaces, name)?;
-    if let Some(Limit(limit)) = limit {
+    let mut config = read(store.root())?;
+    if name == LOCAL {
+        if change.priority.is_some() {
+            bail!("local always comes last");
+        }
+        let local = &mut config.local;
+        for (field, value) in [
+            (&mut local.limit, change.limit),
+            (&mut local.min_free, change.min_free),
+            (&mut local.max, change.max),
+        ] {
+            if let Some(Limit(value)) = value {
+                *field = Some(value);
+            }
+        }
+        return save(store.root(), &config);
+    }
+    if change.min_free.is_some() {
+        bail!("--min-free applies only to local; other spaces keep 1 GB free");
+    }
+    let spaces = &mut config.spaces;
+    let index = index(spaces, name)?;
+    if let Some(Limit(limit)) = change.limit {
         spaces[index].limit = limit;
     }
-    if let Some(position) = position {
+    if let Some(Limit(max)) = change.max {
+        spaces[index].max = max;
+    }
+    if let Some(position) = change.priority {
         let space = spaces.remove(index);
         spaces.insert(position.saturating_sub(1).min(spaces.len()), space);
     }
-    save(store.root(), spaces)
+    save(store.root(), &config)
 }
 
 /// Gives a space a new name. Leases refer to spaces by ID, so they stay on it.
@@ -436,8 +571,9 @@ pub fn rename(store: &Store, name: &str, new: &str) -> Result<()> {
         "a name must have 1 to 32 lowercase letters, digits or -, and not be {LOCAL}"
     );
     let _lock = store.lock()?;
-    let mut spaces = load(store.root())?;
-    let index = index(&spaces, name)?;
+    let mut config = read(store.root())?;
+    let spaces = &mut config.spaces;
+    let index = index(spaces, name)?;
     if name == new {
         return Ok(());
     }
@@ -446,7 +582,7 @@ pub fn rename(store: &Store, name: &str, new: &str) -> Result<()> {
         "there is already a space named {new}"
     );
     spaces[index].name = new.into();
-    save(store.root(), spaces)
+    save(store.root(), &config)
 }
 
 fn index(spaces: &[Space], name: &str) -> Result<usize> {
@@ -460,8 +596,8 @@ fn index(spaces: &[Space], name: &str) -> Result<usize> {
 /// are still on it, and leaves those folders where they are.
 pub fn remove(store: &Store, name: &str, forget: bool) -> Result<usize> {
     let _lock = store.lock()?;
-    let mut spaces = load(store.root())?;
-    let space = spaces.remove(index(&spaces, name)?);
+    let mut config = read(store.root())?;
+    let space = config.spaces.remove(index(&config.spaces, name)?);
     if !forget {
         space
             .check()
@@ -480,7 +616,7 @@ pub fn remove(store: &Store, name: &str, forget: bool) -> Result<usize> {
     }
     let count = store.forget_space(&space.id, forget)?;
     // The records go first, because they need the space's path.
-    save(store.root(), spaces)?;
+    save(store.root(), &config)?;
     if space.check().is_ok() {
         let _ = fs::remove_file(space.path.join(MARKER));
     }
@@ -488,7 +624,7 @@ pub fn remove(store: &Store, name: &str, forget: bool) -> Result<usize> {
 }
 
 pub fn list(store: &Store) -> Result<()> {
-    let spaces = load(store.root())?;
+    let Config { spaces, local, .. } = read(store.root())?;
     let unicode = text::unicode();
     let now = scan::now();
     let blocks = crate::blocked::load(store, now);
@@ -534,6 +670,9 @@ pub fn list(store: &Store) -> Result<()> {
             Some(limit) => say!("  limit  {}", text::bytes(limit)),
             None => say!("  limit  none"),
         }
+        if let Some(max) = space.max {
+            say!("  max    {} per lease", text::bytes(max));
+        }
     }
     say!("{}. {LOCAL}", spaces.len() + 1);
     say!(
@@ -542,6 +681,30 @@ pub fn list(store: &Store) -> Result<()> {
     );
     if let Ok(free) = free(store.root()) {
         say!("  free   {}", text::bytes(free));
+    }
+    let size = |value: Option<u64>| value.map_or_else(|| "none".into(), text::bytes);
+    let limit = size(local.limit(!spaces.is_empty()));
+    match (local.limit, spaces.is_empty()) {
+        (Some(_), _) => say!("  limit  {limit}"),
+        (None, false) => say!("  limit  {limit} (default while other spaces exist)"),
+        (None, true) => say!("  limit  {limit} (default)"),
+    }
+    match local.min_free {
+        Some(None) => say!("  floor  none"),
+        Some(Some(floor)) => say!("  floor  {} free", text::bytes(floor)),
+        None => {
+            if let Ok(disk) = disk_size(store.root()) {
+                say!(
+                    "  floor  {} free (default)",
+                    text::bytes(local.min_free(disk))
+                );
+            }
+        }
+    }
+    match (local.max, local.max()) {
+        (_, None) => say!("  max    none"),
+        (Some(_), Some(max)) => say!("  max    {} per lease", text::bytes(max)),
+        (None, Some(max)) => say!("  max    {} per lease (default)", text::bytes(max)),
     }
     Ok(())
 }
@@ -601,6 +764,109 @@ mod tests {
             fs::write(dir.path().join(CONFIG), &bad).unwrap();
             assert!(load(dir.path()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn local_settings_are_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = r#"{"version":1,"spaces":[{"id":"0123456789abcdef","name":"a","path":"/a"}]}"#;
+        fs::write(dir.path().join(CONFIG), good).unwrap();
+        assert_eq!(load(dir.path()).unwrap().len(), 1);
+        assert_eq!(load_local(dir.path()).unwrap(), Local::default());
+        let set = good.replace("}]}", r#"}],"local":{"limit":null,"min_free":5000000}}"#);
+        fs::write(dir.path().join(CONFIG), &set).unwrap();
+        assert_eq!(load(dir.path()).unwrap().len(), 1);
+        let local = load_local(dir.path()).unwrap();
+        assert_eq!(local.limit, Some(None));
+        assert_eq!(local.min_free, Some(Some(5_000_000)));
+        assert_eq!(local.max, None);
+        for bad in [
+            set.replace("\"limit\"", "\"other\""),
+            set.replace("null", "0"),
+            good.replace("\"/a\"", "\"/a\",\"max\":0"),
+        ] {
+            fs::write(dir.path().join(CONFIG), &bad).unwrap();
+            assert!(load(dir.path()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_defaults() {
+        let local = Local::default();
+        assert_eq!(local.min_free(4_000_000_000_000), 100_000_000_000);
+        assert_eq!(local.min_free(512_000_000_000), 51_200_000_000);
+        assert_eq!(local.limit(true), Some(LOCAL_LIMIT));
+        assert_eq!(local.limit(false), None);
+        assert_eq!(local.max(), Some(LOCAL_MAX));
+        let off = Local {
+            limit: Some(None),
+            min_free: Some(None),
+            max: Some(None),
+        };
+        assert_eq!(off.limit(true), None);
+        assert_eq!(off.min_free(4_000_000_000_000), 0);
+        assert_eq!(off.max(), None);
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            version: VERSION,
+            spaces: Vec::new(),
+            local,
+        };
+        save(dir.path(), &config).unwrap();
+        let text = fs::read_to_string(dir.path().join(CONFIG)).unwrap();
+        assert!(!text.contains("local"), "{text}");
+    }
+
+    #[test]
+    fn local_settings_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let store = Store::at(&base.join("home")).unwrap();
+        let first = Change {
+            priority: Some(1),
+            ..Default::default()
+        };
+        let error = set(&store, LOCAL, first).unwrap_err();
+        assert_eq!(error.to_string(), "local always comes last");
+        let change = Change {
+            limit: Some(Limit(None)),
+            min_free: Some(Limit(Some(5_000_000))),
+            max: Some(Limit(Some(7_000_000))),
+            ..Default::default()
+        };
+        set(&store, LOCAL, change).unwrap();
+        let local = Local {
+            limit: Some(None),
+            min_free: Some(Some(5_000_000)),
+            max: Some(Some(7_000_000)),
+        };
+        assert_eq!(load_local(store.root()).unwrap(), local);
+        let text = fs::read_to_string(store.root().join(CONFIG)).unwrap();
+        assert!(text.contains("\"limit\": null"), "{text}");
+
+        add(&store, &base.join("a"), Some("a".into()), None, None).unwrap();
+        add(&store, &base.join("b"), Some("b".into()), None, None).unwrap();
+        let floor = Change {
+            min_free: Some(Limit(Some(1_000_000))),
+            ..Default::default()
+        };
+        assert!(set(&store, "a", floor).is_err());
+        let max = Change {
+            max: Some(Limit(Some(9_000_000))),
+            ..Default::default()
+        };
+        set(&store, "a", max).unwrap();
+        assert_eq!(load(store.root()).unwrap()[0].max, Some(9_000_000));
+        rename(&store, "b", "c").unwrap();
+        remove(&store, "c", false).unwrap();
+        assert_eq!(load_local(store.root()).unwrap(), local);
+        let none = Change {
+            max: Some(Limit(None)),
+            ..Default::default()
+        };
+        set(&store, "a", none).unwrap();
+        assert_eq!(load(store.root()).unwrap()[0].max, None);
+        assert_eq!(load_local(store.root()).unwrap(), local);
     }
 
     #[test]
@@ -672,7 +938,12 @@ mod tests {
         assert!(add(&base.join("a"), "b").is_err());
         assert!(add(&base.join("a/sub"), "b").is_err());
         add(&base.join("b"), "b").unwrap();
-        set(&store, "b", Some(Limit(Some(5))), Some(1)).unwrap();
+        let change = Change {
+            limit: Some(Limit(Some(5))),
+            priority: Some(1),
+            ..Default::default()
+        };
+        set(&store, "b", change).unwrap();
         let spaces = load(store.root()).unwrap();
         assert_eq!((&*spaces[0].name, spaces[0].limit), ("b", Some(5)));
         fs::create_dir(space.leases().join("unknown")).unwrap();

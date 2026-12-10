@@ -3202,7 +3202,11 @@ mod tests {
         unplug(&b);
         assert_eq!(lease("third").parent().unwrap(), f.store.leases());
         plug(&b);
-        space::set(&f.store, "b", None, Some(1)).unwrap();
+        let to_front = space::Change {
+            priority: Some(1),
+            ..Default::default()
+        };
+        space::set(&f.store, "b", to_front).unwrap();
         assert_eq!(lease("fourth").parent().unwrap(), b.leases());
         assert_eq!(lease("third").parent().unwrap(), f.store.leases());
         // Inside a space is inside a lease.
@@ -3754,7 +3758,11 @@ mod tests {
             .unwrap()
             .0;
         space(&f, "b", None);
-        space::set(&f.store, "b", None, Some(1)).unwrap();
+        let to_front = space::Change {
+            priority: Some(1),
+            ..Default::default()
+        };
+        space::set(&f.store, "b", to_front).unwrap();
         merge_lease(&f);
         let (last, last_path) = f.lease("two");
         for lease in [&first, &more, &last] {
