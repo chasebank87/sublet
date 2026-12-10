@@ -3,8 +3,8 @@
 use crate::run;
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::HashMap, fs::File, os::unix::fs::MetadataExt, path::Path, process::Command,
-    time::Duration,
+    collections::HashMap, ffi::OsStr, fs::File, os::unix::fs::MetadataExt, path::Path,
+    process::Command, time::Duration,
 };
 
 /// Lease IDs in use, with one process for each.
@@ -90,8 +90,12 @@ fn parse(text: &str, prefix: &str, own: &Own) -> InUse {
             (program, &own.program),
             (Some(p), Some((d, i))) if p.device == d && p.inode == i
         );
-        // An upgrade changes the file that other checks would compare.
-        let is_sublet = same_program || pid == own.pid;
+        // An upgrade changes the file that other checks would compare. Another
+        // version of sublet, such as a dashboard started before an upgrade,
+        // measures too.
+        let named_sublet = command == "sublet"
+            && program.is_some_and(|p| Path::new(p.name).file_name() == Some(OsStr::new("sublet")));
+        let is_sublet = same_program || pid == own.pid || named_sublet;
         for entry in entries.drain(..) {
             // Sublet opens folders to measure them, which is not use.
             let measuring = is_sublet
@@ -162,27 +166,47 @@ mod tests {
             pid: "9".into(),
             program: Some(("0x1".into(), "7".into())),
         };
-        let process = |own: &Own, program: &str, entry: &str| {
+        let process = |own: &Own, command: &str, path: &str, inode: &str, entry: &str| {
             let text = format!(
-                "p1\ncsublet\nfcwd\na \ntDIR\nD0x1\ni2\nn/\nftxt\na \ntREG\nD0x1\ni{program}\nn/bin/sublet\nftxt\na \ntREG\nD0x1\ni8\nn/usr/lib/dyld\n{entry}\nD0x1\ni9\nn/r/leases/a/b\n"
+                "p1\nc{command}\nfcwd\na \ntDIR\nD0x1\ni2\nn/\nftxt\na \ntREG\nD0x1\ni{inode}\nn{path}\nftxt\na \ntREG\nD0x1\ni8\nn/usr/lib/dyld\n{entry}\nD0x1\ni9\nn/r/leases/a/b\n"
             );
             parse(&text, "/r/leases/", own).contains_key("a")
         };
-        assert!(!process(&own, "7", "f5\nar\ntDIR"));
+        let (node, node_path) = ("node", "/usr/local/bin/node");
+        let (sublet, sublet_path) = ("sublet", "/bin/sublet");
+        assert!(!process(&own, sublet, sublet_path, "7", "f5\nar\ntDIR"));
+        assert!(!process(&own, node, node_path, "7", "f5\nar\ntDIR"));
         // Another program, a writer, a file, or a working directory is use.
-        for (program, entry) in [
-            ("6", "f5\nar\ntDIR"),
-            ("8", "f5\nar\ntDIR"),
-            ("7", "f5\nau\ntDIR"),
-            ("7", "f5\nar\ntREG"),
-            ("7", "fcwd\na \ntDIR"),
-            ("7", "ftxt\na \ntREG"),
+        for (command, path, inode, entry) in [
+            (node, node_path, "6", "f5\nar\ntDIR"),
+            (node, node_path, "8", "f5\nar\ntDIR"),
+            (sublet, sublet_path, "7", "f5\nau\ntDIR"),
+            (sublet, sublet_path, "7", "f5\nar\ntREG"),
+            (sublet, sublet_path, "7", "fcwd\na \ntDIR"),
+            (sublet, sublet_path, "7", "ftxt\na \ntREG"),
         ] {
-            assert!(process(&own, program, entry), "{program} {entry}");
+            assert!(
+                process(&own, command, path, inode, entry),
+                "{command} {inode} {entry}"
+            );
+        }
+        // Another version of sublet measures too, but still uses folders.
+        let old = "/opt/homebrew/Cellar/sublet/0.2.5/bin/sublet";
+        assert!(!process(&own, sublet, old, "6", "f5\nar\ntDIR"));
+        for (command, path, entry) in [
+            (sublet, old, "fcwd\na \ntDIR"),
+            (sublet, old, "f5\nau\ntDIR"),
+            (sublet, "/bin/sh", "f5\nar\ntDIR"),
+            (node, old, "f5\nar\ntDIR"),
+        ] {
+            assert!(
+                process(&own, command, path, "6", entry),
+                "{command} {path} {entry}"
+            );
         }
         own.pid = "1".into();
-        assert!(!process(&own, "6", "f5\nar\ntDIR"));
-        assert!(process(&own, "6", "fcwd\na \ntDIR"));
+        assert!(!process(&own, node, node_path, "6", "f5\nar\ntDIR"));
+        assert!(process(&own, node, node_path, "6", "fcwd\na \ntDIR"));
     }
 
     #[test]

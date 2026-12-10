@@ -1,4 +1,4 @@
-- [ ] 1.1 Count any sublet program's measuring as not use
+- [x] 1.1 Count any sublet program's measuring as not use
 - [ ] 1.2 Let a detached HEAD that contains the merged tip through
 - [ ] 1.3 Delete leases whose project is gone an hour after last use
 - [ ] 1.4 Settings for `local` and a per-space max in `spaces.json`, with `space set` and `space list`
