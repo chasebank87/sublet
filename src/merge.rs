@@ -400,8 +400,37 @@ fn wrong_branch(binding: &Binding, dir: &Path) -> Result<Option<String>> {
     Ok(match head(dir)? {
         Some(name) if name == binding.branch || binding.is_default(&name) => None,
         Some(name) => Some(format!("{name} is checked out")),
-        None => Some("no branch is checked out".into()),
+        None => parked(binding, dir)?,
     })
+}
+
+/// Why a detached HEAD blocks, if it does. One that holds the merged tip and
+/// that some branch, remote branch or tag holds, such as `origin/main` or a
+/// release tag, does not.
+fn parked(binding: &Binding, dir: &Path) -> Result<Option<String>> {
+    let fail = || anyhow!("git could not read HEAD in {}", dir.display());
+    match git(dir, &["merge-base", "--is-ancestor", &binding.tip, "HEAD"])? {
+        (Some(0), _, _) => {}
+        (Some(1), _, _) => return Ok(Some("no branch is checked out".into())),
+        _ => return Err(fail()),
+    }
+    let args = [
+        "for-each-ref",
+        "--count=1",
+        "--contains",
+        "HEAD",
+        "--format=%(refname)",
+        "refs/heads",
+        "refs/remotes",
+        "refs/tags",
+    ];
+    match git(dir, &args)? {
+        (Some(0), refs, _) if refs.is_empty() => Ok(Some(
+            "a detached HEAD has commits that no branch has".into(),
+        )),
+        (Some(0), _, _) => Ok(None),
+        _ => Err(fail()),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -983,7 +1012,14 @@ pub mod tests {
         sh(&repo, &["switch", "-q", "-c", "other"]);
         assert!(blocked(&binding).unwrap().contains("other is checked out"));
         sh(&repo, &["switch", "-q", "--detach"]);
-        assert!(blocked(&binding).is_some());
+        assert!(
+            blocked(&binding)
+                .unwrap()
+                .contains("no branch is checked out")
+        );
+        // Detached at the tip, which feat/x holds.
+        sh(&repo, &["switch", "-q", "--detach", "feat/x"]);
+        assert_eq!(blocked(&binding), None);
         sh(&repo, &["switch", "-q", "feat/x"]);
         sh(&repo, &["commit", "-q", "--allow-empty", "-m", "c"]);
         assert!(blocked(&binding).unwrap().contains("newer commits"));
@@ -1027,6 +1063,37 @@ pub mod tests {
         assert!(latest(&replaced).is_err() && super::blocked(&replaced, &repo).is_some());
         binding.git_dir = dir.path().join("gone");
         assert!(super::blocked(&binding, &dir.path().join("gone")).is_some());
+    }
+
+    #[test]
+    fn a_detached_head_with_the_merged_tip_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = repo(dir.path());
+        let first = sh(&repo, &["rev-parse", "main"]);
+        let mut binding = bind(&repo, 5).unwrap();
+        let blocked = |binding: &Binding| super::blocked(binding, &repo);
+        binding.ended = Some(Ended { at: 9, pull: 7 });
+        sh(&repo, &["switch", "-q", "main"]);
+        sh(&repo, &["merge", "-q", "--no-ff", "feat/x", "-m", "m"]);
+        sh(&repo, &["switch", "-q", "--detach", "main"]);
+        assert_eq!(blocked(&binding), None);
+        // The worktree's own Git folder says the same.
+        assert_eq!(super::blocked(&binding, &dir.path().join("gone")), None);
+        sh(&repo, &["branch", "-q", "-D", "feat/x"]);
+        assert_eq!(blocked(&binding), None);
+        // New work on a detached HEAD may be lost.
+        sh(&repo, &["commit", "-q", "--allow-empty", "-m", "new"]);
+        assert!(blocked(&binding).unwrap().contains("no branch has"));
+        // A tag keeps it.
+        sh(&repo, &["tag", "v1"]);
+        assert_eq!(blocked(&binding), None);
+        // A HEAD from before the tip does not hold it.
+        sh(&repo, &["switch", "-q", "--detach", &first]);
+        assert!(
+            blocked(&binding)
+                .unwrap()
+                .contains("no branch is checked out")
+        );
     }
 
     #[test]
