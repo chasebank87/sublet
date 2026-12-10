@@ -40,6 +40,9 @@ A detached HEAD does not block a merge deletion when it contains the merged tip 
 ### 10. Any sublet program
 A process counts as sublet when it runs this program, when it is this process, or when its program file is named `sublet` and its command is `sublet`. That covers a `sublet top` started before a Homebrew upgrade. As before, only read-only folder handles of such a process are ignored. Its working directory or open files still count as use.
 
+### 11. Terminate from the dashboard
+`t` in `sublet top` asks how long a folder must be unused. It then runs the same cleanup as `sublet terminate --idle` as a dry run, and shows the number of folders, their size, and how many stay because they are in use. `y` runs it. Nothing is asked when nothing would go. Both runs happen off the UI thread. The dashboard sends no notification, as with `r`.
+
 ## Risks / Trade-offs
 
 - A lease on a flaky disk can switch back and forth, and each switch starts an empty folder.

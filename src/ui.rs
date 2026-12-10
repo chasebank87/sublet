@@ -1,9 +1,11 @@
 //! The dashboard.
 
 use crate::{
-    blocked, brand, duration, procs, scan,
+    blocked, brand, duration,
+    merge::GitHub,
+    procs, scan,
     space::{self, LOCAL},
-    store::{Folder, Lease, OVERSIZE_QUIET, Shown, Store},
+    store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store},
     text,
 };
 use anyhow::{Result, ensure};
@@ -204,6 +206,8 @@ enum Update {
     Blocked(Vec<String>),
     /// The result of a change.
     Message(String),
+    /// What terminating folders unused for this long would delete.
+    Preview(u64, Result<Tally, String>),
     /// Why records or processes cannot be read, if they cannot.
     ListError(Option<String>),
     ProcessError(Option<String>),
@@ -282,6 +286,10 @@ enum Dialog {
         input: String,
         error: bool,
     },
+    /// Asks how long a folder must be unused to be terminated.
+    Cutoff { input: String, error: bool },
+    /// Confirms terminating folders unused for `idle` seconds.
+    Terminate { idle: u64, tally: Tally },
 }
 
 #[derive(PartialEq, Debug)]
@@ -290,6 +298,79 @@ enum Action {
     Quit,
     Release(String, Folder),
     SetIdle(String, Folder, u64),
+    /// Counts what terminating would delete, without deleting it.
+    Preview(u64),
+    Terminate(u64),
+}
+
+/// What `sublet terminate --idle` deletes, or would delete.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Tally {
+    folders: usize,
+    bytes: u64,
+    /// Due, but in use.
+    in_use: usize,
+    /// Due but kept for another reason, or not checked.
+    others: usize,
+}
+
+impl Tally {
+    fn add(&mut self, outcome: &Outcome) {
+        match outcome {
+            Outcome::Deleted(deleted)
+            | Outcome::WouldDelete(deleted)
+            | Outcome::Trashed { deleted, .. } => {
+                self.folders += 1;
+                self.bytes = self.bytes.saturating_add(deleted.bytes);
+            }
+            Outcome::Busy { reason, .. } if reason.starts_with("in use") => self.in_use += 1,
+            Outcome::Busy { .. } | Outcome::Kept { .. } => self.others += 1,
+            _ => {}
+        }
+    }
+
+    /// The folders, such as "3 folders".
+    fn folders(&self) -> String {
+        match self.folders {
+            1 => "1 folder".into(),
+            n => format!("{n} folders"),
+        }
+    }
+
+    /// The folders that stay, if any.
+    fn stays(&self) -> Option<String> {
+        Some(match (self.in_use, self.others) {
+            (0, 0) => return None,
+            (1, 0) => "1 in use stays.".into(),
+            (n, 0) => format!("{n} in use stay."),
+            (0, 1) => "1 other stays.".into(),
+            (0, m) => format!("{m} others stay."),
+            (n, 1) => format!("{n} in use and 1 other stay."),
+            (n, m) => format!("{n} in use and {m} others stay."),
+        })
+    }
+
+    /// The result of a run.
+    fn done(&self) -> String {
+        let mut text = match self.folders {
+            0 => "Deleted nothing.".into(),
+            _ => format!("Deleted {}, {}.", self.folders(), text::bytes(self.bytes)),
+        };
+        if let Some(stays) = self.stays() {
+            text = format!("{text} {stays}");
+        }
+        text
+    }
+}
+
+/// Runs `sublet terminate --idle`. With `dry_run`, only counts what it would
+/// delete.
+fn terminate(store: &Store, idle: u64, dry_run: bool, github: &mut GitHub) -> Result<Tally> {
+    let mut tally = Tally::default();
+    store
+        .capped(idle)
+        .reap(dry_run, github, |outcome| tally.add(&outcome))?;
+    Ok(tally)
 }
 
 struct App {
@@ -381,6 +462,29 @@ impl App {
             Update::Message(message) => {
                 self.message = message;
                 self.message_end = Some(Instant::now() + MESSAGE_TIME);
+            }
+            Update::Preview(idle, result) => {
+                let message = match result {
+                    Err(e) => e,
+                    Ok(tally) if tally.folders == 0 => {
+                        let cutoff = duration::format(idle);
+                        let mut text = format!("Nothing unused for {cutoff} to delete.");
+                        if let Some(stays) = tally.stays() {
+                            text = format!("{text} {stays}");
+                        }
+                        text
+                    }
+                    // A key meant for another dialog must not confirm this one.
+                    Ok(_) if self.dialog.is_some() => {
+                        "Terminate was canceled, because a dialog was open".into()
+                    }
+                    Ok(tally) => {
+                        self.dialog = Some(Dialog::Terminate { idle, tally });
+                        self.message.clear();
+                        return;
+                    }
+                };
+                self.update(Update::Message(message));
             }
             Update::ListError(error) => self.list_error = error,
             Update::ProcessError(error) => self.process_error = error,
@@ -669,6 +773,33 @@ impl App {
                     error,
                 });
             }
+            Some(Dialog::Cutoff {
+                mut input,
+                mut error,
+            }) => {
+                match key.code {
+                    KeyCode::Esc => return Action::None,
+                    KeyCode::Enter => match duration::parse(&input) {
+                        Ok(idle) => return Action::Preview(idle),
+                        Err(_) => error = true,
+                    },
+                    KeyCode::Backspace => {
+                        input.pop();
+                        error = false;
+                    }
+                    KeyCode::Char(c) if c.is_ascii_alphanumeric() && input.len() < 8 => {
+                        input.push(c);
+                        error = false;
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Cutoff { input, error });
+            }
+            Some(Dialog::Terminate { idle, tally }) => match key.code {
+                KeyCode::Char('y' | 'Y') => return Action::Terminate(idle),
+                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {}
+                _ => self.dialog = Some(Dialog::Terminate { idle, tally }),
+            },
             None => {
                 let chosen = self.index().map(|i| &self.items[i].shown);
                 match key.code {
@@ -717,6 +848,12 @@ impl App {
                                     ""
                                 }
                             ),
+                            input: String::new(),
+                            error: false,
+                        });
+                    }
+                    KeyCode::Char('t') => {
+                        self.dialog = Some(Dialog::Cutoff {
                             input: String::new(),
                             error: false,
                         });
@@ -772,19 +909,24 @@ impl App {
         } else {
             ""
         };
-        // Narrow terminals leave out what is chosen, then hints.
+        // Narrow terminals leave out what is chosen, then hints, then the
+        // arrows.
         let sort = self.sort.label();
         let view = self.view.label();
         let choices = [
             format!(
-                " {arrows} select  {tab}r release  e lifespan  s sort:{sort}  f free:{view}  q quit"
+                " {arrows} select  {tab}r release  e lifespan  t terminate  s sort:{sort}  \
+                 f free:{view}  q quit"
             ),
-            format!(" {arrows} select  {tab}r release  e lifespan  s sort  f free  q quit"),
-            format!(" {arrows} select  r release  e lifespan  s sort  f free  q quit"),
-            format!(" {arrows}  r release  e lifespan  s sort  f free  q quit"),
+            format!(
+                " {arrows} select  {tab}r release  e lifespan  t terminate  s sort  f free  q quit"
+            ),
+            format!(" {arrows}  {tab}r release  e lifespan  t term  s sort  f free  q quit"),
+            format!(" {arrows}  r release  e lifespan  t term  s sort  f free  q quit"),
+            " r release  e lifespan  t term  s sort  f free  q quit".into(),
         ];
         let fits = |help: &&String| Line::raw(help.as_str()).width() <= usize::from(area.width);
-        let help = choices.iter().find(fits).unwrap_or(&choices[3]).clone();
+        let help = choices.iter().find(fits).unwrap_or(&choices[4]).clone();
         frame.render_widget(
             Paragraph::new(help).style(self.theme.fg(Color::DarkGray)),
             keys,
@@ -1002,6 +1144,35 @@ impl App {
                         ""
                     }),
                     Line::raw("Enter save   Esc cancel"),
+                ],
+            ),
+            Dialog::Cutoff { input, error } => (
+                " Terminate ",
+                vec![
+                    Line::raw("Delete every folder unused for this long,"),
+                    Line::raw("whatever its lifespan."),
+                    Line::raw(format!("Unused for: {input}_")),
+                    Line::raw(if *error {
+                        "Use 15m to 365d, such as 12h, 2d or 1mo"
+                    } else {
+                        ""
+                    }),
+                    Line::raw(""),
+                    Line::raw("Enter check   Esc cancel"),
+                ],
+            ),
+            Dialog::Terminate { idle, tally } => (
+                " Terminate ",
+                vec![
+                    Line::raw(format!(
+                        "Delete {} unused for {} or more?",
+                        tally.folders(),
+                        duration::format(*idle)
+                    )),
+                    Line::raw(format!("They use {}.", text::bytes(tally.bytes))),
+                    Line::raw(tally.stays().unwrap_or_default()),
+                    Line::raw(""),
+                    Line::raw("y delete   n cancel"),
                 ],
             ),
         };
@@ -1295,31 +1466,46 @@ fn drive(
             continue;
         }
         let action = app.key(key);
-        let job: Box<dyn FnOnce(&Store) -> String + Send> = match action {
+        // Quitting need not wait for a preview, which changes nothing.
+        let changes = !matches!(action, Action::Preview(_));
+        let job: Box<dyn FnOnce(&Store) -> Update + Send> = match action {
             Action::None => continue,
             Action::Quit => break,
-            Action::Release(id, folder) => {
-                Box::new(move |store| match store.release_shown(&id, folder) {
+            Action::Release(id, folder) => Box::new(move |store| {
+                Update::Message(match store.release_shown(&id, folder) {
                     Ok(released) => released.describe(&id),
                     Err(e) => format!("{e:#}"),
                 })
-            }
-            Action::SetIdle(id, folder, idle) => {
-                Box::new(move |store| match store.set_idle(&id, folder, idle) {
+            }),
+            Action::SetIdle(id, folder, idle) => Box::new(move |store| {
+                Update::Message(match store.set_idle(&id, folder, idle) {
                     Ok(()) => format!("{id} now lasts {}", duration::format(idle)),
                     Err(e) => format!("{e:#}"),
                 })
-            }
+            }),
+            Action::Preview(idle) => Box::new(move |store| {
+                let tally = terminate(store, idle, true, &mut GitHub::new());
+                Update::Preview(idle, tally.map_err(|e| format!("{e:#}")))
+            }),
+            Action::Terminate(idle) => Box::new(move |store| {
+                Update::Message(match terminate(store, idle, false, &mut GitHub::new()) {
+                    Ok(tally) => tally.done(),
+                    Err(e) => format!("{e:#}"),
+                })
+            }),
         };
         app.working();
         let (store, updates) = (store.clone(), updates.clone());
         let wakes = [wake.clone(), wake_measure.clone(), wake_places.clone()];
-        work.push(thread::spawn(move || {
-            let _ = updates.send(Update::Message(job(&store)));
+        let handle = thread::spawn(move || {
+            let _ = updates.send(job(&store));
             for wake in wakes {
                 let _ = wake.send(());
             }
-        }));
+        });
+        if changes {
+            work.push(handle);
+        }
     }
     let busy = || work.iter().any(|job| !job.is_finished());
     if busy() && !stop.load(Ordering::Relaxed) {
@@ -1424,10 +1610,18 @@ mod tests {
                 "2 leases",
                 "q quit",
                 "r release",
+                "t term",
             ] {
                 assert!(text.contains(part), "{part} at {width}x{height}");
             }
         }
+        let text = draw(&mut app(false, true), 60, 15).0;
+        assert!(text.contains("t term") && text.contains("q quit"));
+        assert!(
+            draw(&mut app(true, true), 100, 30)
+                .0
+                .contains("t terminate")
+        );
     }
 
     #[test]
@@ -1527,6 +1721,134 @@ mod tests {
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
         assert_eq!(app.dialog, None);
+    }
+
+    const THREE_DAYS: u64 = 259_200;
+
+    fn tally(folders: usize, in_use: usize, others: usize) -> Tally {
+        Tally {
+            folders,
+            bytes: 12_300_000_000,
+            in_use,
+            others,
+        }
+    }
+
+    #[test]
+    fn terminate_asks_for_a_cutoff_then_confirms() {
+        let mut app = app(true, true);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(draw(&mut app, 60, 15).0.contains("Unused for: _"));
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert!(draw(&mut app, 60, 15).0.contains("15m to 365d"));
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Preview(THREE_DAYS));
+        assert_eq!(app.dialog, None);
+        app.working();
+        app.update(Update::Preview(THREE_DAYS, Ok(tally(2, 1, 0))));
+        let text = draw(&mut app, 60, 15).0;
+        for part in [
+            "Delete 2 folders unused for 3d or more?",
+            "They use 12.3 GB.",
+            "1 in use stays.",
+            "y delete",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+        assert!(!text.contains("Working"));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::Terminate(THREE_DAYS)
+        );
+        for cancel in [KeyCode::Char('n'), KeyCode::Char('q'), KeyCode::Esc] {
+            app.update(Update::Preview(THREE_DAYS, Ok(tally(1, 0, 0))));
+            assert_eq!(press(&mut app, cancel), Action::None);
+            assert_eq!(app.dialog, None);
+        }
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert_eq!(app.dialog, None);
+    }
+
+    #[test]
+    fn terminate_does_not_ask_when_nothing_would_go() {
+        let mut app = app(true, true);
+        app.update(Update::Preview(THREE_DAYS, Ok(tally(0, 2, 1))));
+        assert_eq!(app.dialog, None);
+        assert!(
+            draw(&mut app, 100, 20)
+                .0
+                .contains("Nothing unused for 3d to delete. 2 in use and 1 other stay.")
+        );
+        app.update(Update::Preview(
+            THREE_DAYS,
+            Err("another reap is running".into()),
+        ));
+        assert_eq!(app.dialog, None);
+        assert!(
+            draw(&mut app, 100, 20)
+                .0
+                .contains("another reap is running")
+        );
+    }
+
+    #[test]
+    fn a_late_preview_does_not_take_over_another_dialog() {
+        let mut app = app(true, true);
+        press(&mut app, KeyCode::Char('r'));
+        app.update(Update::Preview(THREE_DAYS, Ok(tally(1, 0, 0))));
+        assert!(draw(&mut app, 100, 20).0.contains("Terminate was canceled"));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::Release("a".into(), FOLDER)
+        );
+    }
+
+    #[test]
+    fn terminate_results_read_plainly() {
+        assert_eq!(tally(3, 0, 0).done(), "Deleted 3 folders, 12.3 GB.");
+        assert_eq!(
+            tally(1, 1, 0).done(),
+            "Deleted 1 folder, 12.3 GB. 1 in use stays."
+        );
+        assert_eq!(tally(0, 0, 2).done(), "Deleted nothing. 2 others stay.");
+        assert_eq!(
+            tally(2, 3, 1).stays().unwrap(),
+            "3 in use and 1 other stay."
+        );
+    }
+
+    #[test]
+    fn terminate_counts_then_deletes_unused_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("one");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(".git"), "gitdir: x").unwrap();
+        let store = Store::at(&base.join("home")).unwrap();
+        let (_, path) = store
+            .lease(&project, Some("default"), Some(7 * 86_400), None)
+            .unwrap();
+        std::fs::write(path.join("f"), vec![0; 10_000]).unwrap();
+        store.advance(3 * 3600);
+        // A program that another test is starting holds the lock a moment.
+        let run = |idle: u64, dry_run: bool| loop {
+            match terminate(&store, idle, dry_run, &mut GitHub::with(None)) {
+                Err(e) if e.to_string().contains("another reap") => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(run(86_400, true).folders, 0);
+        let preview = run(3600, true);
+        assert_eq!(preview.folders, 1);
+        assert!(preview.bytes >= 10_000, "{preview:?}");
+        assert!(path.exists());
+        assert_eq!(run(3600, false), preview);
+        assert!(!path.exists());
     }
 
     #[test]

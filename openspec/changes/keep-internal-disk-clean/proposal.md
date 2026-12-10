@@ -22,6 +22,7 @@ On 2026-12-09 the internal 4 TB disk reached 3.5 TB used while the external spac
 - A lease whose project is gone is deleted an hour after its last use.
 - A detached HEAD that contains the merged commit does not block deletion.
 - Any sublet program, of any version, that only opens folders to measure them is not use.
+- `t` in `sublet top` terminates folders unused for a time the user enters, after a preview and a confirmation.
 - The rule and README cover the gaps above, and the README explains a separate APFS volume for the internal fallback.
 
 ## Capabilities
@@ -33,6 +34,7 @@ On 2026-12-09 the internal 4 TB disk reached 3.5 TB used while the external spac
 - `lease-size`: a size cap per lease.
 - `cleanup-gaps`: projects that are gone, detached HEADs and older sublet programs.
 - `agent-rule`: rule and README text.
+- `dashboard-terminate`: terminating from `sublet top`.
 
 ### Modified Capabilities
 

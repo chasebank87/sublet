@@ -453,6 +453,24 @@ impl Store {
         self
     }
 
+    /// The same store, with lifespans capped as `cap_idle` does.
+    pub fn capped(&self, idle: u64) -> Self {
+        Self {
+            root: self.root.clone(),
+            idle_cap: Some(idle),
+            #[cfg(test)]
+            skew: self.skew.load(Ordering::Relaxed).into(),
+            #[cfg(test)]
+            reserve: self.reserve.load(Ordering::Relaxed).into(),
+        }
+    }
+
+    /// Moves the clock forward by `seconds`.
+    #[cfg(test)]
+    pub fn advance(&self, seconds: u64) {
+        self.skew.fetch_add(seconds, Ordering::Relaxed);
+    }
+
     #[cfg(not(test))]
     fn now(&self) -> u64 {
         scan::now()

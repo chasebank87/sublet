@@ -39,7 +39,7 @@ After an upgrade, run `sublet setup --update`. It updates the rules and skills t
 |---|---|
 | `sublet lease [--name NAME] [--idle 1d] [--until merge\|idle] [--max SIZE]` | Lease a folder and print its path |
 | `sublet list` | Show every lease |
-| `sublet top` | Open the dashboard |
+| `sublet top` | Open the dashboard: `r` releases the selected folder, `e` changes its lifespan, `t` terminates folders unused for a time you enter |
 | `sublet release ID` or `--name NAME` | Delete a folder now |
 | `sublet reap [--dry-run [--explain]]` | Delete idle and merged folders, or show what would happen and why |
 | `sublet terminate --idle 2d [--dry-run]` | Delete every folder unused for that long now, whatever its lifespan |

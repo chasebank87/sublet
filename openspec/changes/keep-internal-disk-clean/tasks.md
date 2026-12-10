@@ -10,3 +10,4 @@
 - [x] 1.10 Pressure cleanup on the internal disk
 - [x] 1.11 Rule
 - [x] 1.12 README
+- [x] 1.13 Terminate from the dashboard
