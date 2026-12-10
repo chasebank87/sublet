@@ -974,7 +974,9 @@ mod tests {
         assert!(remove(&store, "a", false).is_err());
         fs::remove_dir(space.leases().join("unknown")).unwrap();
         assert_eq!(remove(&store, "a", false).unwrap(), 0);
-        assert!(add(&base.join("a"), "a").is_ok());
+        if let Err(e) = add(&base.join("a"), "a") {
+            panic!("adding the folder again failed: {e:#}");
+        }
     }
 
     #[test]

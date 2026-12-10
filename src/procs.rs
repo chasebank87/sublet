@@ -13,6 +13,10 @@ pub type InUse = HashMap<String, String>;
 /// A stalled network folder can block lsof, and the caller holds a lock.
 const LIMIT: Duration = Duration::from_secs(10);
 
+/// One lsof at a time. Each one reads every process of the user, so several
+/// at once mostly slow each other down past `LIMIT`.
+static LSOF: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Lists the user's executables, working directories, open files and memory
 /// maps once, and matches them against the leases folder. A listing that cannot
 /// be trusted is an error, so that callers keep the folders.
@@ -22,6 +26,7 @@ pub fn in_use(leases: &Path) -> Result<InUse> {
     let control = leases.to_path_buf();
     let _control =
         run::limited(LIMIT, move || Ok(File::open(control)?)).context("open the leases folder")?;
+    let turn = LSOF.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let output = run::output(
         Command::new("/usr/sbin/lsof")
             .args(["-n", "-P", "-w", "-F", "pcfatDin", "-u"])
@@ -30,6 +35,7 @@ pub fn in_use(leases: &Path) -> Result<InUse> {
         &[],
         LIMIT,
     )?;
+    drop(turn);
     // lsof exits with 1 when any process disappears while it looks, so also
     // require that it saw this process.
     let text = String::from_utf8_lossy(&output.stdout);
