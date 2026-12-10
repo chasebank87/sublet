@@ -1,11 +1,12 @@
 //! Lease records and folders.
 
 use crate::{
-    agent, duration,
+    access, agent, duration,
     merge::{self, Answer, Binding, Ended, GitHub},
     procs, run,
     scan::{self, FUTURE_SLACK, Scan},
     space::{self, Space},
+    text, usage,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -27,6 +28,13 @@ const VERSION: u32 = 1;
 const QUIET: u64 = 3600;
 /// Measuring one folder on another disk, which may stop responding.
 const SCAN_LIMIT: Duration = Duration::from_secs(60);
+/// Measuring all folders of one place.
+const USED_LIMIT: Duration = Duration::from_secs(60);
+/// The wait before a stalled space is checked again.
+#[cfg(not(test))]
+const RETRY_PAUSE: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const RETRY_PAUSE: Duration = Duration::from_millis(10);
 /// Deleting one folder on another disk in one cleanup.
 const REMOVE_LIMIT: Duration = Duration::from_secs(600);
 /// The lifespan of a lease that ends after a merge.
@@ -519,65 +527,129 @@ impl Store {
         }
     }
 
-    /// What the leased folders on a space use.
-    pub fn used(&self, space: &Space, now: u64) -> Result<u64> {
+    /// What the leased folders and the trash on a space use, or on the sublet
+    /// folder when `space` is `None`. Fails on the first folder that cannot
+    /// be measured within `USED_LIMIT` overall.
+    pub fn used(&self, space: Option<&Space>, now: u64) -> Result<u64> {
         let (mut leases, _) = self.list()?;
         leases.extend(self.list_left()?.0);
-        let mut bytes: u64 = 0;
-        for lease in leases {
-            if lease.space.as_deref() == Some(&space.id) {
-                bytes = bytes.saturating_add(self.scan(&lease, now)?.bytes);
-            }
-        }
+        let place = space.map(|space| &space.id);
+        let dir = space.map_or_else(|| self.leases(), Space::leases);
         // What could not be removed still takes up space.
-        let trash = space.trash();
-        let deadline = Instant::now() + SCAN_LIMIT;
-        let trash = run::limited(SCAN_LIMIT, move || scan::scan_until(&trash, now, deadline))?;
-        Ok(bytes.saturating_add(trash.bytes))
+        let trash = space.map_or_else(|| self.trash(), Space::trash);
+        let mut paths: Vec<(PathBuf, bool)> = leases
+            .iter()
+            .filter(|lease| lease.space.as_ref() == place)
+            .map(|lease| (dir.join(&lease.id), true))
+            .collect();
+        paths.push((trash, false));
+        let deadline = Instant::now() + USED_LIMIT;
+        let on_space = space.is_some();
+        let (mut bytes, mut error) = (0_u64, None);
+        run::each(
+            &paths,
+            run::MEASURERS,
+            |(path, may_be_missing)| measure(path, *may_be_missing, now, deadline, on_space),
+            |_, result| match result {
+                Ok(size) => {
+                    bytes = bytes.saturating_add(size);
+                    true
+                }
+                Err(e) => {
+                    error = Some(e);
+                    false
+                }
+            },
+        );
+        match error {
+            Some(e) => Err(e),
+            None => Ok(bytes),
+        }
+    }
+
+    /// Whether a space can take a new folder. The error says why not.
+    fn has_room(&self, space: &Space, now: u64) -> Result<(), String> {
+        check_space(space).map_err(|e| short(space, &e))?;
+        if space.free().map_err(|e| short(space, &e))? < self.reserve() {
+            return Err(format!("storage space {} is almost full", space.name));
+        }
+        let Some(limit) = space.limit else {
+            return Ok(());
+        };
+        // Its folders cannot use more than the whole disk does.
+        if space::disk_used(&space.path).is_ok_and(|used| used < limit) {
+            return Ok(());
+        }
+        let over = || {
+            Err(format!(
+                "storage space {} is over its limit of {}",
+                space.name,
+                text::bytes(limit)
+            ))
+        };
+        if let Some(used) = usage::place(&self.root, &space.id, now) {
+            return if used < limit { Ok(()) } else { over() };
+        }
+        match self.used(Some(space), now) {
+            Ok(used) if used >= limit => over(),
+            // A folder that cannot be measured does not make it full.
+            _ => Ok(()),
+        }
     }
 
     /// Where a folder goes: the first space that is available and not full, or
-    /// the sublet folder. `current` is where the folder is now, and the reason
-    /// is why it cannot stay.
-    fn pick(&self, current: Option<&Option<String>>) -> Result<(Option<String>, Option<String>)> {
+    /// the sublet folder. `current` is where the folder is now.
+    fn pick(&self, current: Option<&Option<String>>) -> Result<Placement> {
         let spaces = self.spaces()?;
-        let mut reason = None;
+        let mut moved = None;
+        let mut skipped = Vec::new();
         if let Some(current) = current {
             let Some(id) = current else {
-                return Ok((None, None));
+                return Ok(Placement {
+                    space: None,
+                    moved: None,
+                    skipped,
+                });
             };
             let space = spaces
                 .iter()
                 .find(|space| space.id == *id)
                 .context("the storage space of this lease is not known")?;
-            let ready = space.check_writable().and_then(|()| {
-                ensure!(
-                    space.free()? >= self.reserve(),
-                    "storage space {} is almost full",
-                    space.name
-                );
-                Ok(())
-            });
+            let ready = check_space(space)
+                .map_err(|e| short(space, &e))
+                .and_then(|()| match space.free() {
+                    Ok(free) if free >= self.reserve() => Ok(()),
+                    Ok(_) => Err(format!("storage space {} is almost full", space.name)),
+                    Err(e) => Err(short(space, &e)),
+                });
             match ready {
-                Ok(()) => return Ok((Some(id.clone()), None)),
-                Err(e) => reason = Some(format!("{e:#}")),
+                Ok(()) => {
+                    return Ok(Placement {
+                        space: Some(id.clone()),
+                        moved: None,
+                        skipped,
+                    });
+                }
+                Err(why) => {
+                    skipped.push(why.clone());
+                    moved = Some(why);
+                }
             }
         }
+        let now = self.now();
         for space in &spaces {
-            if reason.is_some() && current.is_some_and(|id| id.as_deref() == Some(&space.id)) {
+            if moved.is_some() && current.is_some_and(|id| id.as_deref() == Some(&space.id)) {
                 continue;
             }
-            let has_room = || -> Result<bool> {
-                space.check_writable()?;
-                Ok(space.free()? >= self.reserve()
-                    && match space.limit {
-                        Some(limit) => self.used(space, self.now())? < limit,
-                        None => true,
-                    })
-            };
-            // One that cannot be measured is treated as full.
-            if has_room().unwrap_or(false) {
-                return Ok((Some(space.id.clone()), reason));
+            match self.has_room(space, now) {
+                Ok(()) => {
+                    return Ok(Placement {
+                        space: Some(space.id.clone()),
+                        moved,
+                        skipped: Vec::new(),
+                    });
+                }
+                Err(why) => skipped.push(why),
             }
         }
         // Moving to a disk that is just as full would only lose the files.
@@ -587,9 +659,17 @@ impl Store {
                 .iter()
                 .any(|space| space.id == *id && space.check_writable().is_ok())
         {
-            return Ok((Some(id.clone()), None));
+            return Ok(Placement {
+                space: Some(id.clone()),
+                moved: None,
+                skipped: Vec::new(),
+            });
         }
-        Ok((None, reason))
+        Ok(Placement {
+            space: None,
+            moved,
+            skipped,
+        })
     }
 
     /// Drops the records of a space's folders. The caller holds the lock.
@@ -724,7 +804,7 @@ impl Store {
             None => self.load(&id).is_ok_and(|lease| lease.merge.is_some()),
         };
         let mut tries = 0;
-        let (_lock, existing, bound, (space, moved)) = loop {
+        let (_lock, existing, bound, picked) = loop {
             let bound = wanted.then(|| merge::bind(&project, self.now()));
             // Looking at disks can be slow too.
             let before = self.load(&id).ok().map(|lease| lease.space);
@@ -745,7 +825,7 @@ impl Store {
                 continue;
             }
             // Another call leased or moved it, or removed the space.
-            let known = match &picked.0 {
+            let known = match &picked.space {
                 Some(id) => self.spaces()?.iter().any(|space| space.id == *id),
                 None => true,
             };
@@ -754,7 +834,7 @@ impl Store {
             }
             // The disk went away meanwhile, so choose again.
             if tries < 3
-                && let Some(id) = &picked.0
+                && let Some(id) = &picked.space
                 && let Some(space) = self.spaces()?.iter().find(|space| space.id == *id)
                 && space.check().is_err()
             {
@@ -807,7 +887,7 @@ impl Store {
             last_lease: self.now(),
             agent: agent.or(existing.as_ref().and_then(|lease| lease.agent.clone())),
             merge,
-            space,
+            space: picked.space,
             left: false,
         };
         self.verify(&lease)?;
@@ -861,12 +941,17 @@ impl Store {
                 ..lease.clone()
             }));
         }
+        let skipped = match lease.space {
+            None => picked.skipped,
+            Some(_) => Vec::new(),
+        };
         Ok(Leased {
             lease,
             path,
             untracked: note,
-            moved,
+            moved: picked.moved,
             taken_back: has_files && !is_here,
+            skipped,
         })
     }
 
@@ -1152,10 +1237,40 @@ impl Store {
         for on_spaces in [false, true] {
             self.reap_part(on_spaces, dry_run, github, &mut report)?;
         }
+        if !dry_run {
+            self.refresh_usage();
+        }
         if let Some(reason) = &github.stopped {
             report(Outcome::Unchecked(reason.clone()));
         }
         Ok(())
+    }
+
+    /// Measures each place with a limit again once its total is old, so that
+    /// a lease call rarely has to.
+    fn refresh_usage(&self) {
+        let now = self.now();
+        let spaces = self.spaces().unwrap_or_default();
+        let local = space::load_local(&self.root)
+            .ok()
+            .and_then(|local| local.limit(!spaces.is_empty()));
+        let limited = spaces
+            .iter()
+            .filter(|space| space.limit.is_some() && space.check().is_ok())
+            .map(|space| (space.id.clone(), Some(space)));
+        let local = local.map(|_| (usage::LOCAL_KEY.to_string(), None));
+        let mut measured = Vec::new();
+        for (key, space) in local.into_iter().chain(limited) {
+            if usage::place_age(&self.root, &key, now).is_some_and(|age| age < usage::REFRESH) {
+                continue;
+            }
+            if let Ok(bytes) = self.used(space, now) {
+                measured.push((key, bytes));
+            }
+        }
+        if !measured.is_empty() {
+            usage::record(&self.root, &measured, &[], now);
+        }
     }
 
     fn reap_part(
@@ -1668,9 +1783,18 @@ impl Store {
     }
 }
 
+/// Where `pick` puts a folder.
+struct Placement {
+    /// The space's ID, or `None` for the sublet folder.
+    space: Option<String>,
+    /// Why the folder cannot stay where it is.
+    moved: Option<String>,
+    /// Why each space before the chosen place was passed over.
+    skipped: Vec<String>,
+}
+
 /// A leased folder.
 pub struct Leased {
-    #[cfg_attr(not(test), expect(dead_code))]
     pub lease: Lease,
     pub path: PathBuf,
     /// Why a merge cannot be tracked, if asked to.
@@ -1679,6 +1803,9 @@ pub struct Leased {
     pub moved: Option<String>,
     /// The folder was waiting to be deleted, and still has its files.
     pub taken_back: bool,
+    /// Why each space was passed over, when the folder is in the sublet
+    /// folder while spaces exist.
+    pub skipped: Vec<String>,
 }
 
 /// Removes what earlier cleanups left in the trash.
@@ -1871,6 +1998,58 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
 
 fn is_stalled(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains(run::STALLED)
+}
+
+/// Fails unless a space can take new files. A check that stalls is tried
+/// once more, because a disk may be busy or spinning up.
+fn check_space(space: &Space) -> Result<()> {
+    retry_stall(|| space.check_writable(), RETRY_PAUSE)
+}
+
+fn retry_stall(mut check: impl FnMut() -> Result<()>, pause: Duration) -> Result<()> {
+    match check() {
+        Err(e) if is_stalled(&e) => {
+            std::thread::sleep(pause);
+            check()
+        }
+        result => result,
+    }
+}
+
+/// Why a space cannot be used, in a few words. The survey line already says
+/// how to fix a denial.
+fn short(space: &Space, error: &anyhow::Error) -> String {
+    match access::denial(error) {
+        Some(_) => format!(
+            "storage space {} is blocked by macOS for {}",
+            space.name,
+            access::app_name()
+        ),
+        None => format!("{error:#}"),
+    }
+}
+
+/// Measures one folder by `deadline`. A missing folder is empty when
+/// `may_be_missing` is set.
+fn measure(
+    path: &Path,
+    may_be_missing: bool,
+    now: u64,
+    deadline: Instant,
+    on_space: bool,
+) -> Result<u64> {
+    let path = path.to_path_buf();
+    let shown = path.display().to_string();
+    let work = move || match fs::symlink_metadata(&path) {
+        Err(e) if may_be_missing && e.kind() == io::ErrorKind::NotFound => Ok(0),
+        _ => Ok(scan::scan_until(&path, now, deadline)?.bytes),
+    };
+    let result = match on_space {
+        // A disk that stops responding can block any lookup.
+        true => run::limited(deadline.saturating_duration_since(Instant::now()), work),
+        false => work(),
+    };
+    result.with_context(|| format!("measure {shown}"))
 }
 
 /// Removes a trashed folder. A disk that goes away meanwhile is an error,
@@ -4007,6 +4186,115 @@ mod tests {
         f.store.release(&lease.id).unwrap();
         plug(&a);
         assert_eq!(f.lease("two").1.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn a_stall_is_tried_once_more() {
+        let mut calls = 0;
+        let result = retry_stall(
+            || {
+                calls += 1;
+                match calls {
+                    1 => Err(anyhow!(run::STALLED)),
+                    _ => Ok(()),
+                }
+            },
+            Duration::ZERO,
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        let result = retry_stall(
+            || {
+                calls += 1;
+                Err(anyhow!("it is not connected"))
+            },
+            Duration::ZERO,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_measuring_error_is_not_full() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        let (_, path) = f.lease("one");
+        assert_eq!(path.parent().unwrap(), a.leases());
+        fs::create_dir(path.join("x")).unwrap();
+        fs::set_permissions(path.join("x"), Permissions::from_mode(0o000)).unwrap();
+        let measured = f.store.used(Some(&a), f.store.now());
+        let new = f.lease("two").1;
+        fs::set_permissions(path.join("x"), Permissions::from_mode(0o700)).unwrap();
+        assert!(measured.is_err());
+        assert_eq!(new.parent().unwrap(), a.leases());
+    }
+
+    #[test]
+    fn a_fresh_total_is_used_instead_of_measuring() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        let cwd = f.base.join("one");
+        let lease = |name| {
+            f.store
+                .lease_as(&cwd, Some(name), None, None, None)
+                .unwrap()
+        };
+        let root = f.store.root();
+        let now = f.store.now();
+        usage::record(root, &[(a.id.clone(), 2_000_000)], &[], now);
+        let full = lease("first");
+        assert_eq!(full.path.parent().unwrap(), f.store.leases());
+        assert!(
+            full.skipped
+                .iter()
+                .any(|why| why.contains("over its limit"))
+        );
+        fs::write(a.trash().join("f"), vec![1; 2_000_000]).unwrap();
+        usage::record(root, &[(a.id.clone(), 0)], &[], now);
+        assert_eq!(lease("second").path.parent().unwrap(), a.leases());
+        // An old total is measured again.
+        usage::record(root, &[(a.id.clone(), 0)], &[], now - usage::FRESH);
+        assert_eq!(lease("third").path.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn skipped_spaces_are_reported() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        unplug(&a);
+        let cwd = f.base.join("one");
+        let leased = f.store.lease_as(&cwd, None, None, None, None).unwrap();
+        assert_eq!(leased.path.parent().unwrap(), f.store.leases());
+        assert_eq!(
+            leased.skipped,
+            ["storage space a is not available: it is not connected"]
+        );
+        // A space that is used reports nothing.
+        plug(&a);
+        let other = f.base.join("two");
+        let leased = f.store.lease_as(&other, None, None, None, None).unwrap();
+        assert!(leased.skipped.is_empty());
+    }
+
+    #[test]
+    fn cleanup_refreshes_old_totals() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        space(&f, "b", None);
+        let (_, path) = f.lease("one");
+        fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
+        let root = f.store.root();
+        let now = f.store.now();
+        usage::record(root, &[(a.id.clone(), 5)], &[], now);
+        f.reap();
+        // A recent total is kept.
+        assert_eq!(usage::place(root, &a.id, now), Some(5));
+        usage::record(root, &[(a.id.clone(), 5)], &[], now - usage::REFRESH);
+        f.reap();
+        let total = usage::place(root, &a.id, f.store.now()).unwrap();
+        assert!(total >= 2_000_000, "{total}");
+        assert!(usage::place(root, usage::LOCAL_KEY, f.store.now()).is_some());
     }
 
     #[test]

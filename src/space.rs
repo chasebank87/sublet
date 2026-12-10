@@ -226,6 +226,16 @@ pub fn free(path: &Path) -> Result<u64> {
     })
 }
 
+/// Bytes in use on the whole disk that has `path`.
+pub fn disk_used(path: &Path) -> Result<u64> {
+    let path = path.to_path_buf();
+    run::limited(LIMIT, move || {
+        let stat = rustix::fs::statfs(&path)?;
+        let blocks = stat.f_blocks.saturating_sub(stat.f_bfree);
+        Ok(blocks.saturating_mul(stat.f_bsize.into()))
+    })
+}
+
 /// The size of the disk that has `path`.
 pub fn disk_size(path: &Path) -> Result<u64> {
     let path = path.to_path_buf();
@@ -628,6 +638,7 @@ pub fn list(store: &Store) -> Result<()> {
     let unicode = text::unicode();
     let now = scan::now();
     let blocks = crate::blocked::load(store, now);
+    let mut measured = Vec::new();
     for (number, space) in spaces.iter().enumerate() {
         say!("{}. {}", number + 1, space.name);
         say!(
@@ -643,8 +654,11 @@ pub fn list(store: &Store) -> Result<()> {
         match checked {
             Err(e) => say!("  state  {}", text::clean(&format!("{e:#}"), unicode)),
             Ok(()) => {
-                let used = match store.used(space, scan::now()) {
-                    Ok(bytes) => text::bytes(bytes),
+                let used = match store.used(Some(space), now) {
+                    Ok(bytes) => {
+                        measured.push((space.id.clone(), bytes));
+                        text::bytes(bytes)
+                    }
                     Err(e) => text::clean(&format!("unknown, {e:#}"), unicode),
                 };
                 say!("  used   {used}");
@@ -679,6 +693,15 @@ pub fn list(store: &Store) -> Result<()> {
         "  path   {}",
         text::clean(&store.root().display().to_string(), unicode)
     );
+    let used = match store.used(None, now) {
+        Ok(bytes) => {
+            measured.push((crate::usage::LOCAL_KEY.into(), bytes));
+            text::bytes(bytes)
+        }
+        Err(e) => text::clean(&format!("unknown, {e:#}"), unicode),
+    };
+    say!("  used   {used}");
+    crate::usage::record(store.root(), &measured, &[], now);
     if let Ok(free) = free(store.root()) {
         say!("  free   {}", text::bytes(free));
     }

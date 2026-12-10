@@ -31,6 +31,7 @@ mod space;
 mod store;
 mod text;
 mod ui;
+mod usage;
 
 use anyhow::{Result, anyhow, ensure};
 use clap::{Parser, Subcommand};
@@ -265,6 +266,10 @@ fn run(command: Commands) -> Result<()> {
                 Some(why) => warn!("sublet: {what}: {}", text::clean(&why, text::unicode())),
                 None if leased.taken_back => warn!("sublet: {what}"),
                 None => {}
+            }
+            if leased.lease.space.is_none() && !leased.skipped.is_empty() {
+                let why = text::clean(&leased.skipped.join("; "), text::unicode());
+                warn!("sublet: this folder is on the internal disk, because {why}. Tell the user.");
             }
             if let Some(why) = leased.untracked {
                 let why = text::clean(&why, text::unicode());
