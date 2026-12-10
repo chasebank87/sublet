@@ -30,6 +30,15 @@ pub fn clean(text: &str, unicode: bool) -> String {
         .collect()
 }
 
+/// Quotes text for a shell command, unless it needs none.
+pub fn shell(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:@%,".contains(c);
+    if !text.is_empty() && text.chars().all(plain) {
+        return text.into();
+    }
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
 pub fn bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -48,6 +57,17 @@ pub fn bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotes_for_a_shell() {
+        assert_eq!(
+            shell("/Users/a/.sublet/leases/x"),
+            "/Users/a/.sublet/leases/x"
+        );
+        assert_eq!(shell("/Volumes/Dev Boy/x"), "'/Volumes/Dev Boy/x'");
+        assert_eq!(shell("it's"), "'it'\\''s'");
+        assert_eq!(shell(""), "''");
+    }
 
     #[test]
     fn removes_control_and_direction_characters() {

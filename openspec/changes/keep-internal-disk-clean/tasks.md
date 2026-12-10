@@ -1,0 +1,19 @@
+- [x] 1.1 Count any sublet program's measuring as not use
+- [x] 1.2 Let a detached HEAD that contains the merged tip through
+- [x] 1.3 Delete leases whose project is gone an hour after last use
+- [x] 1.4 Settings for `local` and a per-space max in `spaces.json`, with `space set` and `space list`
+- [x] 1.5 Cached totals, a stall retry, and no "full" from a measuring error
+- [x] 1.6 Warn, log and notify when a lease is on the internal disk
+- [x] 1.7 Move leases off the internal disk, with left records for `local`
+- [x] 1.8 Enforce the floor and limit of `local` when leasing
+- [x] 1.9 `--max` and oversize cleanup, shown in `list`, `top` and `--explain`
+- [x] 1.10 Pressure cleanup on the internal disk
+- [x] 1.11 Rule
+- [x] 1.12 README
+- [x] 1.13 Terminate from the dashboard
+- [x] 1.14 Keep checkouts on the internal disk, and print the old path on a move
+- [x] 1.15 Take back a left local folder past the limit
+- [x] 1.16 Count deleted bytes that snapshots hold, across runs and when leasing
+- [x] 1.17 Refresh a place's total after a deletion or release
+- [x] 1.18 Name `cargo clean --target-dir` in the size warning
+- [x] 1.19 Show the gone-project deadline in `sublet top`

@@ -20,6 +20,7 @@ mod blocked;
 mod brand;
 mod clock;
 mod duration;
+mod fallback;
 mod merge;
 mod notify;
 mod procs;
@@ -31,6 +32,7 @@ mod space;
 mod store;
 mod text;
 mod ui;
+mod usage;
 
 use anyhow::{Result, anyhow, ensure};
 use clap::{Parser, Subcommand};
@@ -67,6 +69,9 @@ enum Commands {
         /// What ends the lease. A merge lease defaults to 30d idle [default: idle]
         #[arg(long, value_enum)]
         until: Option<Until>,
+        /// Delete the folder once it is larger than this and unused for 15m, such as 50gb [default: 50gb on the internal disk]
+        #[arg(long, value_parser = space::parse_size)]
+        max: Option<u64>,
     },
     /// List leases
     List,
@@ -145,12 +150,21 @@ enum SpaceCommand {
         /// Its place in the order, where 1 is tried first [default: after the others]
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         priority: Option<u16>,
+        /// The most one lease may use before cleanup deletes it, such as 100gb
+        #[arg(long, value_parser = space::parse_size)]
+        max: Option<u64>,
     },
     /// Show the spaces in the order they are tried
     List,
     /// Change a space
-    #[command(group(clap::ArgGroup::new("what").required(true).multiple(true).args(["limit", "priority"])))]
+    #[command(group(
+        clap::ArgGroup::new("what")
+            .required(true)
+            .multiple(true)
+            .args(["limit", "priority", "max", "min_free"])
+    ))]
     Set {
+        /// The space, or `local` for the sublet folder
         name: String,
         /// The new limit, or `none`
         #[arg(long, value_parser = space::parse_limit)]
@@ -158,6 +172,12 @@ enum SpaceCommand {
         /// Its new place in the order
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         priority: Option<u16>,
+        /// The most one lease may use before cleanup deletes it, or `none`
+        #[arg(long, value_parser = space::parse_limit)]
+        max: Option<space::Limit>,
+        /// Free space to keep on the internal disk, or `none`. Only for local
+        #[arg(long, value_parser = space::parse_limit)]
+        min_free: Option<space::Limit>,
     },
     /// Give a space a new name
     Rename { name: String, new_name: String },
@@ -227,7 +247,12 @@ fn main() -> ExitCode {
 
 fn run(command: Commands) -> Result<()> {
     match command {
-        Commands::Lease { idle, name, until } => {
+        Commands::Lease {
+            idle,
+            name,
+            until,
+            max,
+        } => {
             let store = Store::open()?;
             // Only the person using the Mac can change privacy settings.
             for (space, why) in blocked::survey(&store) {
@@ -239,6 +264,7 @@ fn run(command: Commands) -> Result<()> {
                 name.as_deref(),
                 idle,
                 until,
+                max,
                 agent::detect(),
             )?;
             let path = leased.path;
@@ -251,6 +277,13 @@ fn run(command: Commands) -> Result<()> {
                 None if leased.taken_back => warn!("sublet: {what}"),
                 None => {}
             }
+            if leased.lease.space.is_none() && !leased.skipped.is_empty() {
+                let reasons = text::clean(&leased.skipped.join("; "), text::unicode());
+                warn!(
+                    "sublet: this folder is on the internal disk, because {reasons}. Tell the user."
+                );
+                fallback::report(&store, &leased.lease, &reasons, scan::now());
+            }
             if let Some(why) = leased.untracked {
                 let why = text::clean(&why, text::unicode());
                 warn!("sublet: a merge cannot end this lease now, only idle time can: {why}");
@@ -259,6 +292,27 @@ fn run(command: Commands) -> Result<()> {
                 warn!("sublet: scheduled cleanup skips SUBLET_HOME; run `sublet reap` yourself");
             } else if !service::is_installed() {
                 warn!("sublet: nothing is deleted until you run `sublet service install`");
+            }
+            if let (Some(size), Some(max)) = (leased.size, leased.max) {
+                let (shown, cap) = (text::bytes(size), text::bytes(max));
+                // A bare `cargo clean` cleans ./target, not this folder.
+                let clean = format!(
+                    "Delete old files in it now. For a cargo target folder, run `cargo clean \
+                     --target-dir {}`.",
+                    text::shell(&path.to_string_lossy())
+                );
+                let clean = text::clean(&clean, text::unicode());
+                if size >= max {
+                    warn!(
+                        "sublet: this folder uses {shown}, over its max of {cap}. Cleanup deletes \
+                         it once it is unused for 15m. {clean}"
+                    );
+                } else if size.saturating_mul(10) >= max.saturating_mul(8) {
+                    warn!(
+                        "sublet: this folder uses {shown} of its {cap} max. Cleanup deletes it \
+                         once it is over the max and unused for 15m. {clean}"
+                    );
+                }
             }
             // Agents read this line, so print the exact path.
             let mut line = path.into_os_string().into_encoded_bytes();
@@ -351,6 +405,7 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
             name,
             limit,
             priority,
+            max,
         } => {
             let add = || space::add(store, &path, name.clone(), limit, priority.map(usize::from));
             let space = match add() {
@@ -370,6 +425,13 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
                 }
                 result => result?,
             };
+            if let Some(max) = max {
+                let change = space::Change {
+                    max: Some(space::Limit(Some(max))),
+                    ..Default::default()
+                };
+                space::set(store, &space.name, change)?;
+            }
             let path = text::clean(&space.path.display().to_string(), unicode);
             say!("Added {} at {path}.", space.name);
             say!("`sublet space list` shows the order in which spaces are tried.");
@@ -381,8 +443,16 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
             name,
             limit,
             priority,
+            max,
+            min_free,
         } => {
-            space::set(store, &name, limit, priority.map(usize::from))?;
+            let change = space::Change {
+                limit,
+                priority: priority.map(usize::from),
+                max,
+                min_free,
+            };
+            space::set(store, &name, change)?;
             space::list(store)
         }
         SpaceCommand::Rename { name, new_name } => {
@@ -415,7 +485,7 @@ fn list(store: &Store) -> Result<()> {
     let away = std::sync::Mutex::new(away);
     let mut out = io::stdout().lock();
     if leases.is_empty() {
-        writeln!(out, "No leases. Create one with `sublet lease --idle 2d`.")?;
+        writeln!(out, "No leases. Create one with `sublet lease --idle 1d`.")?;
     }
     let measure = |lease: &Lease| {
         let reason = away.lock().unwrap().get(&lease.space).cloned();
@@ -437,7 +507,10 @@ fn list(store: &Store) -> Result<()> {
         let project = text::clean(&lease.project.display().to_string(), unicode);
         let name = text::clean(&lease.name, unicode);
         writeln!(out, "{}", lease.id)?;
-        let gone = if lease.is_orphan() { " (missing)" } else { "" };
+        let gone = match lease.is_orphan() {
+            true => " (missing, deleted 1h after last use)",
+            false => "",
+        };
         writeln!(out, "  project    {project}{gone}")?;
         writeln!(out, "  name       {name}")?;
         match store.path(lease) {
@@ -454,12 +527,22 @@ fn list(store: &Store) -> Result<()> {
         if let Some(note) = lease.merge_note() {
             writeln!(out, "  or until   {}", text::clean(&note, unicode))?;
         }
+        let max = store.max_of(lease).ok().flatten();
+        writeln!(
+            out,
+            "  max        {}",
+            max.map_or("none".into(), text::bytes)
+        )?;
         let agent = lease.agent.as_deref().unwrap_or("-");
         writeln!(out, "  agent      {agent}")?;
         match scan {
             Ok(scan) => {
                 let ago = now.saturating_sub(lease.last_used(&scan, now));
-                writeln!(out, "  size       {}", text::bytes(scan.bytes))?;
+                let over = match max.is_some_and(|max| scan.bytes > max) {
+                    true => ", over its max",
+                    false => "",
+                };
+                writeln!(out, "  size       {}{over}", text::bytes(scan.bytes))?;
                 writeln!(out, "  last used  {} ago", duration::format(ago))
             }
             Err(e) => writeln!(
@@ -529,6 +612,7 @@ fn preview(store: &Store, explain: bool) -> Result<()> {
             Outcome::Fresh { what, reason } if explain => format!("would keep {what}: {reason}"),
             Outcome::Unchecked(reason) => format!("could not check for merges: {reason}"),
             Outcome::Unavailable(reason) => reason,
+            Outcome::LowSpace(reason) => reason,
             Outcome::Fresh { .. }
             | Outcome::Deleted(_)
             | Outcome::Emptied { .. }
@@ -551,6 +635,7 @@ fn reap(store: &Store) -> Result<()> {
     let mut unavailable = Vec::new();
     let mut kept = Vec::new();
     let mut gone = Vec::new();
+    let mut low_space = None;
     // Spaces already away at the last run, which are not logged again.
     let away_before = if scheduled {
         service::last_unavailable(store.root())
@@ -602,6 +687,11 @@ fn reap(store: &Store) -> Result<()> {
                 format!("skipped folders: {reason}")
             }
             Outcome::Emptied { path } => format!("emptied {} from the trash", path.display()),
+            Outcome::LowSpace(reason) => {
+                let line = format!("low on space: {reason}");
+                low_space = Some(reason);
+                line
+            }
             Outcome::Fresh { .. } | Outcome::WouldDelete(_) | Outcome::WouldForget { .. } => return,
         };
         log(&format!("{} {line}", clock::format(scan::now())));
@@ -616,6 +706,7 @@ fn reap(store: &Store) -> Result<()> {
             unchecked,
             unavailable,
             kept,
+            low_space,
         };
         service::record_run(store.root(), run);
     }

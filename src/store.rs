@@ -1,11 +1,12 @@
 //! Lease records and folders.
 
 use crate::{
-    agent, duration,
+    access, agent, duration,
     merge::{self, Answer, Binding, Ended, GitHub},
     procs, run,
     scan::{self, FUTURE_SLACK, Scan},
     space::{self, Space},
+    text, usage,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -27,11 +28,22 @@ const VERSION: u32 = 1;
 const QUIET: u64 = 3600;
 /// Measuring one folder on another disk, which may stop responding.
 const SCAN_LIMIT: Duration = Duration::from_secs(60);
+/// Measuring all folders of one place.
+const USED_LIMIT: Duration = Duration::from_secs(60);
+/// The wait before a stalled space is checked again.
+#[cfg(not(test))]
+const RETRY_PAUSE: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const RETRY_PAUSE: Duration = Duration::from_millis(10);
 /// Deleting one folder on another disk in one cleanup.
 const REMOVE_LIMIT: Duration = Duration::from_secs(600);
+/// How long a folder over its max must be unused before cleanup deletes it.
+pub const OVERSIZE_QUIET: u64 = 900;
 /// The lifespan of a lease that ends after a merge.
 pub const MERGE_DEFAULT: u64 = 30 * 86_400;
 const MARKER: &str = "CACHEDIR.TAG";
+/// Names the sublet folder in left records. A space ID has 16 hex digits.
+const LOCAL: &str = "local";
 pub const MARKER_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by sublet.\n";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +64,9 @@ pub struct Lease {
     /// The ID of the storage space that has the folder, if not the sublet folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub space: Option<String>,
+    /// The most bytes the folder may use, if the lease asked for a cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u64>,
     /// The lease moved to another space, or was released while its space was
     /// not available. Only this folder of it is left there.
     #[serde(skip)]
@@ -143,8 +158,26 @@ impl Lease {
 
     /// Whether the project's folder is known to be gone.
     pub fn is_orphan(&self) -> bool {
-        matches!(fs::symlink_metadata(&self.project), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        orphan_at(&self.project, Path::new("/Volumes"))
     }
+}
+
+/// Whether `project` is gone. A project on a disk under `volumes` that is not
+/// mounted is not gone.
+fn orphan_at(project: &Path, volumes: &Path) -> bool {
+    let missing = |path: &Path| {
+        let found = fs::symlink_metadata(path);
+        matches!(found, Err(e) if e.kind() == io::ErrorKind::NotFound)
+    };
+    if !missing(project) {
+        return false;
+    }
+    let disk = project
+        .strip_prefix(volumes)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .map(|name| volumes.join(name));
+    !disk.is_some_and(|disk| missing(&disk))
 }
 
 /// Why a folder was deleted.
@@ -156,6 +189,12 @@ pub enum Reason {
     /// The lease moved to another space or was released, and this folder was
     /// left behind.
     Left,
+    /// The project's folder is gone.
+    Orphaned,
+    /// The folder grew over this max.
+    Oversize(u64),
+    /// The internal disk was below its floor or over its limit.
+    Pressure,
 }
 
 impl Reason {
@@ -164,6 +203,9 @@ impl Reason {
             Self::Idle => "idle".into(),
             Self::Merged(pull) => format!("merged in #{pull}"),
             Self::Left => "left behind after the lease moved".into(),
+            Self::Orphaned => "its project is gone".into(),
+            Self::Oversize(max) => format!("over its max of {}", text::bytes(max)),
+            Self::Pressure => "to free space on the internal disk".into(),
         }
     }
 }
@@ -173,8 +215,24 @@ pub struct Deleted {
     pub path: PathBuf,
     pub lease: Lease,
     pub bytes: u64,
+    /// The part of `bytes` that deleting the folder gives back to the disk,
+    /// as `Scan::own` counts it.
+    pub freed: u64,
     pub reason: Reason,
+    /// The folder found due.
+    pub folder: Folder,
 }
+
+impl Deleted {
+    /// Names this folder for `Store::only`.
+    pub fn target(&self) -> Target {
+        (self.lease.id.clone(), self.lease.left, self.folder)
+    }
+}
+
+/// A folder that a reap may delete: its lease ID, whether its lease left it,
+/// and the folder itself.
+pub type Target = (String, bool, Folder);
 
 /// Identifies one folder, so that a later folder at the same path is not
 /// mistaken for it. `None` when the folder is missing.
@@ -264,6 +322,9 @@ pub enum Outcome {
     Unchecked(String),
     /// A storage space cannot be used now, so its folders stay.
     Unavailable(String),
+    /// The internal disk is still below its floor or over its limit, because
+    /// the leases there are in use or were used recently.
+    LowSpace(String),
 }
 
 /// A lease as shown to a person, with the folder it had then.
@@ -272,6 +333,20 @@ pub struct Shown {
     pub lease: Lease,
     pub folder: Folder,
     pub orphan: bool,
+    /// The cap that applies to the folder.
+    pub max: Option<u64>,
+}
+
+impl Shown {
+    /// When the folder becomes due if it is not used again. A lease whose
+    /// project is gone is due an hour after its last use, as in cleanup.
+    pub fn due_at(&self, last_used: u64) -> u64 {
+        let due = self.lease.due_at(last_used);
+        match self.orphan {
+            true => due.min(last_used.saturating_add(QUIET)),
+            false => due,
+        }
+    }
 }
 
 /// Records that could not be read, with the reason.
@@ -281,12 +356,17 @@ pub struct Store {
     root: PathBuf,
     /// The most a folder may stay unused, below each lease's own lifespan.
     idle_cap: Option<u64>,
+    /// The only folders that a reap may delete, if limited.
+    only: Option<HashSet<Target>>,
     /// Moves the clock forward in tests, because change times cannot be set.
     #[cfg(test)]
     skew: std::sync::atomic::AtomicU64,
     /// Replaces the free space that a disk must have.
     #[cfg(test)]
     reserve: std::sync::atomic::AtomicU64,
+    /// Replaces the internal disk's free space, unless it is `u64::MAX`.
+    #[cfg(test)]
+    free: std::sync::atomic::AtomicU64,
 }
 
 impl Store {
@@ -388,10 +468,13 @@ impl Store {
         let store = Self {
             root,
             idle_cap: None,
+            only: None,
             #[cfg(test)]
             skew: 0.into(),
             #[cfg(test)]
             reserve: 0.into(),
+            #[cfg(test)]
+            free: u64::MAX.into(),
         };
         for dir in [store.leases(), store.records(), store.left(), store.trash()] {
             make_dir(&dir)?;
@@ -404,6 +487,42 @@ impl Store {
     pub fn cap_idle(mut self, idle: u64) -> Self {
         self.idle_cap = Some(idle);
         self
+    }
+
+    /// The same store, with lifespans capped as `cap_idle` does.
+    pub fn capped(&self, idle: u64) -> Self {
+        Self {
+            root: self.root.clone(),
+            idle_cap: Some(idle),
+            only: self.only.clone(),
+            #[cfg(test)]
+            skew: self.skew.load(Ordering::Relaxed).into(),
+            #[cfg(test)]
+            reserve: self.reserve.load(Ordering::Relaxed).into(),
+            #[cfg(test)]
+            free: self.free.load(Ordering::Relaxed).into(),
+        }
+    }
+
+    /// Limits `reap` to these folders, such as those a dry run found. Each
+    /// is still checked, and stays unless it is still due.
+    pub fn only(mut self, folders: HashSet<Target>) -> Self {
+        self.only = Some(folders);
+        self
+    }
+
+    /// Whether `only` lets a reap consider the lease.
+    fn may_reap(&self, lease: &Lease) -> bool {
+        self.only.as_ref().is_none_or(|only| {
+            only.iter()
+                .any(|(id, left, _)| *id == lease.id && *left == lease.left)
+        })
+    }
+
+    /// Moves the clock forward by `seconds`.
+    #[cfg(test)]
+    pub fn advance(&self, seconds: u64) {
+        self.skew.fetch_add(seconds, Ordering::Relaxed);
     }
 
     #[cfg(not(test))]
@@ -451,6 +570,86 @@ impl Store {
         space::load(&self.root)
     }
 
+    /// The internal disk's free space.
+    #[cfg(not(test))]
+    fn raw_free(&self) -> Result<u64> {
+        space::free(&self.root)
+    }
+
+    #[cfg(test)]
+    fn raw_free(&self) -> Result<u64> {
+        match self.free.load(Ordering::Relaxed) {
+            u64::MAX => space::free(&self.root),
+            free => Ok(free),
+        }
+    }
+
+    /// The internal disk's free space, plus what cleanup deleted there that
+    /// Time Machine's local snapshots may still hold.
+    fn local_free(&self, now: u64) -> Result<u64> {
+        let free = self.raw_free()?;
+        let pending = usage::freed(&self.root).map_or(0, |freed| freed.pending(free, now));
+        Ok(free.saturating_add(pending))
+    }
+
+    /// The free space to keep on the internal disk. Tests do not depend on
+    /// the machine's free space unless they set a floor.
+    fn floor(&self) -> Result<u64> {
+        let local = space::load_local(&self.root)?;
+        if cfg!(test) && local.min_free.is_none() {
+            return Ok(0);
+        }
+        Ok(local.min_free(space::disk_size(&self.root)?))
+    }
+
+    /// The most bytes the folders in the sublet folder should use.
+    pub fn local_limit(&self) -> Result<Option<u64>> {
+        Ok(space::load_local(&self.root)?.limit(!self.spaces()?.is_empty()))
+    }
+
+    /// Fails unless a folder may be in the sublet folder. The floor applies to
+    /// every lease there, and the limit only to one that is new there.
+    /// `skipped` says why each space was passed over.
+    fn check_local(&self, renewal: bool, skipped: &[String], now: u64) -> Result<()> {
+        let others = match skipped.is_empty() {
+            true => String::new(),
+            false => format!(", and {}", skipped.join(", and ")),
+        };
+        let free = self.local_free(now)?;
+        let floor = self.floor()?;
+        if free < floor {
+            bail!(
+                "nothing was leased, because the internal disk has {} free and Sublet keeps {} \
+                 free there{others}. Tell the user",
+                text::bytes(free),
+                text::bytes(floor)
+            );
+        }
+        if renewal {
+            return Ok(());
+        }
+        let Some(limit) = self.local_limit()? else {
+            return Ok(());
+        };
+        let used = match usage::place(&self.root, usage::LOCAL_KEY, now) {
+            Some(used) => used,
+            None => match self.used(None, now) {
+                Ok(used) => used,
+                // A folder that cannot be measured does not make it full.
+                Err(_) => return Ok(()),
+            },
+        };
+        if used >= limit {
+            bail!(
+                "nothing was leased, because leases on the internal disk use {} and their limit \
+                 is {}{others}. Tell the user",
+                text::bytes(used),
+                text::bytes(limit)
+            );
+        }
+        Ok(())
+    }
+
     /// The space that has the lease's folder, or `None` for the sublet folder.
     pub fn space(&self, lease: &Lease) -> Result<Option<Space>> {
         let Some(id) = &lease.space else {
@@ -492,83 +691,221 @@ impl Store {
     }
 
     fn record(&self, lease: &Lease) -> PathBuf {
-        match (&lease.space, lease.left) {
-            (Some(space), true) => self.left().join(format!("{space}-{}.json", lease.id)),
-            _ => self.records().join(format!("{}.json", lease.id)),
+        match lease.left {
+            true => self.left_record(lease.space.as_deref(), &lease.id),
+            false => self.records().join(format!("{}.json", lease.id)),
         }
     }
 
-    /// What the leased folders on a space use.
-    pub fn used(&self, space: &Space, now: u64) -> Result<u64> {
+    /// The record of a folder left on a space, or in the sublet folder when
+    /// `space` is `None`.
+    fn left_record(&self, space: Option<&str>, id: &str) -> PathBuf {
+        let place = space.unwrap_or(LOCAL);
+        self.left().join(format!("{place}-{id}.json"))
+    }
+
+    /// What the leased folders and the trash on a space use, or on the sublet
+    /// folder when `space` is `None`. Fails on the first folder that cannot
+    /// be measured within `USED_LIMIT` overall.
+    pub fn used(&self, space: Option<&Space>, now: u64) -> Result<u64> {
         let (mut leases, _) = self.list()?;
         leases.extend(self.list_left()?.0);
-        let mut bytes: u64 = 0;
-        for lease in leases {
-            if lease.space.as_deref() == Some(&space.id) {
-                bytes = bytes.saturating_add(self.scan(&lease, now)?.bytes);
-            }
-        }
+        let place = space.map(|space| &space.id);
+        let dir = space.map_or_else(|| self.leases(), Space::leases);
         // What could not be removed still takes up space.
-        let trash = space.trash();
-        let deadline = Instant::now() + SCAN_LIMIT;
-        let trash = run::limited(SCAN_LIMIT, move || scan::scan_until(&trash, now, deadline))?;
-        Ok(bytes.saturating_add(trash.bytes))
+        let trash = space.map_or_else(|| self.trash(), Space::trash);
+        let mut paths: Vec<(PathBuf, bool)> = leases
+            .iter()
+            .filter(|lease| lease.space.as_ref() == place)
+            .map(|lease| (dir.join(&lease.id), true))
+            .collect();
+        paths.push((trash, false));
+        let deadline = Instant::now() + USED_LIMIT;
+        let on_space = space.is_some();
+        let (mut bytes, mut error) = (0_u64, None);
+        run::each(
+            &paths,
+            run::MEASURERS,
+            |(path, may_be_missing)| measure(path, *may_be_missing, now, deadline, on_space),
+            |_, result| match result {
+                Ok(size) => {
+                    bytes = bytes.saturating_add(size);
+                    true
+                }
+                Err(e) => {
+                    error = Some(e);
+                    false
+                }
+            },
+        );
+        match error {
+            Some(e) => Err(e),
+            None => Ok(bytes),
+        }
+    }
+
+    /// Whether a space can take a new folder. The error says why not.
+    fn has_room(&self, space: &Space, now: u64) -> Result<(), String> {
+        check_space(space).map_err(|e| short(space, &e))?;
+        if space.free().map_err(|e| short(space, &e))? < self.reserve() {
+            return Err(format!("storage space {} is almost full", space.name));
+        }
+        let Some(limit) = space.limit else {
+            return Ok(());
+        };
+        // Its folders cannot use more than the whole disk does.
+        if space::disk_used(&space.path).is_ok_and(|used| used < limit) {
+            return Ok(());
+        }
+        let over = || {
+            Err(format!(
+                "storage space {} is over its limit of {}",
+                space.name,
+                text::bytes(limit)
+            ))
+        };
+        if let Some(used) = usage::place(&self.root, &space.id, now) {
+            return if used < limit { Ok(()) } else { over() };
+        }
+        match self.used(Some(space), now) {
+            Ok(used) if used >= limit => over(),
+            // A folder that cannot be measured does not make it full.
+            _ => Ok(()),
+        }
     }
 
     /// Where a folder goes: the first space that is available and not full, or
-    /// the sublet folder. `current` is where the folder is now, and the reason
-    /// is why it cannot stay.
-    fn pick(&self, current: Option<&Option<String>>) -> Result<(Option<String>, Option<String>)> {
+    /// the sublet folder. `current` is where the folder of `lease_id` is now.
+    fn pick(&self, lease_id: &str, current: Option<&Option<String>>) -> Result<Placement> {
         let spaces = self.spaces()?;
-        let mut reason = None;
+        let mut moved = None;
+        let mut skipped = Vec::new();
         if let Some(current) = current {
             let Some(id) = current else {
-                return Ok((None, None));
+                let placement = self.pick_from_local(lease_id, &spaces);
+                if placement.space.is_none() {
+                    self.check_local(true, &placement.skipped, self.now())?;
+                }
+                return Ok(placement);
             };
             let space = spaces
                 .iter()
                 .find(|space| space.id == *id)
                 .context("the storage space of this lease is not known")?;
-            let ready = space.check_writable().and_then(|()| {
-                ensure!(
-                    space.free()? >= self.reserve(),
-                    "storage space {} is almost full",
-                    space.name
-                );
-                Ok(())
-            });
+            let ready = check_space(space)
+                .map_err(|e| short(space, &e))
+                .and_then(|()| match space.free() {
+                    Ok(free) if free >= self.reserve() => Ok(()),
+                    Ok(_) => Err(format!("storage space {} is almost full", space.name)),
+                    Err(e) => Err(short(space, &e)),
+                });
             match ready {
-                Ok(()) => return Ok((Some(id.clone()), None)),
-                Err(e) => reason = Some(format!("{e:#}")),
+                Ok(()) => {
+                    return Ok(Placement {
+                        space: Some(id.clone()),
+                        moved: None,
+                        skipped,
+                    });
+                }
+                Err(why) => {
+                    skipped.push(why.clone());
+                    moved = Some(why);
+                }
             }
         }
+        let now = self.now();
         for space in &spaces {
-            if reason.is_some() && current.is_some_and(|id| id.as_deref() == Some(&space.id)) {
+            if moved.is_some() && current.is_some_and(|id| id.as_deref() == Some(&space.id)) {
                 continue;
             }
-            let has_room = || -> Result<bool> {
-                space.check_writable()?;
-                Ok(space.free()? >= self.reserve()
-                    && match space.limit {
-                        Some(limit) => self.used(space, self.now())? < limit,
-                        None => true,
-                    })
-            };
-            // One that cannot be measured is treated as full.
-            if has_room().unwrap_or(false) {
-                return Ok((Some(space.id.clone()), reason));
+            match self.has_room(space, now) {
+                Ok(()) => {
+                    return Ok(Placement {
+                        space: Some(space.id.clone()),
+                        moved,
+                        skipped: Vec::new(),
+                    });
+                }
+                Err(why) => skipped.push(why),
             }
         }
         // Moving to a disk that is just as full would only lose the files.
         if let Some(Some(id)) = current
-            && space::free(&self.root)? < self.reserve()
+            && self.raw_free()? < self.reserve().max(self.floor()?)
             && spaces
                 .iter()
                 .any(|space| space.id == *id && space.check_writable().is_ok())
         {
-            return Ok((Some(id.clone()), None));
+            return Ok(Placement {
+                space: Some(id.clone()),
+                moved: None,
+                skipped: Vec::new(),
+            });
         }
-        Ok((None, reason))
+        // Taking back the folder it left here adds nothing.
+        let taken_back = current.is_some() && self.left_record(None, lease_id).exists();
+        self.check_local(taken_back, &skipped, now)?;
+        Ok(Placement {
+            space: None,
+            moved,
+            skipped,
+        })
+    }
+
+    /// Where a lease in the sublet folder goes: the first space with room,
+    /// unless a process uses its folder or it holds a git checkout. Otherwise
+    /// it stays.
+    fn pick_from_local(&self, id: &str, spaces: &[Space]) -> Placement {
+        let now = self.now();
+        let mut skipped = Vec::new();
+        let old = self.leases().join(id);
+        for space in spaces {
+            if let Err(why) = self.has_room(space, now) {
+                skipped.push(why);
+                continue;
+            }
+            // A checkout can hold work that exists nowhere else.
+            if has_checkout(&old) {
+                skipped.push(format!(
+                    "it has a git checkout, so it does not move to storage space {} by itself; \
+                     push its work and release it to start over there",
+                    space.name
+                ));
+                break;
+            }
+            match procs::in_use(&self.leases()) {
+                Ok(busy) => match busy.get(id) {
+                    None => {
+                        return Placement {
+                            space: Some(space.id.clone()),
+                            moved: Some(format!(
+                                "it moved from the internal disk to storage space {}. The old \
+                                 folder, {}, is deleted after an hour without use",
+                                space.name,
+                                old.display()
+                            )),
+                            skipped,
+                        };
+                    }
+                    Some(process) => skipped.push(format!(
+                        "it is in use by {process}, so it moves to storage space {} at a later \
+                         lease call",
+                        space.name
+                    )),
+                },
+                Err(e) => {
+                    skipped.push(format!(
+                        "Sublet could not check whether it is in use: {e:#}"
+                    ));
+                }
+            }
+            break;
+        }
+        Placement {
+            space: None,
+            moved: None,
+            skipped,
+        }
     }
 
     /// Drops the records of a space's folders. The caller holds the lock.
@@ -673,7 +1010,7 @@ impl Store {
         idle: Option<u64>,
         until: Option<Until>,
     ) -> Result<(Lease, PathBuf)> {
-        let leased = self.lease_as(cwd, name, idle, until, None)?;
+        let leased = self.lease_as(cwd, name, idle, until, None, None)?;
         Ok((leased.lease, leased.path))
     }
 
@@ -684,6 +1021,7 @@ impl Store {
         name: Option<&str>,
         idle: Option<u64>,
         until: Option<Until>,
+        max: Option<u64>,
         agent: Option<String>,
     ) -> Result<Leased> {
         let (project, inside) = self.project(cwd)?;
@@ -692,6 +1030,7 @@ impl Store {
             (1..=64).contains(&name.chars().count()) && !name.chars().any(char::is_control),
             "a name must have 1 to 64 characters and no control characters"
         );
+        ensure!(max != Some(0), "a max must be more than 0");
         ensure!(
             project.to_str().is_some(),
             "the project path is not valid UTF-8"
@@ -703,11 +1042,11 @@ impl Store {
             None => self.load(&id).is_ok_and(|lease| lease.merge.is_some()),
         };
         let mut tries = 0;
-        let (_lock, existing, bound, (space, moved)) = loop {
+        let (_lock, existing, bound, picked) = loop {
             let bound = wanted.then(|| merge::bind(&project, self.now()));
             // Looking at disks can be slow too.
             let before = self.load(&id).ok().map(|lease| lease.space);
-            let picked = self.pick(before.as_ref())?;
+            let picked = self.pick(&id, before.as_ref())?;
             let lock = self.lock()?;
             let existing = match self.load(&id) {
                 Ok(lease) => Some(lease),
@@ -724,7 +1063,7 @@ impl Store {
                 continue;
             }
             // Another call leased or moved it, or removed the space.
-            let known = match &picked.0 {
+            let known = match &picked.space {
                 Some(id) => self.spaces()?.iter().any(|space| space.id == *id),
                 None => true,
             };
@@ -733,7 +1072,7 @@ impl Store {
             }
             // The disk went away meanwhile, so choose again.
             if tries < 3
-                && let Some(id) = &picked.0
+                && let Some(id) = &picked.space
                 && let Some(space) = self.spaces()?.iter().find(|space| space.id == *id)
                 && space.check().is_err()
             {
@@ -786,7 +1125,8 @@ impl Store {
             last_lease: self.now(),
             agent: agent.or(existing.as_ref().and_then(|lease| lease.agent.clone())),
             merge,
-            space,
+            space: picked.space,
+            max: max.or(existing.as_ref().and_then(|lease| lease.max)),
             left: false,
         };
         self.verify(&lease)?;
@@ -796,7 +1136,7 @@ impl Store {
             left: true,
             ..lease.clone()
         };
-        let left = self.record(&left).exists() && lease.space.is_some();
+        let left = self.record(&left).exists();
         let is_here = existing
             .as_ref()
             .is_some_and(|old| old.space == lease.space);
@@ -840,12 +1180,25 @@ impl Store {
                 ..lease.clone()
             }));
         }
+        let skipped = match lease.space {
+            None => picked.skipped,
+            Some(_) => Vec::new(),
+        };
+        // Only cleanup measures folders. A new folder has no size yet. A size
+        // is saved by lease ID, so a folder taken back from another place
+        // would get the size of the folder the lease just left.
+        let size = is_here
+            .then(|| usage::lease(&self.root, &lease.id, self.now()))
+            .flatten();
         Ok(Leased {
+            max: self.max_of(&lease).ok().flatten(),
+            size,
             lease,
             path,
             untracked: note,
-            moved,
+            moved: picked.moved,
             taken_back: has_files && !is_here,
+            skipped,
         })
     }
 
@@ -856,8 +1209,25 @@ impl Store {
             idle: QUIET,
             last_lease: self.now(),
             merge: None,
+            max: None,
             ..lease.clone()
         }
+    }
+
+    /// The cap that applies to a folder: the smaller of the lease's own and
+    /// the default of its place. None for a folder its lease left.
+    pub fn max_of(&self, lease: &Lease) -> Result<Option<u64>> {
+        if lease.left {
+            return Ok(None);
+        }
+        let place = match self.space(lease)? {
+            Some(space) => space.max,
+            None => space::load_local(&self.root)?.max(),
+        };
+        Ok(match (lease.max, place) {
+            (Some(own), Some(place)) => Some(own.min(place)),
+            (own, place) => own.or(place),
+        })
     }
 
     /// Changes a lifespan if the lease still has the folder that was shown.
@@ -931,6 +1301,7 @@ impl Store {
         let shown = found.into_iter().map(|(folder, lease)| Shown {
             folder,
             orphan: lease.is_orphan(),
+            max: self.max_of(&lease).ok().flatten(),
             lease,
         });
         Ok((shown.collect(), bad))
@@ -952,15 +1323,19 @@ impl Store {
         Self::parse(id, &text)
     }
 
-    /// Reads the record of a folder that was left on a space. One whose folder
-    /// its lease uses again counts as missing.
-    fn load_left(&self, space: &str, id: &str) -> Result<Lease> {
-        ensure!(is_id(id) && is_id(space), "{id:?} is not a lease ID");
-        let path = self.left().join(format!("{space}-{id}.json"));
+    /// Reads the record of a folder that was left on a space, or in the sublet
+    /// folder when `space` is `None`. One whose folder its lease uses again
+    /// counts as missing.
+    fn load_left(&self, space: Option<&str>, id: &str) -> Result<Lease> {
+        ensure!(
+            is_id(id) && space.is_none_or(is_id),
+            "{id:?} is not a lease ID"
+        );
+        let path = self.left_record(space, id);
         let text = fs::read(&path).with_context(|| format!("no folder {id} was left"))?;
         let mut lease = Self::parse(id, &text)?;
         ensure!(
-            lease.space.as_deref() == Some(space) && lease.merge.is_none(),
+            lease.space.as_deref() == space && lease.merge.is_none(),
             "the record for {id} is not valid"
         );
         match self.load(id) {
@@ -976,9 +1351,9 @@ impl Store {
     }
 
     fn reload(&self, lease: &Lease) -> Result<Lease> {
-        match &lease.space {
-            Some(space) if lease.left => self.load_left(space, &lease.id),
-            _ => self.load(&lease.id),
+        match lease.left {
+            true => self.load_left(lease.space.as_deref(), &lease.id),
+            false => self.load(&lease.id),
         }
     }
 
@@ -992,6 +1367,7 @@ impl Store {
                 && duration::is_valid(lease.idle)
                 && lease.agent.as_deref().is_none_or(agent::is_valid)
                 && lease.space.as_deref().is_none_or(is_id)
+                && lease.max.is_none_or(|max| max > 0)
                 && lease
                     .merge
                     .as_ref()
@@ -1015,8 +1391,11 @@ impl Store {
     /// Every folder that its lease no longer uses.
     fn list_left(&self) -> Result<(Vec<Lease>, BadRecords)> {
         Self::list_in(&self.left(), |name| {
+            if let Some(id) = name.strip_prefix(LOCAL).and_then(|id| id.strip_prefix('-')) {
+                return self.load_left(None, id);
+            }
             let (space, id) = name.split_at_checked(16).unwrap_or_default();
-            self.load_left(space, id.strip_prefix('-').unwrap_or_default())
+            self.load_left(Some(space), id.strip_prefix('-').unwrap_or_default())
         })
     }
 
@@ -1103,7 +1482,11 @@ impl Store {
         Ok(match trashed {
             None => Released::Forgotten,
             Some(trashed) => match remove_on(space.as_ref(), &trashed) {
-                Ok(()) => Released::Deleted(bytes),
+                Ok(()) => {
+                    let key = space.as_ref().map_or(usage::LOCAL_KEY, |space| &space.id);
+                    usage::forget(&self.root, key, id, bytes);
+                    Released::Deleted(bytes)
+                }
                 Err(e) => Released::Trashed(format!("{e:#}")),
             },
         })
@@ -1127,9 +1510,30 @@ impl Store {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         };
+        // Sizes measured from here on are saved unless a release changes them.
+        let since = usage::mark(&self.root);
         // The sublet folder is finished before other disks are touched.
-        for on_spaces in [false, true] {
-            self.reap_part(on_spaces, dry_run, github, &mut report)?;
+        let mut sizes = Vec::new();
+        let mut gone = Gone::default();
+        let start = self.raw_free().ok();
+        let mut note = |outcome: Outcome| {
+            gone.note(&outcome);
+            report(outcome);
+        };
+        self.reap_part(false, dry_run, github, &mut sizes, &mut note)?;
+        // Spaces must still be cleaned up.
+        if let Err(e) = self.relieve(dry_run, start, &mut gone, &mut report) {
+            report(kept(self.leases().display(), &e));
+        }
+        // A deleted folder must not pass its size to a new one with its ID.
+        sizes.retain(|(id, _)| !gone.folders.contains(&(id.clone(), false)));
+        let mut note = |outcome: Outcome| {
+            gone.note(&outcome);
+            report(outcome);
+        };
+        self.reap_part(true, dry_run, github, &mut sizes, &mut note)?;
+        if !dry_run {
+            self.refresh_usage(since, &sizes, &gone.places);
         }
         if let Some(reason) = &github.stopped {
             report(Outcome::Unchecked(reason.clone()));
@@ -1137,11 +1541,203 @@ impl Store {
         Ok(())
     }
 
+    /// Measures each place with a limit again once its total is old, so that
+    /// a lease call rarely has to. Saves those totals with `sizes`, the sizes
+    /// of leases measured in this run since `since`. `changed` has the places
+    /// where folders were deleted, by space ID or `None`, so their totals are
+    /// old now.
+    fn refresh_usage(
+        &self,
+        since: usage::Mark,
+        sizes: &[(String, u64)],
+        changed: &HashSet<Option<String>>,
+    ) {
+        let now = self.now();
+        let measuring = usage::mark(&self.root);
+        let spaces = self.spaces().unwrap_or_default();
+        let local = self.local_limit().ok().flatten();
+        let limited = spaces
+            .iter()
+            .filter(|space| space.limit.is_some() && space.check().is_ok())
+            .map(|space| (space.id.clone(), Some(space)));
+        let local = local.map(|_| (usage::LOCAL_KEY.to_string(), None));
+        let mut measured = Vec::new();
+        for (key, space) in local.into_iter().chain(limited) {
+            let changed = changed.contains(&space.map(|space| space.id.clone()));
+            if !changed
+                && usage::place_age(&self.root, &key, now).is_some_and(|age| age < usage::REFRESH)
+            {
+                continue;
+            }
+            if let Ok(bytes) = self.used(space, now) {
+                measured.push((key, bytes));
+            }
+        }
+        if !measured.is_empty() {
+            usage::record(&self.root, measuring, &measured, &[], now);
+        }
+        if !sizes.is_empty() {
+            usage::record(&self.root, since, &[], sizes, now);
+        }
+    }
+
+    /// Deletes folders in the sublet folder while the internal disk is below
+    /// its floor or over its limit. Only folders that are not in use and were
+    /// not used for an hour go: left folders first, then the least recently
+    /// used. `start` is the free space before the pass before, and `gone` is
+    /// what that pass deleted, or would delete. `gone` gets what this
+    /// deletes.
+    ///
+    /// Free space is not read again after a deletion, because Time Machine's
+    /// local snapshots can keep deleted files for a day. So the bytes that
+    /// free space does not show yet are saved for the next runs. Only bytes
+    /// that deleting gives back count: not those of files linked from
+    /// outside the folder or cloned from elsewhere, such as from a package
+    /// cache.
+    fn relieve(
+        &self,
+        dry_run: bool,
+        start: Option<u64>,
+        gone: &mut Gone,
+        report: &mut impl FnMut(Outcome),
+    ) -> Result<()> {
+        let now = self.now();
+        let free = self.raw_free()?;
+        let saved = usage::freed(&self.root);
+        let earlier = saved.as_ref().map_or(0, |freed| freed.pending(free, now));
+        // What the pass before deleted, beyond what free space rose by since.
+        let before = gone
+            .freed
+            .saturating_sub(free.saturating_sub(start.unwrap_or(free)));
+        let free0 = free.saturating_add(earlier).saturating_add(before);
+        let freed = self.relieve_from(dry_run, free0, gone, report)?;
+        if !dry_run {
+            // Each deletion counts for a day from when it happened.
+            let record =
+                usage::Freed::next(saved.as_ref(), free, now, before.saturating_add(freed));
+            usage::record_freed(&self.root, record);
+        }
+        Ok(())
+    }
+
+    /// Deletes as `relieve` does, from the free space `free0`, and returns
+    /// the bytes that the deletions give back.
+    fn relieve_from(
+        &self,
+        dry_run: bool,
+        free0: u64,
+        gone: &mut Gone,
+        report: &mut impl FnMut(Outcome),
+    ) -> Result<u64> {
+        let now = self.now();
+        let floor = self.floor()?;
+        let limit = self.local_limit()?;
+        // A dry run deleted nothing, so count what it would have deleted.
+        let pending = if dry_run { gone.bytes } else { 0 };
+        let used0 = match limit {
+            None => None,
+            Some(_) => match usage::place(&self.root, usage::LOCAL_KEY, now) {
+                // The saved total is from before this run.
+                Some(used) => Some(used.saturating_sub(gone.bytes)),
+                None => self.used(None, now).ok().map(|u| u.saturating_sub(pending)),
+            },
+        };
+        let over = match (limit, used0) {
+            (Some(limit), Some(used)) => used.saturating_sub(limit),
+            _ => 0,
+        };
+        // Free space rises only by what deletions give back, while the limit
+        // counts every byte of the folders.
+        let lacking = floor.saturating_sub(free0);
+        let (mut freed, mut dropped) = (0_u64, 0_u64);
+        let done = |freed: u64, dropped: u64| freed >= lacking && dropped >= over;
+        if done(0, 0) {
+            return Ok(0);
+        }
+        let (mut leases, _) = self.list()?;
+        leases.extend(self.list_left()?.0);
+        let mut quiet: Vec<(Lease, u64, bool)> = leases
+            .into_iter()
+            .filter(|lease| lease.space.is_none() && !gone.has(lease) && self.may_reap(lease))
+            .filter(|lease| matches!(self.folder(lease), Ok(Some(_))))
+            .filter_map(|lease| {
+                let scan = self.scan(&lease, now).ok()?;
+                let last_used = lease.last_used(&scan, now);
+                (now.saturating_sub(last_used) >= QUIET).then_some((
+                    lease,
+                    last_used,
+                    gives_little(&scan),
+                ))
+            })
+            .collect();
+        quiet.sort_by_key(|(lease, last_used, _)| (!lease.left, *last_used));
+        let busy = match procs::in_use(&self.leases()) {
+            Ok(busy) => busy,
+            Err(e) => {
+                report(kept(self.leases().display(), &e));
+                return Ok(0);
+            }
+        };
+        let mut shared = false;
+        for (lease, _, little) in quiet {
+            if done(freed, dropped) {
+                break;
+            }
+            if busy.contains_key(&lease.id) {
+                continue;
+            }
+            // Only the floor is left, and deleting this folder would not raise
+            // free space, such as one linked from a package store.
+            if little && dropped >= over {
+                shared = true;
+                continue;
+            }
+            let outcome = match self.reap_one(&lease, dry_run, Some(Reason::Pressure)) {
+                Ok(Some(outcome)) => outcome,
+                Ok(None) => continue,
+                Err(e) => kept(&lease.id, &e),
+            };
+            if let Outcome::Deleted(deleted) | Outcome::WouldDelete(deleted) = &outcome {
+                freed = freed.saturating_add(deleted.freed);
+                dropped = dropped.saturating_add(deleted.bytes);
+            }
+            gone.note(&outcome);
+            report(outcome);
+        }
+        if done(freed, dropped) {
+            return Ok(freed);
+        }
+        let free = free0.saturating_add(freed);
+        let message = match (limit, used0) {
+            (Some(limit), Some(used)) if free >= floor => format!(
+                "leases on the internal disk use {}, over their limit of {}, and the others are \
+                 in use or were used in the last hour",
+                text::bytes(used.saturating_sub(dropped)),
+                text::bytes(limit)
+            ),
+            _ => format!(
+                "the internal disk has {} free, below the {} that Sublet keeps free, and the \
+                 other leases there are in use, were used in the last hour{}",
+                text::bytes(free),
+                text::bytes(floor),
+                match shared {
+                    true => ", or share most of their files with folders outside them",
+                    false => "",
+                }
+            ),
+        };
+        report(Outcome::LowSpace(message));
+        Ok(freed)
+    }
+
+    /// Cleans up the sublet folder, or the spaces. Adds the sizes of the
+    /// folders it measured and kept to `sizes`.
     fn reap_part(
         &self,
         on_spaces: bool,
         dry_run: bool,
         github: &mut GitHub,
+        sizes: &mut Vec<(String, u64)>,
         mut report: &mut impl FnMut(Outcome),
     ) -> Result<()> {
         let mut away = HashSet::new();
@@ -1169,7 +1765,7 @@ impl Store {
         for (name, error) in bad.into_iter().filter(|_| !on_spaces) {
             report(kept(name, &error));
         }
-        leases.retain(|lease| lease.space.is_some() == on_spaces);
+        leases.retain(|lease| lease.space.is_some() == on_spaces && self.may_reap(lease));
         let local = (!on_spaces).then_some(None);
         for space in local.into_iter().chain(ready.iter().map(Some)) {
             match self.unrecorded(space) {
@@ -1205,7 +1801,7 @@ impl Store {
                 continue;
             }
             let checked = self.check_merge(&mut lease, dry_run, github, &mut report);
-            let due_now = checked.and_then(|note| Ok((note, self.due(&lease, true)?)));
+            let due_now = checked.and_then(|note| Ok((note, self.due(&lease, true, None)?)));
             match due_now {
                 // Every deletion after a merge needs an answer from this run.
                 Ok((Some(reason), Due::Yes(found)))
@@ -1216,18 +1812,24 @@ impl Store {
                         reason,
                     });
                 }
-                Ok((_, Due::Yes(_))) => due.push(lease),
+                Ok((_, Due::Yes(found))) => due.push((lease, found.bytes)),
                 Ok((_, Due::Blocked(reason))) => report(Outcome::Busy {
                     what: lease.id,
                     reason,
                 }),
-                Ok((note, Due::No(left, at_least))) => {
-                    let mut reason = format!("{} left", duration::format(left));
-                    if at_least {
+                Ok((note, Due::No(not_due))) => {
+                    let mut reason = format!("{} left", duration::format(not_due.left));
+                    if not_due.at_least {
                         reason = format!("at least {reason}");
                     }
                     if let Some(note) = note.or_else(|| lease.merge_note()) {
                         reason = format!("{reason}; {note}");
+                    }
+                    if let Some(note) = not_due.note {
+                        reason = format!("{reason}; {note}");
+                    }
+                    if let Some(bytes) = not_due.bytes.filter(|_| !lease.left) {
+                        sizes.push((lease.id.clone(), bytes));
                     }
                     report(Outcome::Fresh {
                         what: lease.id,
@@ -1247,7 +1849,14 @@ impl Store {
             }
         }
         let mut checked: HashMap<Option<String>, Result<procs::InUse, String>> = HashMap::new();
-        for lease in due {
+        for (lease, bytes) in due {
+            // A folder that stays keeps its size. One that goes must not pass
+            // its size to a new folder with the same ID.
+            let mut stays = |lease: &Lease| {
+                if !lease.left {
+                    sizes.push((lease.id.clone(), bytes));
+                }
+            };
             if lease.space.as_ref().is_some_and(|id| away.contains(id)) {
                 report(Outcome::Fresh {
                     what: lease.id,
@@ -1278,13 +1887,17 @@ impl Store {
                 None => continue,
             };
             if let Some(process) = busy.get(&lease.id) {
+                stays(&lease);
                 report(Outcome::Busy {
                     what: lease.id,
                     reason: format!("in use by {process}"),
                 });
                 continue;
             }
-            let result = self.reap_one(&lease, dry_run);
+            let result = self.reap_one(&lease, dry_run, None);
+            if matches!(&result, Ok(None | Some(Outcome::Busy { .. }))) {
+                stays(&lease);
+            }
             if matches!(&result, Err(_) | Ok(Some(Outcome::Trashed { .. })))
                 && let Ok(Some(space)) = self.space(&lease)
                 && space.check().is_err()
@@ -1424,7 +2037,7 @@ impl Store {
             let id = space.map(|space| &space.id);
             // A record that cannot be read is reported already.
             let here = main && self.load(&name).map_or(true, |l| l.space.as_ref() == id)
-                || id.is_some_and(|id| self.left().join(format!("{id}-{name}.json")).exists());
+                || self.left_record(id.map(String::as_str), &name).exists();
             if !here {
                 names.push(name);
             }
@@ -1439,33 +2052,86 @@ impl Store {
     }
 
     /// Whether the lease is due, with the folder's scan.
-    /// `check_branch` also looks for newer work after a merge.
-    fn due(&self, lease: &Lease, check_branch: bool) -> Result<Due> {
+    /// `check_branch` also looks for newer work after a merge. With `force`,
+    /// a folder not used for an hour is due for that reason.
+    fn due(&self, lease: &Lease, check_branch: bool, force: Option<Reason>) -> Result<Due> {
+        let orphan = !lease.left && lease.is_orphan();
+        let mut idle = self.idle_cap.map_or(lease.idle, |cap| cap.min(lease.idle));
+        if orphan {
+            idle = idle.min(QUIET);
+        }
         let capped;
-        let lease = match self.idle_cap {
-            Some(cap) if cap < lease.idle => {
-                capped = Lease {
-                    idle: cap,
-                    ..lease.clone()
-                };
-                &capped
-            }
-            _ => lease,
+        let lease = if idle < lease.idle {
+            capped = Lease {
+                idle,
+                ..lease.clone()
+            };
+            &capped
+        } else {
+            lease
         };
         self.verify(lease)?;
+        // Settings that cannot be read fail the run elsewhere. They must not
+        // keep idle folders here.
+        let max = self.max_of(lease).ok().flatten();
         let now = self.now();
         let left = |last_used| lease.due_at(last_used).saturating_sub(now);
+        let mut notes = Vec::new();
+        if orphan {
+            notes.push("its project is gone".to_string());
+        }
         let leased_at = lease.leased_at(now);
-        if !lease.is_due(leased_at, now) {
+        let due_before_scan = lease.is_due(leased_at, now);
+        if !due_before_scan && max.is_none() && force.is_none() {
             // Without a scan, newer use of the folder is not counted.
-            return Ok(Due::No(left(leased_at), true));
+            return Ok(Due::no(left(leased_at), true, notes, None));
         }
-        let scan = self.scan(lease, now)?;
+        let scan = match self.scan(lease, now) {
+            Ok(scan) => scan,
+            // It was only measured for its max.
+            Err(e) if !due_before_scan => {
+                notes.push(format!("could not measure it: {e:#}"));
+                return Ok(Due::no(left(leased_at), true, notes, None));
+            }
+            Err(e) => return Err(e),
+        };
         let last_used = lease.last_used(&scan, now);
-        if !lease.is_due(last_used, now) {
-            return Ok(Due::No(left(last_used), false));
+        let unused = now.saturating_sub(last_used);
+        if let Some(reason) = force {
+            if unused < QUIET {
+                return Ok(Due::no(QUIET - unused, false, notes, Some(scan.bytes)));
+            }
+            return Ok(Due::Yes(Found {
+                bytes: scan.bytes,
+                own: scan.own,
+                reason,
+                folder: self.folder(lease)?,
+            }));
         }
-        let reason = lease.reason(last_used, now);
+        let over = max.filter(|max| scan.bytes > *max);
+        let oversize = |max| {
+            Ok(Due::Yes(Found {
+                bytes: scan.bytes,
+                own: scan.own,
+                reason: Reason::Oversize(max),
+                folder: self.folder(lease)?,
+            }))
+        };
+        if !lease.is_due(last_used, now) {
+            let mut left = left(last_used);
+            if let Some(max) = over {
+                if unused >= OVERSIZE_QUIET {
+                    return oversize(max);
+                }
+                left = left.min(OVERSIZE_QUIET - unused);
+                notes.push(format!("over its max of {}", text::bytes(max)));
+            }
+            return Ok(Due::no(left, false, notes, Some(scan.bytes)));
+        }
+        let reason = match orphan {
+            true => Reason::Orphaned,
+            false => lease.reason(last_used, now),
+        };
         if check_branch && matches!(reason, Reason::Merged(_)) {
             let binding = lease.merge.as_ref().and_then(|m| m.binding.as_ref());
             let blocked = match binding {
@@ -1473,18 +2139,29 @@ impl Store {
                 None => Some("no branch is tracked".into()),
             };
             if let Some(why) = blocked {
-                return Ok(Due::Blocked(why));
+                // Its size alone ends it, whatever its branch holds.
+                return match over {
+                    Some(max) if unused >= OVERSIZE_QUIET => oversize(max),
+                    _ => Ok(Due::Blocked(why)),
+                };
             }
         }
         Ok(Due::Yes(Found {
             bytes: scan.bytes,
+            own: scan.own,
             reason,
             folder: self.folder(lease)?,
         }))
     }
 
-    /// Deletes a lease that was found due as `checked`.
-    fn reap_one(&self, checked: &Lease, dry_run: bool) -> Result<Option<Outcome>> {
+    /// Deletes a lease that was found due as `checked`. `force` is passed to
+    /// `due`.
+    fn reap_one(
+        &self,
+        checked: &Lease,
+        dry_run: bool,
+        force: Option<Reason>,
+    ) -> Result<Option<Outcome>> {
         let id = &checked.id;
         let lock = self.lock()?;
         let latest = match self.reload(checked) {
@@ -1507,7 +2184,7 @@ impl Store {
         }
         let lease = checked.clone();
         // Others wait for the lock, so Git runs only in the last check.
-        let Due::Yes(first) = self.due(&lease, false)? else {
+        let Due::Yes(first) = self.due(&lease, false, force)? else {
             return Ok(None);
         };
         if let Some(process) = procs::in_use(&self.leases_of(&lease)?)?.get(id) {
@@ -1517,9 +2194,9 @@ impl Store {
             }));
         }
         // The process check takes a second, so look for new activity again.
-        let found = match self.due(&lease, true)? {
+        let found = match self.due(&lease, true, force)? {
             Due::Yes(found) => found,
-            Due::No(..) => return Ok(None),
+            Due::No(_) => return Ok(None),
             Due::Blocked(reason) => {
                 return Ok(Some(Outcome::Busy {
                     what: id.clone(),
@@ -1527,7 +2204,9 @@ impl Store {
                 }));
             }
         };
-        if found.folder != first.folder {
+        let target = (id.clone(), lease.left, found.folder);
+        let allowed = self.only.as_ref().is_none_or(|only| only.contains(&target));
+        if found.folder != first.folder || !allowed {
             return Ok(None);
         }
         let path = self.path(&lease)?;
@@ -1535,7 +2214,9 @@ impl Store {
             path: path.clone(),
             lease,
             bytes: found.bytes,
+            freed: found.own,
             reason: found.reason,
+            folder: found.folder,
         };
         if dry_run {
             return Ok(Some(match found.folder {
@@ -1549,11 +2230,18 @@ impl Store {
         Ok(Some(match trashed {
             None => Outcome::Forgotten { lease, path },
             Some(trashed) => match remove_on(space.as_ref(), &trashed) {
-                Ok(()) => Outcome::Deleted(deleted(lease)),
+                Ok(()) => {
+                    // Cleanup measures this place again. A measurement that
+                    // began before must not be saved.
+                    let key = space.as_ref().map_or(usage::LOCAL_KEY, |space| &space.id);
+                    usage::deleted(&self.root, key, id);
+                    Outcome::Deleted(deleted(lease))
+                }
                 Err(e) => Outcome::Trashed {
                     deleted: Deleted {
                         // Unknown until the rest is gone.
                         bytes: 0,
+                        freed: 0,
                         ..deleted(lease)
                     },
                     reason: format!("{e:#}"),
@@ -1627,7 +2315,7 @@ impl Store {
         };
         fs::remove_file(self.record(lease))?;
         // One that the lease made invisible describes the same folder.
-        if let (Some(_), false) = (&lease.space, lease.left) {
+        if !lease.left {
             let _ = fs::remove_file(self.record(&Lease {
                 left: true,
                 ..lease.clone()
@@ -1637,9 +2325,18 @@ impl Store {
     }
 }
 
+/// Where `pick` puts a folder.
+struct Placement {
+    /// The space's ID, or `None` for the sublet folder.
+    space: Option<String>,
+    /// Why the folder cannot stay where it is.
+    moved: Option<String>,
+    /// Why each space before the chosen place was passed over.
+    skipped: Vec<String>,
+}
+
 /// A leased folder.
 pub struct Leased {
-    #[cfg_attr(not(test), expect(dead_code))]
     pub lease: Lease,
     pub path: PathBuf,
     /// Why a merge cannot be tracked, if asked to.
@@ -1648,6 +2345,13 @@ pub struct Leased {
     pub moved: Option<String>,
     /// The folder was waiting to be deleted, and still has its files.
     pub taken_back: bool,
+    /// The cap that applies to the folder.
+    pub max: Option<u64>,
+    /// The folder's size when cleanup last measured it.
+    pub size: Option<u64>,
+    /// Why each space was passed over, when the folder is in the sublet
+    /// folder while spaces exist.
+    pub skipped: Vec<String>,
 }
 
 /// Removes what earlier cleanups left in the trash.
@@ -1674,19 +2378,80 @@ fn empty(space: Option<&Space>, trash: &Path, report: &mut impl FnMut(Outcome)) 
     Ok(())
 }
 
+/// What cleanup deleted, or would delete.
+#[derive(Default)]
+struct Gone {
+    /// Bytes in the sublet folder.
+    bytes: u64,
+    /// The part of `bytes` that the internal disk gets back.
+    freed: u64,
+    /// IDs in the sublet folder, and whether each was a left folder.
+    folders: HashSet<(String, bool)>,
+    /// The places that lost a folder, by space ID or `None`.
+    places: HashSet<Option<String>>,
+}
+
+impl Gone {
+    fn note(&mut self, outcome: &Outcome) {
+        if let Outcome::Deleted(deleted) | Outcome::WouldDelete(deleted) = outcome {
+            self.places.insert(deleted.lease.space.clone());
+        }
+        if let Outcome::Deleted(deleted) | Outcome::WouldDelete(deleted) = outcome
+            && deleted.lease.space.is_none()
+        {
+            self.bytes = self.bytes.saturating_add(deleted.bytes);
+            self.freed = self.freed.saturating_add(deleted.freed);
+            let lease = &deleted.lease;
+            self.folders.insert((lease.id.clone(), lease.left));
+        }
+    }
+
+    fn has(&self, lease: &Lease) -> bool {
+        self.folders.contains(&(lease.id.clone(), lease.left))
+    }
+}
+
 /// What a check of one lease found.
 enum Due {
-    /// Seconds left, and whether that is only a lower bound because the
-    /// folder was not scanned.
-    No(u64, bool),
+    No(NotDue),
     Blocked(String),
     Yes(Found),
 }
 
+struct NotDue {
+    /// Seconds left.
+    left: u64,
+    /// The time left is only a lower bound, because the folder was not
+    /// scanned.
+    at_least: bool,
+    /// What else affects the folder, such as "its project is gone".
+    note: Option<String>,
+    /// The folder's size, if it was scanned.
+    bytes: Option<u64>,
+}
+
+impl Due {
+    fn no(left: u64, at_least: bool, notes: Vec<String>, bytes: Option<u64>) -> Self {
+        Self::No(NotDue {
+            left,
+            at_least,
+            note: (!notes.is_empty()).then(|| notes.join("; ")),
+            bytes,
+        })
+    }
+}
+
 struct Found {
     bytes: u64,
+    own: u64,
     reason: Reason,
     folder: Folder,
+}
+
+/// Whether deleting a folder would give back less than a tenth of its size,
+/// because most of its files are also linked or cloned from elsewhere.
+fn gives_little(scan: &Scan) -> bool {
+    scan.own < scan.bytes / 10
 }
 
 /// Whether a new store may already have this file.
@@ -1842,6 +2607,58 @@ fn is_stalled(error: &anyhow::Error) -> bool {
     format!("{error:#}").contains(run::STALLED)
 }
 
+/// Fails unless a space can take new files. A check that stalls is tried
+/// once more, because a disk may be busy or spinning up.
+fn check_space(space: &Space) -> Result<()> {
+    retry_stall(|| space.check_writable(), RETRY_PAUSE)
+}
+
+fn retry_stall(mut check: impl FnMut() -> Result<()>, pause: Duration) -> Result<()> {
+    match check() {
+        Err(e) if is_stalled(&e) => {
+            std::thread::sleep(pause);
+            check()
+        }
+        result => result,
+    }
+}
+
+/// Why a space cannot be used, in a few words. The survey line already says
+/// how to fix a denial.
+fn short(space: &Space, error: &anyhow::Error) -> String {
+    match access::denial(error) {
+        Some(_) => format!(
+            "storage space {} is blocked by macOS for {}",
+            space.name,
+            access::app_name()
+        ),
+        None => format!("{error:#}"),
+    }
+}
+
+/// Measures one folder by `deadline`. A missing folder is empty when
+/// `may_be_missing` is set.
+fn measure(
+    path: &Path,
+    may_be_missing: bool,
+    now: u64,
+    deadline: Instant,
+    on_space: bool,
+) -> Result<u64> {
+    let path = path.to_path_buf();
+    let shown = path.display().to_string();
+    let work = move || match fs::symlink_metadata(&path) {
+        Err(e) if may_be_missing && e.kind() == io::ErrorKind::NotFound => Ok(0),
+        _ => Ok(scan::scan_until(&path, now, deadline)?.bytes),
+    };
+    let result = match on_space {
+        // A disk that stops responding can block any lookup.
+        true => run::limited(deadline.saturating_duration_since(Instant::now()), work),
+        false => work(),
+    };
+    result.with_context(|| format!("measure {shown}"))
+}
+
 /// Removes a trashed folder. A disk that goes away meanwhile is an error,
 /// because its files look deleted.
 fn remove_on(space: Option<&Space>, path: &Path) -> Result<()> {
@@ -1936,6 +2753,22 @@ fn change_owned(path: &Path, command: &[&str]) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// Whether a folder, or a folder in it, is a git checkout. A folder that
+/// cannot be read counts as one, so that it stays where it is.
+fn has_checkout(dir: &Path) -> bool {
+    let is_git = |dir: &Path| fs::symlink_metadata(dir.join(".git")).is_ok();
+    if is_git(dir) {
+        return true;
+    }
+    let Ok(mut entries) = fs::read_dir(dir) else {
+        return dir.exists();
+    };
+    entries.any(|entry| match entry {
+        Ok(entry) => entry.file_type().is_ok_and(|kind| kind.is_dir()) && is_git(&entry.path()),
+        Err(_) => true,
+    })
 }
 
 /// Makes folders writable. `remove_dir_all` opens one file per level.
@@ -2600,7 +3433,7 @@ mod tests {
         f.age(&lease, 49);
         let stale = f.store.load(&lease.id).unwrap();
         f.lease("one");
-        assert_eq!(f.store.reap_one(&stale, false).unwrap(), None);
+        assert_eq!(f.store.reap_one(&stale, false, None).unwrap(), None);
         assert!(path.exists());
     }
 
@@ -2804,7 +3637,7 @@ mod tests {
         let f = fixture();
         let leased = f
             .store
-            .lease_as(&f.base, None, None, Some(Until::Merge), None)
+            .lease_as(&f.base, None, None, Some(Until::Merge), None, None)
             .unwrap();
         let (lease, path) = (leased.lease, leased.path);
         assert!(leased.untracked.unwrap().contains("not a Git repository"));
@@ -2819,7 +3652,7 @@ mod tests {
             let agent = agent.map(String::from);
             let cwd = f.base.join("one");
             f.store
-                .lease_as(&cwd, None, None, None, agent)
+                .lease_as(&cwd, None, None, None, None, agent)
                 .unwrap()
                 .lease
                 .agent
@@ -2828,6 +3661,173 @@ mod tests {
         assert_eq!(lease(Some("claude")).as_deref(), Some("claude"));
         assert_eq!(lease(None).as_deref(), Some("claude"));
         assert_eq!(lease(Some("codex")).as_deref(), Some("codex"));
+    }
+
+    /// Sets the max of the sublet folder.
+    fn local_max(f: &Fixture, max: u64) {
+        let change = space::Change {
+            max: Some(space::Limit(Some(max))),
+            ..Default::default()
+        };
+        space::set(&f.store, space::LOCAL, change).unwrap();
+    }
+
+    fn fresh_reasons(f: &Fixture) -> Vec<String> {
+        let mut reasons = Vec::new();
+        f.store
+            .reap(true, &mut GitHub::with(None), |o| {
+                if let Outcome::Fresh { reason, .. } = o {
+                    reasons.push(reason);
+                }
+            })
+            .unwrap();
+        reasons
+    }
+
+    #[test]
+    fn an_oversized_folder_is_deleted_once_quiet() {
+        let f = fixture();
+        local_max(&f, 1_000_000);
+        let (lease, path) = f.lease("one");
+        fs::write(path.join("f"), vec![0; 2_000_000]).unwrap();
+        assert!(f.reap().is_empty());
+        assert!(path.exists());
+        let size = usage::lease(f.store.root(), &lease.id, f.store.now());
+        assert!(size.is_some_and(|size| size >= 2_000_000), "{size:?}");
+        skip(&f, OVERSIZE_QUIET + 100);
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)] if d.reason == Reason::Oversize(1_000_000)),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            Reason::Oversize(1_000_000).label(),
+            "over its max of 1.0 MB"
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_oversized_folder_in_use_stays() {
+        let f = fixture();
+        local_max(&f, 1_000_000);
+        let (_, path) = f.lease("one");
+        fs::write(path.join("f"), vec![0; 2_000_000]).unwrap();
+        skip(&f, OVERSIZE_QUIET + 100);
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(File::open(path.join("f")).unwrap())
+            .spawn()
+            .unwrap();
+        let outcomes = f.reap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Busy { reason, .. }] if reason.contains("sleep")),
+            "{outcomes:?}"
+        );
+        assert!(path.join("f").exists());
+    }
+
+    #[test]
+    fn an_oversized_folder_is_explained() {
+        let f = fixture();
+        local_max(&f, 1_000_000);
+        let (_, path) = f.lease("one");
+        fs::write(path.join("f"), vec![0; 2_000_000]).unwrap();
+        let reasons = fresh_reasons(&f);
+        assert!(
+            matches!(&reasons[..], [r] if r.ends_with("left; over its max of 1.0 MB")
+                && !r.starts_with("at least")
+                && duration::parse(r.split(' ').next().unwrap()).unwrap() <= OVERSIZE_QUIET),
+            "{reasons:?}"
+        );
+    }
+
+    #[test]
+    fn the_smaller_max_applies() {
+        let f = fixture();
+        local_max(&f, 1_000_000);
+        let cwd = f.base.join("one");
+        let lease = |name, max| {
+            f.store
+                .lease_as(&cwd, Some(name), None, None, max, None)
+                .unwrap()
+                .lease
+        };
+        let large = lease("large", Some(5_000_000));
+        assert_eq!(f.store.max_of(&large).unwrap(), Some(1_000_000));
+        let small = lease("small", Some(500_000));
+        assert_eq!(f.store.max_of(&small).unwrap(), Some(500_000));
+        assert_eq!(f.store.max_of(&f.store.leave(&small)).unwrap(), None);
+        let none = lease("none", None);
+        assert_eq!(f.store.max_of(&none).unwrap(), Some(1_000_000));
+        space(&f, "a", None);
+        let cwd = f.base.join("two");
+        let on_space = |name, max| {
+            f.store
+                .lease_as(&cwd, Some(name), None, None, max, None)
+                .unwrap()
+                .lease
+        };
+        let own = on_space("own", Some(5_000_000));
+        assert!(own.space.is_some());
+        assert_eq!(f.store.max_of(&own).unwrap(), Some(5_000_000));
+        let plain = on_space("plain", None);
+        assert_eq!(f.store.max_of(&plain).unwrap(), None);
+    }
+
+    #[test]
+    fn max_is_kept_across_calls() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = |max| {
+            f.store
+                .lease_as(&cwd, None, None, None, max, None)
+                .unwrap()
+                .lease
+        };
+        assert_eq!(lease(Some(5_000_000)).max, Some(5_000_000));
+        assert_eq!(lease(None).max, Some(5_000_000));
+        let changed = lease(Some(7_000_000));
+        assert_eq!(changed.max, Some(7_000_000));
+        assert_eq!(f.store.load(&changed.id).unwrap().max, Some(7_000_000));
+        assert!(
+            f.store
+                .lease_as(&cwd, None, None, None, Some(0), None)
+                .is_err()
+        );
+        let record = f.store.records().join(format!("{}.json", changed.id));
+        let text = fs::read_to_string(&record).unwrap();
+        fs::write(&record, text.replace("7000000", "0")).unwrap();
+        assert!(f.store.load(&changed.id).is_err());
+    }
+
+    #[test]
+    fn the_lease_call_reports_its_cached_size() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = |name| {
+            f.store
+                .lease_as(&cwd, Some(name), None, None, None, None)
+                .unwrap()
+        };
+        let first = lease("build");
+        assert_eq!(first.size, None);
+        assert_eq!(first.max, Some(space::LOCAL_MAX));
+        let id = first.lease.id;
+        usage::record(
+            f.store.root(),
+            usage::mark(f.store.root()),
+            &[],
+            &[(id.clone(), 42)],
+            f.store.now(),
+        );
+        let again = lease("build");
+        assert_eq!((again.size, again.max), (Some(42), Some(space::LOCAL_MAX)));
+        // A folder made after a release starts with no size.
+        f.store.release(&id).unwrap();
+        assert_eq!(lease("build").size, None);
     }
 
     #[test]
@@ -2939,6 +3939,53 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_whose_project_is_gone_ends_after_an_hour() {
+        let f = fixture();
+        let (_, path) = f.lease("one");
+        fs::write(path.join("f"), "x").unwrap();
+        let (_, kept) = f.lease("two");
+        fs::remove_dir_all(f.base.join("one")).unwrap();
+        assert!(f.reap().is_empty());
+        let mut fresh = Vec::new();
+        f.store
+            .reap(true, &mut GitHub::with(None), |o| {
+                if let Outcome::Fresh { reason, .. } = o {
+                    fresh.push(reason);
+                }
+            })
+            .unwrap();
+        assert_eq!(fresh.len(), 2, "{fresh:?}");
+        assert_eq!(
+            fresh
+                .iter()
+                .filter(|r| r.ends_with("; its project is gone"))
+                .count(),
+            1,
+            "{fresh:?}"
+        );
+        skip(&f, QUIET + 100);
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)] if d.reason == Reason::Orphaned),
+            "{outcomes:?}"
+        );
+        assert!(!path.exists() && kept.exists());
+    }
+
+    #[test]
+    fn an_unmounted_project_disk_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = dir.path().join("Volumes");
+        let project = volumes.join("SSD").join("proj");
+        fs::create_dir(&volumes).unwrap();
+        assert!(!orphan_at(&project, &volumes));
+        fs::create_dir(volumes.join("SSD")).unwrap();
+        assert!(orphan_at(&project, &volumes));
+        assert!(!orphan_at(dir.path(), &volumes));
+        assert!(orphan_at(&dir.path().join("gone"), &volumes));
+    }
+
+    #[test]
     fn a_rewritten_branch_ends_only_when_merged_as_it_is() {
         use merge::tests::sh;
         let f = fixture();
@@ -3005,7 +4052,7 @@ mod tests {
                     let (store, repo) = (f.store.clone(), repo.clone());
                     std::thread::spawn(move || {
                         store
-                            .lease_as(&repo, None, None, until, None)
+                            .lease_as(&repo, None, None, until, None, None)
                             .unwrap()
                             .untracked
                     })
@@ -3124,9 +4171,14 @@ mod tests {
         unplug(&b);
         assert_eq!(lease("third").parent().unwrap(), f.store.leases());
         plug(&b);
-        space::set(&f.store, "b", None, Some(1)).unwrap();
+        let to_front = space::Change {
+            priority: Some(1),
+            ..Default::default()
+        };
+        space::set(&f.store, "b", to_front).unwrap();
         assert_eq!(lease("fourth").parent().unwrap(), b.leases());
-        assert_eq!(lease("third").parent().unwrap(), f.store.leases());
+        // It leaves the internal disk.
+        assert_eq!(lease("third").parent().unwrap(), b.leases());
         // Inside a space is inside a lease.
         let (again, path) = f.store.lease(&first, None, None, None).unwrap();
         assert_eq!((&*again.name, path), ("first", first));
@@ -3145,7 +4197,7 @@ mod tests {
         assert!(matches!(&f.reap()[..], [Outcome::Unavailable(_)]));
         assert_eq!(
             f.store
-                .reap_one(&f.store.load(&lease.id).unwrap(), false)
+                .reap_one(&f.store.load(&lease.id).unwrap(), false, None)
                 .ok(),
             None
         );
@@ -3169,7 +4221,11 @@ mod tests {
         let f = fixture();
         let a = space(&f, "a", None);
         let cwd = f.base.join("one");
-        let lease = || f.store.lease_as(&cwd, None, None, None, None).unwrap();
+        let lease = || {
+            f.store
+                .lease_as(&cwd, None, None, None, None, None)
+                .unwrap()
+        };
         let old = lease();
         fs::write(old.path.join("f"), "x").unwrap();
         unplug(&a);
@@ -3178,14 +4234,170 @@ mod tests {
         assert_eq!(new.path.parent().unwrap(), f.store.leases());
         assert!(lease().moved.is_none());
         plug(&a);
-        // It stays where it is, and the old folder goes after an hour.
-        assert_eq!(lease().path, new.path);
+        // It goes back with its files, and the internal copy goes after an hour.
+        let back = lease();
+        assert_eq!(back.path, old.path);
+        assert!(back.taken_back && old.path.join("f").exists());
+        assert!(back.moved.unwrap().contains("moved from the internal disk"));
         assert!(f.reap().is_empty(), "{:?}", f.reap());
         skip(&f, QUIET + 100);
-        assert!(matches!(&f.reap()[..], [Outcome::Deleted(d)] if d.path == old.path));
-        assert!(new.path.exists());
+        assert!(matches!(
+            &f.reap()[..],
+            [Outcome::Deleted(d)] if d.path == new.path && d.reason == Reason::Left
+        ));
+        assert!(old.path.exists() && !new.path.exists());
         assert_eq!(f.store.list().unwrap().0.len(), 1);
         assert_eq!(fs::read_dir(f.store.left()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_folder_taken_back_has_no_size_from_the_one_it_left() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let cwd = f.base.join("one");
+        let lease = || {
+            f.store
+                .lease_as(&cwd, None, None, None, None, None)
+                .unwrap()
+        };
+        let old = lease();
+        fs::write(old.path.join("f"), "x").unwrap();
+        unplug(&a);
+        let new = lease();
+        assert_eq!(new.size, None);
+        // Cleanup measured the internal folder, which has the same lease ID.
+        usage::record(
+            f.store.root(),
+            usage::mark(f.store.root()),
+            &[],
+            &[(new.lease.id.clone(), 42)],
+            f.store.now(),
+        );
+        assert_eq!(lease().size, Some(42));
+        plug(&a);
+        let back = lease();
+        assert!(back.taken_back && back.path == old.path);
+        assert_eq!(back.size, None);
+    }
+
+    #[test]
+    fn a_local_lease_moves_to_a_new_space() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = || {
+            f.store
+                .lease_as(&cwd, None, None, None, None, None)
+                .unwrap()
+        };
+        let old = lease();
+        assert_eq!(old.path.parent().unwrap(), f.store.leases());
+        fs::write(old.path.join("f"), "x").unwrap();
+        let a = space(&f, "a", None);
+        let new = lease();
+        assert_eq!(new.path.parent().unwrap(), a.leases());
+        assert!(fs::read_dir(&new.path).unwrap().next().is_none());
+        assert!(!new.taken_back);
+        let moved = new.moved.unwrap();
+        assert!(moved.contains("storage space a"), "{moved}");
+        // The agent can still find the old files.
+        assert!(moved.contains(&old.path.display().to_string()), "{moved}");
+        // The internal folder has a record, so it is not unknown.
+        assert!(f.reap().is_empty(), "{:?}", f.reap());
+        skip(&f, QUIET + 100);
+        assert!(matches!(
+            &f.reap()[..],
+            [Outcome::Deleted(d)] if d.path == old.path && d.reason == Reason::Left
+        ));
+        assert!(!old.path.exists() && new.path.exists());
+        assert_eq!(fs::read_dir(f.store.left()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_local_lease_in_use_stays() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = || {
+            f.store
+                .lease_as(&cwd, None, None, None, None, None)
+                .unwrap()
+        };
+        let old = lease();
+        fs::write(old.path.join("f"), "x").unwrap();
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(File::open(old.path.join("f")).unwrap())
+            .spawn()
+            .unwrap();
+        let a = space(&f, "a", None);
+        let stayed = lease();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(stayed.path, old.path);
+        assert!(stayed.moved.is_none());
+        assert!(
+            stayed.skipped.iter().any(|why| why.contains("in use")),
+            "{:?}",
+            stayed.skipped
+        );
+        assert_eq!(lease().path.parent().unwrap(), a.leases());
+    }
+
+    #[test]
+    fn a_local_checkout_does_not_move() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = |name: &str| {
+            f.store
+                .lease_as(&cwd, Some(name), None, None, None, None)
+                .unwrap()
+        };
+        let top = lease("top");
+        fs::create_dir(top.path.join(".git")).unwrap();
+        let inner = lease("inner");
+        fs::create_dir(inner.path.join("wt")).unwrap();
+        fs::write(inner.path.join("wt").join(".git"), "gitdir: x").unwrap();
+        let plain = lease("plain");
+        fs::write(plain.path.join("f"), "x").unwrap();
+        let a = space(&f, "a", None);
+        for old in [top, inner] {
+            let stayed = lease(&old.lease.name);
+            assert_eq!(stayed.path, old.path);
+            assert!(stayed.moved.is_none());
+            assert!(
+                stayed
+                    .skipped
+                    .iter()
+                    .any(|why| why.contains("git checkout")),
+                "{:?}",
+                stayed.skipped
+            );
+        }
+        assert_eq!(lease("plain").path.parent().unwrap(), a.leases());
+        assert!(!has_checkout(&f.base.join("missing")));
+    }
+
+    #[test]
+    fn local_left_records_round_trip() {
+        let f = fixture();
+        let left = || fs::read_dir(f.store.left()).unwrap().count();
+        let (lease, _) = f.lease("one");
+        f.store.save(&f.store.leave(&lease)).unwrap();
+        let record = f.store.left().join(format!("local-{}.json", lease.id));
+        assert!(record.exists());
+        // It is ignored while the lease uses that folder.
+        assert!(f.store.list_left().unwrap().0.is_empty());
+        assert!(is_missing(&f.store.load_left(None, &lease.id).unwrap_err()));
+        // And ends with the lease.
+        f.store.release(&lease.id).unwrap();
+        assert_eq!(left(), 0);
+        let (lease, _) = f.lease("one");
+        space(&f, "a", None);
+        let (moved, _) = f.lease("one");
+        assert!(moved.space.is_some() && record.exists());
+        let (found, bad) = f.store.list_left().unwrap();
+        assert!(bad.is_empty(), "{bad:?}");
+        assert!(matches!(&found[..], [l] if l.id == lease.id && l.space.is_none() && l.left));
+        assert_eq!(f.store.reload(&found[0]).unwrap(), found[0]);
     }
 
     #[test]
@@ -3193,7 +4405,11 @@ mod tests {
         let f = fixture();
         let a = space(&f, "a", None);
         let cwd = f.base.join("one");
-        let lease = || f.store.lease_as(&cwd, None, None, None, None).unwrap();
+        let lease = || {
+            f.store
+                .lease_as(&cwd, None, None, None, None, None)
+                .unwrap()
+        };
         let old = lease();
         fs::write(old.path.join("f"), "x").unwrap();
         unplug(&a);
@@ -3220,6 +4436,130 @@ mod tests {
         f.store.reserve.store(u64::MAX, Ordering::Relaxed);
         assert_eq!(f.lease("one").1, path);
         assert_eq!(f.lease("two").1.parent().unwrap(), f.store.leases());
+    }
+
+    fn set_local(f: &Fixture, change: space::Change) {
+        space::set(&f.store, LOCAL, change).unwrap();
+    }
+
+    fn set_floor(f: &Fixture, floor: Option<u64>) {
+        let change = space::Change {
+            min_free: Some(space::Limit(floor)),
+            ..Default::default()
+        };
+        set_local(f, change);
+    }
+
+    const HUGE: u64 = 1_000_000_000_000_000;
+
+    #[test]
+    fn below_the_floor_nothing_is_leased() {
+        let f = fixture();
+        let cwd = f.base.join("one");
+        let lease = |name| f.store.lease(&cwd, Some(name), None, None);
+        let (old, _) = lease("old").unwrap();
+        set_floor(&f, Some(HUGE));
+        let error = format!("{:#}", lease("new").unwrap_err());
+        assert!(
+            error.contains("nothing was leased") && error.contains("keeps"),
+            "{error}"
+        );
+        let id = make_id(&cwd, "new");
+        assert!(is_missing(&f.store.load(&id).unwrap_err()));
+        assert!(!f.store.leases().join(&id).exists());
+        // Renewals fail too.
+        let error = format!("{:#}", lease("old").unwrap_err());
+        assert!(error.contains("nothing was leased"), "{error}");
+        assert_eq!(f.store.load(&old.id).unwrap(), old);
+        set_floor(&f, None);
+        assert_eq!(lease("new").unwrap().0.id, id);
+        assert_eq!(lease("old").unwrap().0.id, old.id);
+    }
+
+    #[test]
+    fn the_floor_names_the_skipped_spaces() {
+        let f = fixture();
+        unplug(&space(&f, "a", None));
+        set_floor(&f, Some(HUGE));
+        let cwd = f.base.join("one");
+        let error = format!("{:#}", f.store.lease(&cwd, None, None, None).unwrap_err());
+        assert!(
+            error.contains("keeps") && error.contains("storage space a is not available"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn at_the_limit_only_renewals_work() {
+        let f = fixture();
+        unplug(&space(&f, "a", None));
+        let change = space::Change {
+            limit: Some(space::Limit(Some(1_000_000))),
+            ..Default::default()
+        };
+        set_local(&f, change);
+        let cwd = f.base.join("one");
+        let lease = |name| f.store.lease(&cwd, Some(name), None, None);
+        let (_, path) = lease("one").unwrap();
+        assert_eq!(path.parent().unwrap(), f.store.leases());
+        fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
+        let error = format!("{:#}", lease("two").unwrap_err());
+        assert!(error.contains("their limit"), "{error}");
+        assert!(!f.store.leases().join(make_id(&cwd, "two")).exists());
+        assert_eq!(lease("one").unwrap().1, path);
+        // A fresh total is trusted.
+        let now = f.store.now();
+        usage::record(
+            f.store.root(),
+            usage::mark(f.store.root()),
+            &[(usage::LOCAL_KEY.into(), 0)],
+            &[],
+            now,
+        );
+        assert_eq!(lease("two").unwrap().1.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn a_lease_off_a_stalled_space_takes_back_its_local_folder_at_the_limit() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        unplug(&a);
+        let change = space::Change {
+            limit: Some(space::Limit(Some(1_000_000))),
+            ..Default::default()
+        };
+        set_local(&f, change);
+        let cwd = f.base.join("one");
+        let lease = |name| f.store.lease_as(&cwd, Some(name), None, None, None, None);
+        let old = lease("one").unwrap();
+        assert_eq!(old.path.parent().unwrap(), f.store.leases());
+        fs::write(old.path.join("f"), vec![1; 2_000_000]).unwrap();
+        plug(&a);
+        assert_eq!(lease("one").unwrap().path.parent().unwrap(), a.leases());
+        unplug(&a);
+        let back = lease("one").unwrap();
+        assert!(back.taken_back && back.path == old.path);
+        assert!(old.path.join("f").exists());
+        // A lease that would add a folder still fails.
+        let error = format!("{:#}", lease("two").err().unwrap());
+        assert!(error.contains("their limit"), "{error}");
+    }
+
+    #[test]
+    fn a_lease_stays_on_its_space_when_local_is_below_the_floor() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (_, path) = f.lease("one");
+        assert_eq!(path.parent().unwrap(), a.leases());
+        f.store.reserve.store(u64::MAX, Ordering::Relaxed);
+        set_floor(&f, Some(HUGE));
+        assert_eq!(f.lease("one").1, path);
+        let cwd = f.base.join("two");
+        let error = format!("{:#}", f.store.lease(&cwd, None, None, None).unwrap_err());
+        assert!(
+            error.contains("keeps") && error.contains("storage space a is almost full"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -3511,7 +4851,7 @@ mod tests {
             .unwrap();
         let checked = f.store.load(&lease.id).unwrap();
         let outcomes = f.reap();
-        let one = f.store.reap_one(&checked, false);
+        let one = f.store.reap_one(&checked, false, None);
         let released = f.store.release(&lease.id);
         child.kill().unwrap();
         child.wait().unwrap();
@@ -3676,7 +5016,11 @@ mod tests {
             .unwrap()
             .0;
         space(&f, "b", None);
-        space::set(&f.store, "b", None, Some(1)).unwrap();
+        let to_front = space::Change {
+            priority: Some(1),
+            ..Default::default()
+        };
+        space::set(&f.store, "b", to_front).unwrap();
         merge_lease(&f);
         let (last, last_path) = f.lease("two");
         for lease in [&first, &more, &last] {
@@ -3924,6 +5268,188 @@ mod tests {
     }
 
     #[test]
+    fn a_stall_is_tried_once_more() {
+        let mut calls = 0;
+        let result = retry_stall(
+            || {
+                calls += 1;
+                match calls {
+                    1 => Err(anyhow!(run::STALLED)),
+                    _ => Ok(()),
+                }
+            },
+            Duration::ZERO,
+        );
+        assert!(result.is_ok());
+        assert_eq!(calls, 2);
+        let mut calls = 0;
+        let result = retry_stall(
+            || {
+                calls += 1;
+                Err(anyhow!("it is not connected"))
+            },
+            Duration::ZERO,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_measuring_error_is_not_full() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        let (_, path) = f.lease("one");
+        assert_eq!(path.parent().unwrap(), a.leases());
+        fs::create_dir(path.join("x")).unwrap();
+        fs::set_permissions(path.join("x"), Permissions::from_mode(0o000)).unwrap();
+        let measured = f.store.used(Some(&a), f.store.now());
+        let new = f.lease("two").1;
+        fs::set_permissions(path.join("x"), Permissions::from_mode(0o700)).unwrap();
+        assert!(measured.is_err());
+        assert_eq!(new.parent().unwrap(), a.leases());
+    }
+
+    #[test]
+    fn a_fresh_total_is_used_instead_of_measuring() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        let cwd = f.base.join("one");
+        let lease = |name| {
+            f.store
+                .lease_as(&cwd, Some(name), None, None, None, None)
+                .unwrap()
+        };
+        let root = f.store.root();
+        let now = f.store.now();
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), 2_000_000)],
+            &[],
+            now,
+        );
+        let full = lease("first");
+        assert_eq!(full.path.parent().unwrap(), f.store.leases());
+        assert!(
+            full.skipped
+                .iter()
+                .any(|why| why.contains("over its limit"))
+        );
+        fs::write(a.trash().join("f"), vec![1; 2_000_000]).unwrap();
+        usage::record(root, usage::mark(root), &[(a.id.clone(), 0)], &[], now);
+        assert_eq!(lease("second").path.parent().unwrap(), a.leases());
+        // An old total is measured again.
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), 0)],
+            &[],
+            now - usage::FRESH,
+        );
+        assert_eq!(lease("third").path.parent().unwrap(), f.store.leases());
+    }
+
+    #[test]
+    fn skipped_spaces_are_reported() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        unplug(&a);
+        let cwd = f.base.join("one");
+        let leased = f
+            .store
+            .lease_as(&cwd, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(leased.path.parent().unwrap(), f.store.leases());
+        assert_eq!(
+            leased.skipped,
+            ["storage space a is not available: it is not connected"]
+        );
+        // A space that is used reports nothing.
+        plug(&a);
+        let other = f.base.join("two");
+        let leased = f
+            .store
+            .lease_as(&other, None, None, None, None, None)
+            .unwrap();
+        assert!(leased.skipped.is_empty());
+    }
+
+    #[test]
+    fn cleanup_refreshes_old_totals() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        space(&f, "b", None);
+        let (_, path) = f.lease("one");
+        fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
+        let root = f.store.root();
+        let now = f.store.now();
+        usage::record(root, usage::mark(root), &[(a.id.clone(), 5)], &[], now);
+        f.reap();
+        // A recent total is kept.
+        assert_eq!(usage::place(root, &a.id, now), Some(5));
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), 5)],
+            &[],
+            now - usage::REFRESH,
+        );
+        f.reap();
+        let total = usage::place(root, &a.id, f.store.now()).unwrap();
+        assert!(total >= 2_000_000, "{total}");
+        assert!(usage::place(root, usage::LOCAL_KEY, f.store.now()).is_some());
+    }
+
+    #[test]
+    fn a_deletion_on_a_space_refreshes_its_total() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        let (lease, path) = f.lease("one");
+        assert_eq!(path.parent().unwrap(), a.leases());
+        fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
+        f.age(&lease, 49);
+        let root = f.store.root();
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), 2_000_000)],
+            &[],
+            f.store.now(),
+        );
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)] if d.path == path),
+            "{outcomes:?}"
+        );
+        let total = usage::place(root, &a.id, f.store.now()).unwrap();
+        assert!(total < 1_000_000, "{total}");
+        assert_eq!(f.lease("two").1.parent().unwrap(), a.leases());
+    }
+
+    #[test]
+    fn a_release_takes_the_folder_out_of_the_total() {
+        let f = fixture();
+        let a = space(&f, "a", Some(1_000_000));
+        let (lease, path) = f.lease("one");
+        fs::write(path.join("f"), vec![1; 2_000_000]).unwrap();
+        let root = f.store.root();
+        let now = f.store.now();
+        let used = f.store.used(Some(&a), now).unwrap();
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(a.id.clone(), used)],
+            &[(lease.id.clone(), used)],
+            now,
+        );
+        assert_eq!(f.lease("two").1.parent().unwrap(), f.store.leases());
+        f.store.release(&lease.id).unwrap();
+        assert!(usage::place(root, &a.id, now).unwrap() < 1_000_000);
+        assert_eq!(usage::lease(root, &lease.id, now), None);
+        assert_eq!(f.lease("one").1.parent().unwrap(), a.leases());
+    }
+
+    #[test]
     fn a_space_at_its_limit_is_full() {
         let f = fixture();
         space(&f, "a", Some(0));
@@ -3949,5 +5475,258 @@ mod tests {
         unplug(&a);
         f.store.reserve.store(u64::MAX, Ordering::Relaxed);
         assert_eq!(f.lease("one").1.parent().unwrap(), f.store.leases());
+    }
+
+    /// Leases `name` in project one, with a file of `bytes`.
+    fn filled(f: &Fixture, name: &str, bytes: usize) -> (Lease, PathBuf) {
+        let cwd = f.base.join("one");
+        let (lease, path) = f.store.lease(&cwd, Some(name), None, None).unwrap();
+        fs::write(path.join("f"), vec![0; bytes]).unwrap();
+        (lease, path)
+    }
+
+    fn is_pressure(outcome: &Outcome) -> bool {
+        matches!(outcome, Outcome::Deleted(d) | Outcome::WouldDelete(d) if d.reason == Reason::Pressure)
+    }
+
+    #[test]
+    fn pressure_deletes_the_least_recently_used_first() {
+        let f = fixture();
+        let (a, a_path) = filled(&f, "a", 2_000_000);
+        skip(&f, 100);
+        let (_, b_path) = filled(&f, "b", 2_000_000);
+        skip(&f, 100);
+        let (_, c_path) = filled(&f, "c", 2_000_000);
+        skip(&f, QUIET + 100);
+        set_local(
+            &f,
+            space::Change {
+                limit: Some(space::Limit(Some(4_500_000))),
+                ..Default::default()
+            },
+        );
+        // A saved total that a later run must not count again.
+        let now = f.store.now();
+        let used = f.store.used(None, now).unwrap();
+        usage::record(
+            f.store.root(),
+            usage::mark(f.store.root()),
+            &[(usage::LOCAL_KEY.into(), used)],
+            &[],
+            now,
+        );
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)] if d.reason == Reason::Pressure && d.lease.id == a.id),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            Reason::Pressure.label(),
+            "to free space on the internal disk"
+        );
+        assert!(!a_path.exists() && b_path.exists() && c_path.exists());
+        assert!(f.reap().is_empty());
+        assert!(b_path.exists() && c_path.exists());
+    }
+
+    /// One lease unused for over an hour, one used just now, and one held by
+    /// a process, below a floor that cannot be reached.
+    fn under_pressure(f: &Fixture) -> (Lease, [PathBuf; 3], std::process::Child) {
+        let (old, old_path) = filled(f, "old", 1000);
+        let (_, recent_path) = filled(f, "recent", 1000);
+        let (_, busy_path) = filled(f, "busy", 1000);
+        skip(f, QUIET + 100);
+        filled(f, "recent", 1000);
+        let free = space::free(f.store.root()).unwrap();
+        set_floor(f, Some(free + 1_000_000_000_000));
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(File::open(busy_path.join("f")).unwrap())
+            .spawn()
+            .unwrap();
+        (old, [old_path, recent_path, busy_path], child)
+    }
+
+    #[test]
+    fn pressure_keeps_recent_and_busy_folders() {
+        let f = fixture();
+        let (old, [old_path, recent_path, busy_path], mut child) = under_pressure(&f);
+        let outcomes = f.reap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d), Outcome::LowSpace(m)]
+                if d.reason == Reason::Pressure && d.lease.id == old.id && m.contains("below the")),
+            "{outcomes:?}"
+        );
+        assert!(!old_path.exists() && recent_path.exists() && busy_path.exists());
+    }
+
+    #[test]
+    fn pressure_dry_run_changes_nothing() {
+        let f = fixture();
+        let (old, paths, mut child) = under_pressure(&f);
+        let mut outcomes = Vec::new();
+        let result = f
+            .store
+            .reap(true, &mut GitHub::with(None), |o| outcomes.push(o));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        result.unwrap();
+        let found: Vec<_> = outcomes.iter().filter(|o| is_pressure(o)).collect();
+        assert!(
+            matches!(&found[..], [Outcome::WouldDelete(d)] if d.lease.id == old.id),
+            "{outcomes:?}"
+        );
+        assert!(outcomes.iter().any(|o| matches!(o, Outcome::LowSpace(_))));
+        assert!(paths.iter().all(|path| path.exists()));
+        assert!(f.store.load(&old.id).is_ok());
+    }
+
+    #[test]
+    fn pressure_counts_what_snapshots_still_hold() {
+        let f = fixture();
+        let (_, a) = filled(&f, "a", 2_000_000);
+        skip(&f, 100);
+        let (_, b) = filled(&f, "b", 2_000_000);
+        skip(&f, 100);
+        let (c_lease, c) = filled(&f, "c", 2_000_000);
+        skip(&f, QUIET + 100);
+        // Snapshots keep the free space where it is.
+        let free = 10_000_000_000;
+        f.store.free.store(free, Ordering::Relaxed);
+        set_floor(&f, Some(free + 3_000_000));
+        let outcomes = f.reap();
+        assert!(outcomes.iter().all(is_pressure), "{outcomes:?}");
+        assert!(!a.exists() && !b.exists() && c.exists());
+        // The next runs know that the gap is covered.
+        assert!(f.reap().is_empty());
+        assert!(c.exists());
+        let cwd = f.base.join("one");
+        let (renewed, _) = f.store.lease(&cwd, Some("c"), None, None).unwrap();
+        assert_eq!(renewed.id, c_lease.id);
+        f.store.lease(&cwd, Some("d"), None, None).unwrap();
+        // Once free space shows the deleted bytes, nothing more is counted.
+        f.store.free.store(free + 4_100_000, Ordering::Relaxed);
+        assert!(f.reap().is_empty());
+        assert_eq!(usage::freed(f.store.root()), None);
+    }
+
+    /// A lease folder whose file is also linked from outside it, as from a
+    /// package store, so deleting it gives back almost nothing.
+    fn linked(f: &Fixture, name: &str) -> (Lease, PathBuf) {
+        let (lease, path) = filled(f, name, 0);
+        let store = f.base.join(format!("store-{name}"));
+        fs::write(&store, vec![0; 2_000_000]).unwrap();
+        fs::hard_link(&store, path.join("g")).unwrap();
+        (lease, path)
+    }
+
+    /// A folder whose files are also linked from elsewhere, such as a package
+    /// store, gives back nothing when it goes, so the floor alone does not
+    /// delete it.
+    #[test]
+    fn pressure_counts_only_bytes_given_back() {
+        let f = fixture();
+        let (_, a) = linked(&f, "a");
+        skip(&f, 100);
+        let (b_lease, b) = filled(&f, "b", 2_000_000);
+        skip(&f, 100);
+        let (_, c) = filled(&f, "c", 2_000_000);
+        skip(&f, QUIET + 100);
+        let free = 10_000_000_000;
+        f.store.free.store(free, Ordering::Relaxed);
+        set_floor(&f, Some(free + 1_000_000));
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(y)]
+                if y.reason == Reason::Pressure && y.lease.id == b_lease.id
+                    && y.freed >= 2_000_000),
+            "{outcomes:?}"
+        );
+        assert!(a.exists() && !b.exists() && c.exists());
+        let saved = usage::freed(f.store.root()).unwrap();
+        assert!(saved.pending(free, f.store.now()) < 2_100_000, "{saved:?}");
+    }
+
+    /// Below the floor with only linked folders quiet, none is deleted for
+    /// nothing, and the message says why.
+    #[test]
+    fn pressure_keeps_folders_that_give_little_back() {
+        let f = fixture();
+        let paths: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                skip(&f, 100);
+                linked(&f, name).1
+            })
+            .collect();
+        skip(&f, QUIET + 100);
+        let free = 10_000_000_000;
+        f.store.free.store(free, Ordering::Relaxed);
+        set_floor(&f, Some(free + 1_000_000));
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::LowSpace(m)] if m.contains("share most of their files")),
+            "{outcomes:?}"
+        );
+        assert!(paths.iter().all(|path| path.exists()));
+    }
+
+    /// The limit counts every byte of a folder, so a linked folder still goes
+    /// when the folders are over it.
+    #[test]
+    fn pressure_limit_deletes_linked_folders() {
+        let f = fixture();
+        let (a_lease, a) = linked(&f, "a");
+        skip(&f, 100);
+        let (_, b) = filled(&f, "b", 2_000_000);
+        skip(&f, QUIET + 100);
+        set_local(
+            &f,
+            space::Change {
+                limit: Some(space::Limit(Some(3_000_000))),
+                ..Default::default()
+            },
+        );
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)]
+                if d.reason == Reason::Pressure && d.lease.id == a_lease.id),
+            "{outcomes:?}"
+        );
+        assert!(!a.exists() && b.exists());
+    }
+
+    #[test]
+    fn deleted_bytes_count_for_a_day_at_most() {
+        let f = fixture();
+        let (_, a) = filled(&f, "a", 2_000_000);
+        skip(&f, 100);
+        let (_, b) = filled(&f, "b", 2_000_000);
+        skip(&f, QUIET + 100);
+        let free = 10_000_000_000;
+        f.store.free.store(free, Ordering::Relaxed);
+        set_floor(&f, Some(free + 1_000_000));
+        assert!(matches!(&f.reap()[..], [o] if is_pressure(o)));
+        assert!(!a.exists() && b.exists());
+        skip(&f, usage::PINNED);
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [o] if is_pressure(o)),
+            "{outcomes:?}"
+        );
+        assert!(!b.exists());
+    }
+
+    #[test]
+    fn no_pressure_without_a_gap() {
+        let f = fixture();
+        set_floor(&f, None);
+        let (_, a) = filled(&f, "a", 2_000_000);
+        let (_, b) = filled(&f, "b", 2_000_000);
+        skip(&f, QUIET + 100);
+        assert!(f.reap().is_empty());
+        assert!(a.exists() && b.exists());
     }
 }

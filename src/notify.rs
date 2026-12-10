@@ -325,6 +325,29 @@ pub fn blocked(store: &Store, app: &str, message: &str) {
     }
 }
 
+fn fallback_message(reasons: &str, names: bool) -> String {
+    match names {
+        true => format!("Agents are using the internal disk, because {reasons}."),
+        // The reasons can name a space and its path.
+        false => "Agents are using the internal disk, because a storage space cannot be used. \
+            Run `sublet space list` to see why."
+            .into(),
+    }
+}
+
+/// Tells the person that agents use the internal disk while spaces exist.
+/// Without names, the reasons are left out.
+pub fn fallback(store: &Store, reasons: &str) {
+    let sent = load(store).and_then(|config| match config.ntfy {
+        Some(ntfy) => ntfy.send(&fallback_message(reasons, ntfy.names)),
+        None => Ok(()),
+    });
+    if let Err(e) = sent {
+        let e = text::clean(&format!("{e:#}"), text::unicode());
+        warn!("sublet: the notification was not sent: {e}");
+    }
+}
+
 /// Sends one message about a finished cleanup. A failure never matters to it.
 pub fn deleted(store: &Store, deleted: &[Deleted]) {
     if deleted.is_empty() {
@@ -515,7 +538,9 @@ mod tests {
             path: "/secret/path".into(),
             lease,
             bytes: 1_000,
+            freed: 1_000,
             reason: Reason::Idle,
+            folder: None,
         };
         let many = vec![one.clone(); 7];
         assert_eq!(message(&many[..1], false), "Deleted 1 folder, 1.0 KB.");
@@ -523,5 +548,21 @@ mod tests {
         let text = message(&many, true);
         assert!(text.contains("my?app / build, 1.0 KB, idle") && text.ends_with("and 2 more"));
         assert!(!text.contains("/secret") && !text.contains(dir.path().to_str().unwrap()));
+    }
+
+    #[test]
+    fn fallback_names_reasons_only_when_asked() {
+        let reasons = "dev-boy at /Volumes/Dev Boy/sublet did not respond";
+        assert_eq!(
+            fallback_message(reasons, true),
+            "Agents are using the internal disk, because dev-boy at /Volumes/Dev Boy/sublet did not respond."
+        );
+        let text = fallback_message(reasons, false);
+        assert_eq!(
+            text,
+            "Agents are using the internal disk, because a storage space cannot be used. \
+            Run `sublet space list` to see why."
+        );
+        assert!(!text.contains("dev-boy") && !text.contains("/Volumes"));
     }
 }

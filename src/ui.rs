@@ -1,9 +1,11 @@
 //! The dashboard.
 
 use crate::{
-    blocked, brand, duration, procs, scan,
+    blocked, brand, duration,
+    merge::GitHub,
+    procs, scan,
     space::{self, LOCAL},
-    store::{Folder, Lease, Shown, Store},
+    store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store, Target},
     text,
 };
 use anyhow::{Result, ensure};
@@ -145,13 +147,25 @@ impl Item {
         let scan = scan::Scan {
             newest: found.newest,
             bytes: found.bytes,
+            own: found.bytes,
         };
         Some(self.lease().last_used(&scan, now))
     }
 
+    /// Whether the folder is larger than its max.
+    fn is_over(&self) -> bool {
+        self.bytes()
+            .zip(self.shown.max)
+            .is_some_and(|(bytes, max)| bytes > max)
+    }
+
     fn left(&self, now: u64) -> Option<u64> {
-        let due = self.lease().due_at(self.last_used(now)?);
-        Some(due.saturating_sub(now))
+        let used = self.last_used(now)?;
+        let left = self.shown.due_at(used).saturating_sub(now);
+        Some(match self.is_over() {
+            true => left.min(OVERSIZE_QUIET.saturating_sub(now.saturating_sub(used))),
+            false => left,
+        })
     }
 
     fn status(&self, now: u64) -> Status {
@@ -162,7 +176,10 @@ impl Item {
                 busy: Some(true), ..
             })) => Status::Active,
             Some(Ok(_)) => match self.last_used(now) {
-                Some(used) if self.lease().is_due(used, now) => Status::Due,
+                Some(used) if now > self.shown.due_at(used) => Status::Due,
+                Some(used) if self.is_over() && now.saturating_sub(used) >= OVERSIZE_QUIET => {
+                    Status::Due
+                }
                 _ => Status::Idle,
             },
         }
@@ -190,6 +207,8 @@ enum Update {
     Blocked(Vec<String>),
     /// The result of a change.
     Message(String),
+    /// What terminating folders unused for this long would delete.
+    Preview(u64, Result<Tally, String>),
     /// Why records or processes cannot be read, if they cannot.
     ListError(Option<String>),
     ProcessError(Option<String>),
@@ -268,6 +287,12 @@ enum Dialog {
         input: String,
         error: bool,
     },
+    /// Asks how long a folder must be unused to be terminated.
+    Cutoff { input: String, error: bool },
+    /// Confirms terminating folders unused for `idle` seconds. Opens while
+    /// they are counted, with no tally, so that no key pressed before the
+    /// count is shown can confirm it.
+    Terminate { idle: u64, tally: Option<Tally> },
 }
 
 #[derive(PartialEq, Debug)]
@@ -276,6 +301,99 @@ enum Action {
     Quit,
     Release(String, Folder),
     SetIdle(String, Folder, u64),
+    /// Counts what terminating would delete, without deleting it.
+    Preview(u64),
+    /// Deletes the folders that a preview counted, if they are still due.
+    Terminate(u64, Tally),
+}
+
+/// What `sublet terminate --idle` deletes, or would delete.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Tally {
+    folders: usize,
+    bytes: u64,
+    /// Due, but in use.
+    in_use: usize,
+    /// Due but kept for another reason, or not checked.
+    others: usize,
+    /// The folders counted in `folders`.
+    targets: HashSet<Target>,
+}
+
+impl Tally {
+    fn add(&mut self, outcome: &Outcome) {
+        match outcome {
+            Outcome::Deleted(deleted)
+            | Outcome::WouldDelete(deleted)
+            | Outcome::Trashed { deleted, .. } => {
+                self.folders += 1;
+                self.bytes = self.bytes.saturating_add(deleted.bytes);
+                self.targets.insert(deleted.target());
+            }
+            Outcome::Busy { reason, .. } if reason.starts_with("in use") => self.in_use += 1,
+            Outcome::Busy { .. } | Outcome::Kept { .. } => self.others += 1,
+            _ => {}
+        }
+    }
+
+    /// The folders, such as "3 folders".
+    fn folders(&self) -> String {
+        match self.folders {
+            1 => "1 folder".into(),
+            n => format!("{n} folders"),
+        }
+    }
+
+    /// The folders that stay, if any.
+    fn stays(&self) -> Option<String> {
+        Some(match (self.in_use, self.others) {
+            (0, 0) => return None,
+            (1, 0) => "1 in use stays.".into(),
+            (n, 0) => format!("{n} in use stay."),
+            (0, 1) => "1 other stays.".into(),
+            (0, m) => format!("{m} others stay."),
+            (n, 1) => format!("{n} in use and 1 other stay."),
+            (n, m) => format!("{n} in use and {m} others stay."),
+        })
+    }
+
+    /// The result of a run that was to delete `planned` folders.
+    fn done(&self, planned: usize) -> String {
+        let bytes = text::bytes(self.bytes);
+        let text = match self.folders {
+            0 => "Deleted nothing.".into(),
+            n if n < planned => format!("Deleted {n} of {planned} folders, {bytes}."),
+            _ => format!("Deleted {}, {bytes}.", self.folders()),
+        };
+        match planned.saturating_sub(self.folders) {
+            0 => text,
+            1 => format!(
+                "{text} 1 stays, because it was used since the check or could not be deleted."
+            ),
+            n => format!(
+                "{text} {n} stay, because they were used since the check or could not be deleted."
+            ),
+        }
+    }
+}
+
+/// Runs `sublet terminate --idle`. Without `only`, only counts what it would
+/// delete. With `only`, deletes those folders that are still due, and no
+/// others.
+fn terminate(
+    store: &Store,
+    idle: u64,
+    only: Option<HashSet<Target>>,
+    github: &mut GitHub,
+) -> Result<Tally> {
+    let mut tally = Tally::default();
+    let dry_run = only.is_none();
+    let mut store = store.capped(idle);
+    if let Some(only) = only {
+        store = store.only(only);
+    }
+    store.reap(dry_run, github, |outcome| tally.add(&outcome))?;
+    Ok(tally)
 }
 
 struct App {
@@ -368,6 +486,37 @@ impl App {
                 self.message = message;
                 self.message_end = Some(Instant::now() + MESSAGE_TIME);
             }
+            Update::Preview(idle, result) => {
+                let waiting = matches!(
+                    &self.dialog,
+                    Some(Dialog::Terminate { idle: shown, tally: None }) if *shown == idle
+                );
+                let message = match result {
+                    Err(e) => e,
+                    Ok(tally) if tally.folders == 0 => {
+                        let cutoff = duration::format(idle);
+                        let mut text = format!("Nothing unused for {cutoff} to delete.");
+                        if let Some(stays) = tally.stays() {
+                            text = format!("{text} {stays}");
+                        }
+                        text
+                    }
+                    // The count was canceled.
+                    Ok(_) if !waiting => "Terminate was canceled".into(),
+                    Ok(tally) => {
+                        self.dialog = Some(Dialog::Terminate {
+                            idle,
+                            tally: Some(tally),
+                        });
+                        self.message.clear();
+                        return;
+                    }
+                };
+                if waiting {
+                    self.dialog = None;
+                }
+                self.update(Update::Message(message));
+            }
             Update::ListError(error) => self.list_error = error,
             Update::ProcessError(error) => self.process_error = error,
         }
@@ -412,6 +561,9 @@ impl App {
                 note.push_str(&lease.project.display().to_string());
                 if let Some(merge) = lease.merge_note() {
                     note = format!("until: {merge}  {note}");
+                }
+                if let Some(max) = item.shown.max.filter(|_| item.is_over()) {
+                    note = format!("over max {}  {note}", text::bytes(max));
                 }
                 if let Some(Err(error)) = &item.measure {
                     note = format!("{error}  {note}");
@@ -652,6 +804,38 @@ impl App {
                     error,
                 });
             }
+            Some(Dialog::Cutoff {
+                mut input,
+                mut error,
+            }) => {
+                match key.code {
+                    KeyCode::Esc => return Action::None,
+                    KeyCode::Enter => match duration::parse(&input) {
+                        Ok(idle) => {
+                            // Keys go to this dialog while the folders are counted.
+                            self.dialog = Some(Dialog::Terminate { idle, tally: None });
+                            return Action::Preview(idle);
+                        }
+                        Err(_) => error = true,
+                    },
+                    KeyCode::Backspace => {
+                        input.pop();
+                        error = false;
+                    }
+                    KeyCode::Char(c) if c.is_ascii_alphanumeric() && input.len() < 8 => {
+                        input.push(c);
+                        error = false;
+                    }
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::Cutoff { input, error });
+            }
+            Some(Dialog::Terminate { idle, tally }) => match (key.code, tally) {
+                (KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc, _) => {}
+                // Only once the count is shown.
+                (KeyCode::Char('y' | 'Y'), Some(tally)) => return Action::Terminate(idle, tally),
+                (_, tally) => self.dialog = Some(Dialog::Terminate { idle, tally }),
+            },
             None => {
                 let chosen = self.index().map(|i| &self.items[i].shown);
                 match key.code {
@@ -700,6 +884,12 @@ impl App {
                                     ""
                                 }
                             ),
+                            input: String::new(),
+                            error: false,
+                        });
+                    }
+                    KeyCode::Char('t') => {
+                        self.dialog = Some(Dialog::Cutoff {
                             input: String::new(),
                             error: false,
                         });
@@ -755,19 +945,24 @@ impl App {
         } else {
             ""
         };
-        // Narrow terminals leave out what is chosen, then hints.
+        // Narrow terminals leave out what is chosen, then hints, then the
+        // arrows.
         let sort = self.sort.label();
         let view = self.view.label();
         let choices = [
             format!(
-                " {arrows} select  {tab}r release  e lifespan  s sort:{sort}  f free:{view}  q quit"
+                " {arrows} select  {tab}r release  e lifespan  t terminate  s sort:{sort}  \
+                 f free:{view}  q quit"
             ),
-            format!(" {arrows} select  {tab}r release  e lifespan  s sort  f free  q quit"),
-            format!(" {arrows} select  r release  e lifespan  s sort  f free  q quit"),
-            format!(" {arrows}  r release  e lifespan  s sort  f free  q quit"),
+            format!(
+                " {arrows} select  {tab}r release  e lifespan  t terminate  s sort  f free  q quit"
+            ),
+            format!(" {arrows}  {tab}r release  e lifespan  t term  s sort  f free  q quit"),
+            format!(" {arrows}  r release  e lifespan  t term  s sort  f free  q quit"),
+            " r release  e lifespan  t term  s sort  f free  q quit".into(),
         ];
         let fits = |help: &&String| Line::raw(help.as_str()).width() <= usize::from(area.width);
-        let help = choices.iter().find(fits).unwrap_or(&choices[3]).clone();
+        let help = choices.iter().find(fits).unwrap_or(&choices[4]).clone();
         frame.render_widget(
             Paragraph::new(help).style(self.theme.fg(Color::DarkGray)),
             keys,
@@ -881,7 +1076,7 @@ impl App {
             lines.push(Line::raw(format!("  {}", brand::TAGLINE)));
             lines.push(Line::raw(""));
             lines.push(Line::raw("  No leases yet. Create one with:"));
-            lines.push(Line::raw("  sublet lease --idle 2d"));
+            lines.push(Line::raw("  sublet lease --idle 1d"));
         } else {
             lines.push(Line::raw("  Loading"));
         }
@@ -987,6 +1182,51 @@ impl App {
                     Line::raw("Enter save   Esc cancel"),
                 ],
             ),
+            Dialog::Cutoff { input, error } => (
+                " Terminate ",
+                vec![
+                    Line::raw("Delete every folder unused for this long,"),
+                    Line::raw("whatever its lifespan."),
+                    Line::raw(format!("Unused for: {input}_")),
+                    Line::raw(if *error {
+                        "Use 15m to 365d, such as 12h, 2d or 1mo"
+                    } else {
+                        ""
+                    }),
+                    Line::raw(""),
+                    Line::raw("Enter check   Esc cancel"),
+                ],
+            ),
+            Dialog::Terminate { idle, tally: None } => (
+                " Terminate ",
+                vec![
+                    Line::raw(format!(
+                        "Counting folders unused for {} or more.",
+                        duration::format(*idle)
+                    )),
+                    Line::raw(""),
+                    Line::raw(""),
+                    Line::raw(""),
+                    Line::raw("Esc cancel"),
+                ],
+            ),
+            Dialog::Terminate {
+                idle,
+                tally: Some(tally),
+            } => (
+                " Terminate ",
+                vec![
+                    Line::raw(format!(
+                        "Delete {} unused for {} or more?",
+                        tally.folders(),
+                        duration::format(*idle)
+                    )),
+                    Line::raw(format!("They use {}.", text::bytes(tally.bytes))),
+                    Line::raw(tally.stays().unwrap_or_default()),
+                    Line::raw(""),
+                    Line::raw("y delete   n cancel"),
+                ],
+            ),
         };
         let width = 54.min(area.width);
         let dialog = Rect {
@@ -1086,7 +1326,7 @@ fn places(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
     places.push(Place {
         id: None,
         name: LOCAL.into(),
-        limit: None,
+        limit: store.local_limit().ok().flatten(),
         disk: disk(store.root()),
     });
     let now = crate::scan::now();
@@ -1278,31 +1518,48 @@ fn drive(
             continue;
         }
         let action = app.key(key);
-        let job: Box<dyn FnOnce(&Store) -> String + Send> = match action {
+        // Quitting need not wait for a preview, which changes nothing.
+        let changes = !matches!(action, Action::Preview(_));
+        let job: Box<dyn FnOnce(&Store) -> Update + Send> = match action {
             Action::None => continue,
             Action::Quit => break,
-            Action::Release(id, folder) => {
-                Box::new(move |store| match store.release_shown(&id, folder) {
+            Action::Release(id, folder) => Box::new(move |store| {
+                Update::Message(match store.release_shown(&id, folder) {
                     Ok(released) => released.describe(&id),
                     Err(e) => format!("{e:#}"),
                 })
-            }
-            Action::SetIdle(id, folder, idle) => {
-                Box::new(move |store| match store.set_idle(&id, folder, idle) {
+            }),
+            Action::SetIdle(id, folder, idle) => Box::new(move |store| {
+                Update::Message(match store.set_idle(&id, folder, idle) {
                     Ok(()) => format!("{id} now lasts {}", duration::format(idle)),
                     Err(e) => format!("{e:#}"),
                 })
-            }
+            }),
+            Action::Preview(idle) => Box::new(move |store| {
+                let tally = terminate(store, idle, None, &mut GitHub::new());
+                Update::Preview(idle, tally.map_err(|e| format!("{e:#}")))
+            }),
+            Action::Terminate(idle, preview) => Box::new(move |store| {
+                let planned = preview.targets.len();
+                let only = Some(preview.targets);
+                Update::Message(match terminate(store, idle, only, &mut GitHub::new()) {
+                    Ok(tally) => tally.done(planned),
+                    Err(e) => format!("{e:#}"),
+                })
+            }),
         };
         app.working();
         let (store, updates) = (store.clone(), updates.clone());
         let wakes = [wake.clone(), wake_measure.clone(), wake_places.clone()];
-        work.push(thread::spawn(move || {
-            let _ = updates.send(Update::Message(job(&store)));
+        let handle = thread::spawn(move || {
+            let _ = updates.send(job(&store));
             for wake in wakes {
                 let _ = wake.send(());
             }
-        }));
+        });
+        if changes {
+            work.push(handle);
+        }
     }
     let busy = || work.iter().any(|job| !job.is_finished());
     if busy() && !stop.load(Ordering::Relaxed) {
@@ -1335,6 +1592,7 @@ mod tests {
             lease: lease(id, project),
             folder: FOLDER,
             orphan: false,
+            max: None,
         }
     }
 
@@ -1370,6 +1628,51 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_over_its_max_is_due_once_quiet() {
+        let mut app = app(true, true);
+        let mut big = shown("c", "/x/big");
+        big.max = Some(1_000);
+        app.update(Update::Leases(vec![big], 0));
+        app.selected = Some("c".into());
+        for (newest, status) in [(999_500, Status::Idle), (999_000, Status::Due)] {
+            let measure = Measure {
+                bytes: 5_000,
+                newest,
+                busy: Some(false),
+            };
+            app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
+            let item = &app.items[app.index().unwrap()];
+            assert_eq!(item.status(app.now), status);
+            assert!(item.left(app.now).unwrap() <= OVERSIZE_QUIET);
+            assert!(
+                app.note().starts_with("over max 1.0 KB  "),
+                "{}",
+                app.note()
+            );
+        }
+    }
+
+    #[test]
+    fn a_lease_whose_project_is_gone_is_due_an_hour_after_last_use() {
+        let mut app = app(true, true);
+        let mut gone = shown("c", "/x/gone");
+        gone.orphan = true;
+        app.update(Update::Leases(vec![gone], 0));
+        app.selected = Some("c".into());
+        for (newest, status) in [(app.now - 600, Status::Idle), (app.now - 7200, Status::Due)] {
+            let measure = Measure {
+                bytes: 1,
+                newest,
+                busy: Some(false),
+            };
+            app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
+            let item = &app.items[app.index().unwrap()];
+            assert_eq!(item.status(app.now), status);
+            assert!(item.left(app.now).unwrap() <= 3000);
+        }
+    }
+
+    #[test]
     fn fits_normal_and_minimum_sizes() {
         for (width, height) in [(100, 30), (60, 15)] {
             let (text, _) = draw(&mut app(true, true), width, height);
@@ -1381,10 +1684,18 @@ mod tests {
                 "2 leases",
                 "q quit",
                 "r release",
+                "t term",
             ] {
                 assert!(text.contains(part), "{part} at {width}x{height}");
             }
         }
+        let text = draw(&mut app(false, true), 60, 15).0;
+        assert!(text.contains("t term") && text.contains("q quit"));
+        assert!(
+            draw(&mut app(true, true), 100, 30)
+                .0
+                .contains("t terminate")
+        );
     }
 
     #[test]
@@ -1423,7 +1734,7 @@ mod tests {
         app.dialog = None;
         app.update(Update::Leases(vec![], 0));
         let (text, _) = draw(&mut app, 80, 20);
-        assert!(text.is_ascii() && text.contains("sublet lease --idle 2d"));
+        assert!(text.is_ascii() && text.contains("sublet lease --idle 1d"));
     }
 
     #[test]
@@ -1484,6 +1795,191 @@ mod tests {
         press(&mut app, KeyCode::Char('e'));
         assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
         assert_eq!(app.dialog, None);
+    }
+
+    const THREE_DAYS: u64 = 259_200;
+
+    fn tally(folders: usize, in_use: usize, others: usize) -> Tally {
+        Tally {
+            folders,
+            bytes: 12_300_000_000,
+            in_use,
+            others,
+            ..Tally::default()
+        }
+    }
+
+    #[test]
+    fn terminate_asks_for_a_cutoff_then_confirms() {
+        let mut app = app(true, true);
+        press(&mut app, KeyCode::Char('t'));
+        assert!(draw(&mut app, 60, 15).0.contains("Unused for: _"));
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert!(draw(&mut app, 60, 15).0.contains("15m to 365d"));
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::Preview(THREE_DAYS));
+        app.working();
+        assert!(
+            draw(&mut app, 60, 15)
+                .0
+                .contains("Counting folders unused for 3d")
+        );
+        // Keys pressed while counting cannot confirm what is not shown yet.
+        for code in [KeyCode::Char('y'), KeyCode::Enter, KeyCode::Char('x')] {
+            assert_eq!(press(&mut app, code), Action::None);
+        }
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::Terminate { tally: None, .. })
+        ));
+        app.update(Update::Preview(THREE_DAYS, Ok(tally(2, 1, 0))));
+        let text = draw(&mut app, 60, 15).0;
+        for part in [
+            "Delete 2 folders unused for 3d or more?",
+            "They use 12.3 GB.",
+            "1 in use stays.",
+            "y delete",
+        ] {
+            assert!(text.contains(part), "{part}");
+        }
+        assert!(!text.contains("Working"));
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::Terminate(THREE_DAYS, tally(2, 1, 0))
+        );
+        let count = |app: &mut App| {
+            for code in [KeyCode::Char('t'), KeyCode::Char('3'), KeyCode::Char('d')] {
+                press(app, code);
+            }
+            assert_eq!(press(app, KeyCode::Enter), Action::Preview(THREE_DAYS));
+        };
+        for cancel in [KeyCode::Char('n'), KeyCode::Char('q'), KeyCode::Esc] {
+            count(&mut app);
+            app.update(Update::Preview(THREE_DAYS, Ok(tally(1, 0, 0))));
+            assert_eq!(press(&mut app, cancel), Action::None);
+            assert_eq!(app.dialog, None);
+        }
+        // Canceled while counting, so the count opens nothing.
+        count(&mut app);
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        app.update(Update::Preview(THREE_DAYS, Ok(tally(1, 0, 0))));
+        assert_eq!(app.dialog, None);
+        assert!(draw(&mut app, 100, 20).0.contains("Terminate was canceled"));
+        assert_eq!(press(&mut app, KeyCode::Char('y')), Action::None);
+        press(&mut app, KeyCode::Char('t'));
+        assert_eq!(press(&mut app, KeyCode::Esc), Action::None);
+        assert_eq!(app.dialog, None);
+    }
+
+    #[test]
+    fn terminate_does_not_ask_when_nothing_would_go() {
+        let mut app = app(true, true);
+        app.dialog = Some(Dialog::Terminate {
+            idle: THREE_DAYS,
+            tally: None,
+        });
+        app.update(Update::Preview(THREE_DAYS, Ok(tally(0, 2, 1))));
+        assert_eq!(app.dialog, None);
+        assert!(
+            draw(&mut app, 100, 20)
+                .0
+                .contains("Nothing unused for 3d to delete. 2 in use and 1 other stay.")
+        );
+        app.update(Update::Preview(
+            THREE_DAYS,
+            Err("another reap is running".into()),
+        ));
+        assert_eq!(app.dialog, None);
+        assert!(
+            draw(&mut app, 100, 20)
+                .0
+                .contains("another reap is running")
+        );
+    }
+
+    #[test]
+    fn a_late_preview_does_not_take_over_another_dialog() {
+        let mut app = app(true, true);
+        press(&mut app, KeyCode::Char('r'));
+        app.update(Update::Preview(THREE_DAYS, Ok(tally(1, 0, 0))));
+        assert!(draw(&mut app, 100, 20).0.contains("Terminate was canceled"));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::Release("a".into(), FOLDER)
+        );
+    }
+
+    #[test]
+    fn terminate_results_read_plainly() {
+        assert_eq!(tally(3, 0, 0).done(3), "Deleted 3 folders, 12.3 GB.");
+        assert_eq!(tally(1, 1, 0).done(1), "Deleted 1 folder, 12.3 GB.");
+        assert_eq!(
+            tally(1, 0, 0).done(2),
+            "Deleted 1 of 2 folders, 12.3 GB. 1 stays, because it was used since the check \
+             or could not be deleted."
+        );
+        assert_eq!(
+            tally(0, 0, 0).done(2),
+            "Deleted nothing. 2 stay, because they were used since the check or could not be \
+             deleted."
+        );
+        assert_eq!(
+            tally(2, 3, 1).stays().unwrap(),
+            "3 in use and 1 other stay."
+        );
+    }
+
+    #[test]
+    fn terminate_counts_then_deletes_unused_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("one");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(".git"), "gitdir: x").unwrap();
+        let store = Store::at(&base.join("home")).unwrap();
+        let lease = |name| {
+            let (_, path) = store
+                .lease(&project, Some(name), Some(7 * 86_400), None)
+                .unwrap();
+            path
+        };
+        let path = lease("default");
+        std::fs::write(path.join("f"), vec![0; 10_000]).unwrap();
+        store.advance(3 * 3600);
+        // A program that another test is starting holds the lock a moment.
+        let run = |idle: u64, only: Option<HashSet<Target>>| loop {
+            match terminate(&store, idle, only.clone(), &mut GitHub::with(None)) {
+                Err(e) if e.to_string().contains("another reap") => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                result => break result.unwrap(),
+            }
+        };
+        assert_eq!(run(86_400, None).folders, 0);
+        let preview = run(3600, None);
+        assert_eq!(preview.folders, 1);
+        assert!(preview.bytes >= 10_000, "{preview:?}");
+        assert!(path.exists());
+        assert_eq!(run(3600, Some(preview.targets.clone())), preview);
+        assert!(!path.exists());
+
+        // Only the folders counted go, and only while they are still due.
+        let (kept, used, late) = (lease("kept"), lease("used"), lease("late"));
+        store.advance(3 * 3600);
+        lease("late");
+        let preview = run(3600, None);
+        assert_eq!(preview.folders, 2, "{preview:?}");
+        store.advance(3 * 3600);
+        lease("used");
+        let done = run(3600, Some(preview.targets.clone()));
+        assert_eq!(done.folders, 1, "{done:?}");
+        assert!(!kept.exists() && used.exists() && late.exists());
+        assert!(
+            done.done(preview.targets.len())
+                .starts_with("Deleted 1 of 2 folders")
+        );
     }
 
     #[test]
