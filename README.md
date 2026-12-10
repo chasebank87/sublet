@@ -80,7 +80,7 @@ sublet space list
 A new lease goes to the first space that is connected, below its limit, and has at least 1 GB free. `~/.sublet` comes last. `--priority 1` puts a space first, `sublet space set` changes the order or the limit, and `sublet space rename OLD NEW` changes the name.
 
 - A lease keeps its folder while its space is connected and has 1 GB free. Otherwise the next `lease` call prints a new, empty folder in the next space and says so. The old folder is deleted after an hour without use.
-- A lease that moved to another space stays there when the disk comes back. A lease on the internal disk moves to the first space with room at its next `lease` call when nothing uses it, and the old folder goes after an hour without use.
+- A lease that moved to another space stays there when the disk comes back. A lease on the internal disk moves to the first space with room at its next `lease` call when nothing uses it, and the old folder goes after an hour without use. `lease` prints the old path. A lease that holds a git checkout does not move by itself.
 - When a lease lands on the internal disk while spaces exist, `lease` says why on stderr. `reap.log` gets a line at most once an hour per lease, and notifications send it at most once every 6 hours.
 - A space check that stalls is tried once more after 2 seconds.
 - Cleanup skips folders on a disconnected disk. Releasing one deletes it when the disk is back.
@@ -116,6 +116,7 @@ Each one takes `none` to turn it off. `sublet space list` shows the settings.
 - `--max` caps each lease, and defaults to 50 GB. `sublet lease --max SIZE` can lower it, not raise it. `sublet space set NAME --max` sets one for a space, which has none otherwise.
 - Cleanup deletes a folder over its max once it is unused for 15 minutes. `lease` warns at 80%.
 - When the disk is below the floor or over the limit, cleanup deletes unused leases there that were last used over an hour ago, oldest first. `sublet service status` says when that was not enough.
+- Local snapshots can hold deleted files for a day, so free space may not rise at once. For a day, cleanup and `lease` count what cleanup deleted there as free, until free space shows it.
 
 ### A separate volume for the fallback
 

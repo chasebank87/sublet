@@ -295,17 +295,22 @@ fn run(command: Commands) -> Result<()> {
             }
             if let (Some(size), Some(max)) = (leased.size, leased.max) {
                 let (shown, cap) = (text::bytes(size), text::bytes(max));
+                // A bare `cargo clean` cleans ./target, not this folder.
+                let clean = format!(
+                    "Delete old files in it now. For a cargo target folder, run `cargo clean \
+                     --target-dir {}`.",
+                    text::shell(&path.to_string_lossy())
+                );
+                let clean = text::clean(&clean, text::unicode());
                 if size >= max {
                     warn!(
                         "sublet: this folder uses {shown}, over its max of {cap}. Cleanup deletes \
-                         it once it is unused for 15m. Delete old files in it now, such as with \
-                         `cargo clean`."
+                         it once it is unused for 15m. {clean}"
                     );
                 } else if size.saturating_mul(10) >= max.saturating_mul(8) {
                     warn!(
                         "sublet: this folder uses {shown} of its {cap} max. Cleanup deletes it \
-                         once it is over the max and unused for 15m. Delete old files in it now, \
-                         such as with `cargo clean`."
+                         once it is over the max and unused for 15m. {clean}"
                     );
                 }
             }

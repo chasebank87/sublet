@@ -23,4 +23,4 @@ Cleanup SHALL delete a folder that is over its cap, not in use and unused for 15
 
 #### Scenario: Near the cap
 - **WHEN** cleanup measured the folder at 42 GB and the cap is 50 GB
-- **THEN** the next `lease` call warns on stderr and still prints the path
+- **THEN** the next `lease` call warns on stderr, names `cargo clean --target-dir` with the folder's path, and still prints the path

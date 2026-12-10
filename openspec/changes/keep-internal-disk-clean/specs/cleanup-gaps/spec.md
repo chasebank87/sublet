@@ -1,11 +1,15 @@
 ## ADDED Requirements
 
 ### Requirement: Projects that are gone
-A lease whose project folder is gone SHALL be due an hour after its last use, with the reason "its project is gone". A project on a disk under `/Volumes` that is not mounted MUST NOT count as gone.
+A lease whose project folder is gone SHALL be due an hour after its last use, with the reason "its project is gone". `sublet top` SHALL show the same time left. A project on a disk under `/Volumes` that is not mounted MUST NOT count as gone.
 
 #### Scenario: Worktree deleted
 - **WHEN** a worktree is deleted and its lease, with a 7 day lifespan, was last used 2 hours ago
 - **THEN** cleanup deletes the folder
+
+#### Scenario: Dashboard
+- **WHEN** a lease's project is gone and it was last used 2 hours ago
+- **THEN** `sublet top` shows it as due, as cleanup sees it
 
 #### Scenario: Unplugged project disk
 - **WHEN** the project is on `/Volumes/SSD` and that disk is not mounted

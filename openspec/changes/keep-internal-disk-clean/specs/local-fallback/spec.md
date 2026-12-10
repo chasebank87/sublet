@@ -26,7 +26,7 @@ Sublet SHALL decide whether a limited space has room from the disk's used space 
 - **THEN** a new lease still goes to that space
 
 ### Requirement: Move off the internal disk
-A lease in the sublet folder SHALL move to the first space with room at its next `lease` call, unless a process uses its folder. The old folder SHALL be deleted after an hour without use. A folder that the lease left on that space earlier SHALL be taken back with its files.
+A lease in the sublet folder SHALL move to the first space with room at its next `lease` call, unless a process uses its folder or it holds a git checkout. `sublet lease` SHALL print the old folder's path. The old folder SHALL be deleted after an hour without use. A folder that the lease left on that space earlier SHALL be taken back with its files.
 
 #### Scenario: Space comes back
 - **WHEN** a space was blocked, a lease went to the internal disk, and the space works again
@@ -35,3 +35,7 @@ A lease in the sublet folder SHALL move to the first space with room at its next
 #### Scenario: Build still running
 - **WHEN** a process has a file open in the lease's internal folder
 - **THEN** the lease stays there for now
+
+#### Scenario: Extra checkout
+- **WHEN** the lease's internal folder has `wt/.git` and a space works again
+- **THEN** the lease stays on the internal disk, and stderr says why

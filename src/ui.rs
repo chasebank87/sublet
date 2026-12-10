@@ -160,7 +160,7 @@ impl Item {
 
     fn left(&self, now: u64) -> Option<u64> {
         let used = self.last_used(now)?;
-        let left = self.lease().due_at(used).saturating_sub(now);
+        let left = self.shown.due_at(used).saturating_sub(now);
         Some(match self.is_over() {
             true => left.min(OVERSIZE_QUIET.saturating_sub(now.saturating_sub(used))),
             false => left,
@@ -175,7 +175,7 @@ impl Item {
                 busy: Some(true), ..
             })) => Status::Active,
             Some(Ok(_)) => match self.last_used(now) {
-                Some(used) if self.lease().is_due(used, now) => Status::Due,
+                Some(used) if now > self.shown.due_at(used) => Status::Due,
                 Some(used) if self.is_over() && now.saturating_sub(used) >= OVERSIZE_QUIET => {
                     Status::Due
                 }
@@ -1595,6 +1595,26 @@ mod tests {
                 "{}",
                 app.note()
             );
+        }
+    }
+
+    #[test]
+    fn a_lease_whose_project_is_gone_is_due_an_hour_after_last_use() {
+        let mut app = app(true, true);
+        let mut gone = shown("c", "/x/gone");
+        gone.orphan = true;
+        app.update(Update::Leases(vec![gone], 0));
+        app.selected = Some("c".into());
+        for (newest, status) in [(app.now - 600, Status::Idle), (app.now - 7200, Status::Due)] {
+            let measure = Measure {
+                bytes: 1,
+                newest,
+                busy: Some(false),
+            };
+            app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
+            let item = &app.items[app.index().unwrap()];
+            assert_eq!(item.status(app.now), status);
+            assert!(item.left(app.now).unwrap() <= 3000);
         }
     }
 

@@ -11,3 +11,9 @@
 - [x] 1.11 Rule
 - [x] 1.12 README
 - [x] 1.13 Terminate from the dashboard
+- [x] 1.14 Keep checkouts on the internal disk, and print the old path on a move
+- [x] 1.15 Take back a left local folder past the limit
+- [x] 1.16 Count deleted bytes that snapshots hold, across runs and when leasing
+- [x] 1.17 Refresh a place's total after a deletion or release
+- [x] 1.18 Name `cargo clean --target-dir` in the size warning
+- [x] 1.19 Show the gone-project deadline in `sublet top`
