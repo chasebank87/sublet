@@ -20,6 +20,7 @@ mod blocked;
 mod brand;
 mod clock;
 mod duration;
+mod fallback;
 mod merge;
 mod notify;
 mod procs;
@@ -268,8 +269,11 @@ fn run(command: Commands) -> Result<()> {
                 None => {}
             }
             if leased.lease.space.is_none() && !leased.skipped.is_empty() {
-                let why = text::clean(&leased.skipped.join("; "), text::unicode());
-                warn!("sublet: this folder is on the internal disk, because {why}. Tell the user.");
+                let reasons = text::clean(&leased.skipped.join("; "), text::unicode());
+                warn!(
+                    "sublet: this folder is on the internal disk, because {reasons}. Tell the user."
+                );
+                fallback::report(&store, &leased.lease, &reasons, scan::now());
             }
             if let Some(why) = leased.untracked {
                 let why = text::clean(&why, text::unicode());
