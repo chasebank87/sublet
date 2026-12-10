@@ -13,8 +13,9 @@ dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" cargo test
 - Run `sublet lease` before each use, including later reads. It prints the same
   path for the same worktree and name, unless its disk is full or away, and
   restarts the idle clock. Join it with `&&` so nothing runs if it fails.
-- If `sublet lease` fails or says the folder is on the internal disk, stop and
-  tell the user what it printed.
+- If `sublet lease` fails, stop and tell the user what it printed. If it only
+  warns that the folder is on the internal disk, go on, and tell the user the
+  warning when you finish.
 - Use one `--name` per purpose, such as `cargo`, `test-db` or `fixtures`. Use one
   `cargo` lease per worktree for every cargo command.
 - `--idle` takes 15m to 365d, in `m`, `h`, `d`, `w` or `mo`. Choose more than the

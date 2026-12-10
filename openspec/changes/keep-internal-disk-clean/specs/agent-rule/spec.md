@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: The rule covers what filled the disk
-The rule SHALL tell agents: a 1 day lifespan for build output, one cargo lease per worktree and what to do when `lease` warns about its max, `TMPDIR` from a lease for every test run, leases for throwaway clones and extra checkouts, no user Google Chrome in tests, Xcode DerivedData in a lease, no new Docker or VM storage, and to stop and tell the user when `lease` says it is on the internal disk or fails. It SHALL stay short enough to read every session.
+The rule SHALL tell agents: a 1 day lifespan for build output, one cargo lease per worktree and what to do when `lease` warns about its max, `TMPDIR` from a lease for every test run, leases for throwaway clones and extra checkouts, no user Google Chrome in tests, Xcode DerivedData in a lease, no new Docker or VM storage, to stop and tell the user when `lease` fails, and to go on but tell the user when `lease` warns that the folder is on the internal disk. It SHALL stay short enough to read every session.
 
 #### Scenario: Printed rule
 - **WHEN** `sublet instructions` runs
