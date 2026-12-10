@@ -1656,16 +1656,21 @@ impl Store {
         }
         let (mut leases, _) = self.list()?;
         leases.extend(self.list_left()?.0);
-        let mut quiet: Vec<(Lease, u64)> = leases
+        let mut quiet: Vec<(Lease, u64, bool)> = leases
             .into_iter()
             .filter(|lease| lease.space.is_none() && !gone.has(lease) && self.may_reap(lease))
             .filter(|lease| matches!(self.folder(lease), Ok(Some(_))))
             .filter_map(|lease| {
-                let last_used = lease.last_used(&self.scan(&lease, now).ok()?, now);
-                (now.saturating_sub(last_used) >= QUIET).then_some((lease, last_used))
+                let scan = self.scan(&lease, now).ok()?;
+                let last_used = lease.last_used(&scan, now);
+                (now.saturating_sub(last_used) >= QUIET).then_some((
+                    lease,
+                    last_used,
+                    gives_little(&scan),
+                ))
             })
             .collect();
-        quiet.sort_by_key(|(lease, last_used)| (!lease.left, *last_used));
+        quiet.sort_by_key(|(lease, last_used, _)| (!lease.left, *last_used));
         let busy = match procs::in_use(&self.leases()) {
             Ok(busy) => busy,
             Err(e) => {
@@ -1673,11 +1678,18 @@ impl Store {
                 return Ok(0);
             }
         };
-        for (lease, _) in quiet {
+        let mut shared = false;
+        for (lease, _, little) in quiet {
             if done(freed, dropped) {
                 break;
             }
             if busy.contains_key(&lease.id) {
+                continue;
+            }
+            // Only the floor is left, and deleting this folder would not raise
+            // free space, such as one linked from a package store.
+            if little && dropped >= over {
+                shared = true;
                 continue;
             }
             let outcome = match self.reap_one(&lease, dry_run, Some(Reason::Pressure)) {
@@ -1705,9 +1717,13 @@ impl Store {
             ),
             _ => format!(
                 "the internal disk has {} free, below the {} that Sublet keeps free, and the \
-                 other leases there are in use or were used in the last hour",
+                 other leases there are in use, were used in the last hour{}",
                 text::bytes(free),
-                text::bytes(floor)
+                text::bytes(floor),
+                match shared {
+                    true => ", or share most of their files with folders outside them",
+                    false => "",
+                }
             ),
         };
         report(Outcome::LowSpace(message));
@@ -2430,6 +2446,12 @@ struct Found {
     own: u64,
     reason: Reason,
     folder: Folder,
+}
+
+/// Whether deleting a folder would give back less than a tenth of its size,
+/// because most of its files are also linked or cloned from elsewhere.
+fn gives_little(scan: &Scan) -> bool {
+    scan.own < scan.bytes / 10
 }
 
 /// Whether a new store may already have this file.
@@ -5590,17 +5612,25 @@ mod tests {
         assert_eq!(usage::freed(f.store.root()), None);
     }
 
+    /// A lease folder whose file is also linked from outside it, as from a
+    /// package store, so deleting it gives back almost nothing.
+    fn linked(f: &Fixture, name: &str) -> (Lease, PathBuf) {
+        let (lease, path) = filled(f, name, 0);
+        let store = f.base.join(format!("store-{name}"));
+        fs::write(&store, vec![0; 2_000_000]).unwrap();
+        fs::hard_link(&store, path.join("g")).unwrap();
+        (lease, path)
+    }
+
     /// A folder whose files are also linked from elsewhere, such as a package
-    /// store, gives back nothing when it goes.
+    /// store, gives back nothing when it goes, so the floor alone does not
+    /// delete it.
     #[test]
     fn pressure_counts_only_bytes_given_back() {
         let f = fixture();
-        let (_, a) = filled(&f, "a", 0);
-        let store = f.base.join("store");
-        fs::write(&store, vec![0; 2_000_000]).unwrap();
-        fs::hard_link(&store, a.join("g")).unwrap();
+        let (_, a) = linked(&f, "a");
         skip(&f, 100);
-        let (_, b) = filled(&f, "b", 2_000_000);
+        let (b_lease, b) = filled(&f, "b", 2_000_000);
         skip(&f, 100);
         let (_, c) = filled(&f, "c", 2_000_000);
         skip(&f, QUIET + 100);
@@ -5609,14 +5639,63 @@ mod tests {
         set_floor(&f, Some(free + 1_000_000));
         let outcomes = f.reap();
         assert!(
-            matches!(&outcomes[..], [Outcome::Deleted(x), Outcome::Deleted(y)]
-                if x.reason == Reason::Pressure && x.freed < 100_000 && x.bytes >= 2_000_000
-                    && y.reason == Reason::Pressure && y.freed >= 2_000_000),
+            matches!(&outcomes[..], [Outcome::Deleted(y)]
+                if y.reason == Reason::Pressure && y.lease.id == b_lease.id
+                    && y.freed >= 2_000_000),
             "{outcomes:?}"
         );
-        assert!(!a.exists() && !b.exists() && c.exists());
+        assert!(a.exists() && !b.exists() && c.exists());
         let saved = usage::freed(f.store.root()).unwrap();
         assert!(saved.pending(free, f.store.now()) < 2_100_000, "{saved:?}");
+    }
+
+    /// Below the floor with only linked folders quiet, none is deleted for
+    /// nothing, and the message says why.
+    #[test]
+    fn pressure_keeps_folders_that_give_little_back() {
+        let f = fixture();
+        let paths: Vec<_> = ["a", "b", "c"]
+            .iter()
+            .map(|name| {
+                skip(&f, 100);
+                linked(&f, name).1
+            })
+            .collect();
+        skip(&f, QUIET + 100);
+        let free = 10_000_000_000;
+        f.store.free.store(free, Ordering::Relaxed);
+        set_floor(&f, Some(free + 1_000_000));
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::LowSpace(m)] if m.contains("share most of their files")),
+            "{outcomes:?}"
+        );
+        assert!(paths.iter().all(|path| path.exists()));
+    }
+
+    /// The limit counts every byte of a folder, so a linked folder still goes
+    /// when the folders are over it.
+    #[test]
+    fn pressure_limit_deletes_linked_folders() {
+        let f = fixture();
+        let (a_lease, a) = linked(&f, "a");
+        skip(&f, 100);
+        let (_, b) = filled(&f, "b", 2_000_000);
+        skip(&f, QUIET + 100);
+        set_local(
+            &f,
+            space::Change {
+                limit: Some(space::Limit(Some(3_000_000))),
+                ..Default::default()
+            },
+        );
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)]
+                if d.reason == Reason::Pressure && d.lease.id == a_lease.id),
+            "{outcomes:?}"
+        );
+        assert!(!a.exists() && b.exists());
     }
 
     #[test]
