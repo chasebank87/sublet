@@ -143,8 +143,26 @@ impl Lease {
 
     /// Whether the project's folder is known to be gone.
     pub fn is_orphan(&self) -> bool {
-        matches!(fs::symlink_metadata(&self.project), Err(e) if e.kind() == io::ErrorKind::NotFound)
+        orphan_at(&self.project, Path::new("/Volumes"))
     }
+}
+
+/// Whether `project` is gone. A project on a disk under `volumes` that is not
+/// mounted is not gone.
+fn orphan_at(project: &Path, volumes: &Path) -> bool {
+    let missing = |path: &Path| {
+        let found = fs::symlink_metadata(path);
+        matches!(found, Err(e) if e.kind() == io::ErrorKind::NotFound)
+    };
+    if !missing(project) {
+        return false;
+    }
+    let disk = project
+        .strip_prefix(volumes)
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .map(|name| volumes.join(name));
+    !disk.is_some_and(|disk| missing(&disk))
 }
 
 /// Why a folder was deleted.
@@ -156,6 +174,8 @@ pub enum Reason {
     /// The lease moved to another space or was released, and this folder was
     /// left behind.
     Left,
+    /// The project's folder is gone.
+    Orphaned,
 }
 
 impl Reason {
@@ -164,6 +184,7 @@ impl Reason {
             Self::Idle => "idle".into(),
             Self::Merged(pull) => format!("merged in #{pull}"),
             Self::Left => "left behind after the lease moved".into(),
+            Self::Orphaned => "its project is gone".into(),
         }
     }
 }
@@ -1229,6 +1250,9 @@ impl Store {
                     if let Some(note) = note.or_else(|| lease.merge_note()) {
                         reason = format!("{reason}; {note}");
                     }
+                    if !lease.left && lease.is_orphan() {
+                        reason = format!("{reason}; its project is gone");
+                    }
                     report(Outcome::Fresh {
                         what: lease.id,
                         reason,
@@ -1441,16 +1465,20 @@ impl Store {
     /// Whether the lease is due, with the folder's scan.
     /// `check_branch` also looks for newer work after a merge.
     fn due(&self, lease: &Lease, check_branch: bool) -> Result<Due> {
+        let orphan = !lease.left && lease.is_orphan();
+        let mut idle = self.idle_cap.map_or(lease.idle, |cap| cap.min(lease.idle));
+        if orphan {
+            idle = idle.min(QUIET);
+        }
         let capped;
-        let lease = match self.idle_cap {
-            Some(cap) if cap < lease.idle => {
-                capped = Lease {
-                    idle: cap,
-                    ..lease.clone()
-                };
-                &capped
-            }
-            _ => lease,
+        let lease = if idle < lease.idle {
+            capped = Lease {
+                idle,
+                ..lease.clone()
+            };
+            &capped
+        } else {
+            lease
         };
         self.verify(lease)?;
         let now = self.now();
@@ -1465,7 +1493,10 @@ impl Store {
         if !lease.is_due(last_used, now) {
             return Ok(Due::No(left(last_used), false));
         }
-        let reason = lease.reason(last_used, now);
+        let reason = match orphan {
+            true => Reason::Orphaned,
+            false => lease.reason(last_used, now),
+        };
         if check_branch && matches!(reason, Reason::Merged(_)) {
             let binding = lease.merge.as_ref().and_then(|m| m.binding.as_ref());
             let blocked = match binding {
@@ -2936,6 +2967,53 @@ mod tests {
         assert!(!f.store.show().unwrap().0[0].orphan);
         fs::rename(f.base.join("one"), f.base.join("moved")).unwrap();
         assert!(f.store.show().unwrap().0[0].orphan);
+    }
+
+    #[test]
+    fn a_lease_whose_project_is_gone_ends_after_an_hour() {
+        let f = fixture();
+        let (_, path) = f.lease("one");
+        fs::write(path.join("f"), "x").unwrap();
+        let (_, kept) = f.lease("two");
+        fs::remove_dir_all(f.base.join("one")).unwrap();
+        assert!(f.reap().is_empty());
+        let mut fresh = Vec::new();
+        f.store
+            .reap(true, &mut GitHub::with(None), |o| {
+                if let Outcome::Fresh { reason, .. } = o {
+                    fresh.push(reason);
+                }
+            })
+            .unwrap();
+        assert_eq!(fresh.len(), 2, "{fresh:?}");
+        assert_eq!(
+            fresh
+                .iter()
+                .filter(|r| r.ends_with("; its project is gone"))
+                .count(),
+            1,
+            "{fresh:?}"
+        );
+        skip(&f, QUIET + 100);
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)] if d.reason == Reason::Orphaned),
+            "{outcomes:?}"
+        );
+        assert!(!path.exists() && kept.exists());
+    }
+
+    #[test]
+    fn an_unmounted_project_disk_is_not_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let volumes = dir.path().join("Volumes");
+        let project = volumes.join("SSD").join("proj");
+        fs::create_dir(&volumes).unwrap();
+        assert!(!orphan_at(&project, &volumes));
+        fs::create_dir(volumes.join("SSD")).unwrap();
+        assert!(orphan_at(&project, &volumes));
+        assert!(!orphan_at(dir.path(), &volumes));
+        assert!(orphan_at(&dir.path().join("gone"), &volumes));
     }
 
     #[test]

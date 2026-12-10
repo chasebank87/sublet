@@ -437,7 +437,10 @@ fn list(store: &Store) -> Result<()> {
         let project = text::clean(&lease.project.display().to_string(), unicode);
         let name = text::clean(&lease.name, unicode);
         writeln!(out, "{}", lease.id)?;
-        let gone = if lease.is_orphan() { " (missing)" } else { "" };
+        let gone = match lease.is_orphan() {
+            true => " (missing, deleted 1h after last use)",
+            false => "",
+        };
         writeln!(out, "  project    {project}{gone}")?;
         writeln!(out, "  name       {name}")?;
         match store.path(lease) {
