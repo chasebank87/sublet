@@ -493,7 +493,8 @@ fn list(store: &Store) -> Result<()> {
             Some(reason) => return Err(anyhow!("{reason}")),
             None => store.scan(lease, now),
         };
-        if scan.is_err()
+        // A walk that ran out of time had a disk that answered.
+        if scan.as_ref().is_err_and(|e| !scan::is_too_slow(e))
             && let Err(e) = store.verify(lease)
         {
             away.lock()

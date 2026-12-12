@@ -1433,7 +1433,10 @@ impl Store {
                 self.verify(lease)?;
                 {
                     let deadline = Instant::now() + SCAN_LIMIT;
-                    run::limited(SCAN_LIMIT, move || scan::scan_until(&path, now, deadline))
+                    // The walk's own deadline comes first, so that a slow walk
+                    // is told apart from a disk that stopped answering.
+                    let limit = SCAN_LIMIT + space::LIMIT;
+                    run::limited(limit, move || scan::scan_until(&path, now, deadline))
                 }
                 .with_context(|| format!("measure {}", lease.id))
             }
@@ -1839,7 +1842,8 @@ impl Store {
                 Err(e) => {
                     // Wait for a disk only once. A folder that took too long to
                     // measure does not mean that the disk is away.
-                    if let Ok(Some(space)) = self.space(&lease)
+                    if !scan::is_too_slow(&e)
+                        && let Ok(Some(space)) = self.space(&lease)
                         && space.check().is_err()
                     {
                         away.insert(space.id);

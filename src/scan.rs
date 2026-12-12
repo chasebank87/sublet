@@ -31,6 +31,24 @@ impl Scan {
     }
 }
 
+/// A walk that ran out of time. The disk was still answering, so this does
+/// not mean that the disk is away.
+#[derive(Debug)]
+pub struct TooSlow;
+
+impl std::fmt::Display for TooSlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("measuring took too long")
+    }
+}
+
+impl std::error::Error for TooSlow {}
+
+/// Whether `error` comes from a walk that ran out of time.
+pub fn is_too_slow(error: &anyhow::Error) -> bool {
+    error.chain().any(|e| e.is::<TooSlow>())
+}
+
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -278,7 +296,7 @@ mod bulk {
                 if let Some(deadline) = self.deadline
                     && Instant::now() >= deadline
                 {
-                    state.error = Some(anyhow!("measuring took too long"));
+                    state.error = Some(super::TooSlow.into());
                     self.ready.notify_all();
                     return None;
                 }
@@ -655,7 +673,9 @@ mod tests {
             fs::create_dir(dir.path().join(sub)).unwrap();
         }
         let past = std::time::Instant::now();
-        assert!(scan_until(dir.path(), now(), past).is_err());
+        let error = scan_until(dir.path(), now(), past).unwrap_err();
+        assert!(is_too_slow(&error.context("measure x")));
+        assert!(!is_too_slow(&anyhow::anyhow!("a disk did not respond")));
         let later = past + Duration::from_secs(60);
         assert_eq!(
             scan_until(dir.path(), now(), later).unwrap(),
