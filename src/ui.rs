@@ -87,6 +87,10 @@ enum Status {
     Active,
     Idle,
     Due,
+    /// The last measure failed, so the size shown is older.
+    Stale,
+    /// Processes could not be listed, so whether it is in use is not known.
+    Unknown,
     Unreadable,
 }
 
@@ -97,6 +101,8 @@ impl Status {
             Self::Active => "in use",
             Self::Idle => "idle",
             Self::Due => "due",
+            Self::Stale => "stale",
+            Self::Unknown => "unknown",
             Self::Unreadable => "error",
         }
     }
@@ -107,6 +113,7 @@ impl Status {
             Self::Active => Color::Green,
             Self::Idle => Color::Reset,
             Self::Due => Color::Yellow,
+            Self::Stale | Self::Unknown => Color::Magenta,
             Self::Unreadable => Color::Red,
         }
     }
@@ -125,8 +132,10 @@ struct Measure {
 #[derive(Clone)]
 struct Item {
     shown: Shown,
-    /// `None` until the folder is measured.
-    measure: Option<Result<Measure, String>>,
+    /// The last measure that worked, kept when a later one fails.
+    last: Option<Measure>,
+    /// Why the latest measure failed, if it did.
+    problem: Option<String>,
 }
 
 impl Item {
@@ -135,7 +144,7 @@ impl Item {
     }
 
     fn found(&self) -> Option<&Measure> {
-        self.measure.as_ref()?.as_ref().ok()
+        self.last.as_ref()
     }
 
     fn bytes(&self) -> Option<u64> {
@@ -169,13 +178,19 @@ impl Item {
     }
 
     fn status(&self, now: u64) -> Status {
-        match &self.measure {
-            None => Status::Checking,
-            Some(Err(_) | Ok(Measure { busy: None, .. })) => Status::Unreadable,
-            Some(Ok(Measure {
-                busy: Some(true), ..
-            })) => Status::Active,
-            Some(Ok(_)) => match self.last_used(now) {
+        match (&self.last, &self.problem) {
+            (None, None) => Status::Checking,
+            (None, Some(_)) => Status::Unreadable,
+            // An old size cannot show that a folder is due.
+            (Some(_), Some(_)) => Status::Stale,
+            (Some(Measure { busy: None, .. }), None) => Status::Unknown,
+            (
+                Some(Measure {
+                    busy: Some(true), ..
+                }),
+                None,
+            ) => Status::Active,
+            (Some(_), None) => match self.last_used(now) {
                 Some(used) if now > self.shown.due_at(used) => Status::Due,
                 Some(used) if self.is_over() && now.saturating_sub(used) >= OVERSIZE_QUIET => {
                     Status::Due
@@ -456,11 +471,15 @@ impl App {
                     .into_iter()
                     .map(|shown| {
                         // A new folder has not been measured.
-                        let measure = old
+                        let (last, problem) = old
                             .remove(&shown.lease.id)
                             .filter(|item| item.shown.folder == shown.folder)
-                            .and_then(|item| item.measure);
-                        Item { shown, measure }
+                            .map_or((None, None), |item| (item.last, item.problem));
+                        Item {
+                            shown,
+                            last,
+                            problem,
+                        }
                     })
                     .collect();
                 self.bad = bad;
@@ -472,7 +491,14 @@ impl App {
                 let same = |i: &&mut Item| i.lease().id == id && i.shown.folder == folder;
                 // A folder that was replaced meanwhile is measured next time.
                 if let Some(item) = self.items.iter_mut().find(same) {
-                    item.measure = Some(measure);
+                    match measure {
+                        Ok(measure) => {
+                            item.last = Some(measure);
+                            item.problem = None;
+                        }
+                        // The last good size stays, marked stale.
+                        Err(error) => item.problem = Some(error),
+                    }
                 }
                 self.arrange(row);
             }
@@ -565,7 +591,7 @@ impl App {
                 if let Some(max) = item.shown.max.filter(|_| item.is_over()) {
                     note = format!("over max {}  {note}", text::bytes(max));
                 }
-                if let Some(Err(error)) = &item.measure {
+                if let Some(error) = &item.problem {
                     note = format!("{error}  {note}");
                 }
                 note
@@ -989,7 +1015,7 @@ impl App {
     fn summary(&self, room: usize) -> String {
         let listed: Vec<_> = self.listed().into_iter().map(|i| &self.items[i]).collect();
         let total: u64 = listed.iter().filter_map(|item| item.bytes()).sum();
-        let pending = listed.iter().any(|item| item.measure.is_none());
+        let pending = listed.iter().any(|item| item.last.is_none());
         let leases = match listed.len() {
             1 => "1 lease".to_string(),
             n => format!("{n} leases"),
@@ -1388,7 +1414,6 @@ fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
                     let scan = store.scan(lease, scan::now())?;
                     Ok((scan, store.folder(lease)? == before))
                 })
-                .map_err(|e| format!("{e:#}"))
                 .map(|(scan, same)| {
                     let measure = Measure {
                         bytes: scan.bytes,
@@ -1397,7 +1422,8 @@ fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
                     };
                     (measure, same)
                 });
-            if measure.is_err()
+            // A walk that ran out of time had a disk that answered.
+            if measure.as_ref().is_err_and(|e| !scan::is_too_slow(e))
                 && let Err(e) = store.verify(lease)
             {
                 away.lock()
@@ -1408,7 +1434,7 @@ fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
                 // Replaced meanwhile, so it is measured next time.
                 Ok((_, false)) => None,
                 Ok((measure, true)) => Some(Ok(measure)),
-                Err(e) => Some(Err(e)),
+                Err(e) => Some(Err(format!("{e:#}"))),
             };
             (folder, measure)
         };
@@ -2087,13 +2113,72 @@ mod tests {
         press(&mut app, KeyCode::Home);
         app.selected = Some("a".into());
         let text = draw(&mut app, 100, 20).0;
-        for part in ["lsof broke", "cannot read f", "/x/my-app", "error"] {
+        // The size from before stays, marked stale.
+        for part in [
+            "lsof broke",
+            "cannot read f",
+            "/x/my-app",
+            "stale",
+            "84.2 GB",
+        ] {
             assert!(text.contains(part), "{part}");
         }
         app.update(Update::ProcessError(None));
         assert!(!draw(&mut app, 100, 20).0.contains("lsof broke"));
         app.update(Update::ListError(Some("no records".into())));
         assert!(draw(&mut app, 100, 20).0.contains("no records"));
+    }
+
+    #[test]
+    fn a_failed_measure_keeps_the_last_size_until_one_works() {
+        let mut app = app(true, true);
+        let item = |app: &App| {
+            app.items
+                .iter()
+                .find(|i| i.lease().id == "b")
+                .cloned()
+                .unwrap()
+        };
+        app.update(Update::Measured("b".into(), FOLDER, Err("slow".into())));
+        assert_eq!(item(&app).status(app.now), Status::Stale);
+        assert_eq!(item(&app).bytes(), Some(5_000));
+        // Renewing the lease keeps both the size and the error.
+        app.update(Update::Leases(
+            vec![shown("a", "/x/my-app"), shown("b", "/x/api")],
+            0,
+        ));
+        assert_eq!(item(&app).status(app.now), Status::Stale);
+        let measure = Measure {
+            bytes: 6_000,
+            newest: 999_500,
+            busy: Some(false),
+        };
+        app.update(Update::Measured("b".into(), FOLDER, Ok(measure)));
+        assert_eq!(item(&app).status(app.now), Status::Idle);
+        assert_eq!(item(&app).problem, None);
+    }
+
+    #[test]
+    fn a_folder_never_measured_shows_its_error() {
+        let mut app = app(true, true);
+        app.update(Update::Leases(vec![shown("c", "/x/c")], 0));
+        app.update(Update::Measured("c".into(), FOLDER, Err("slow".into())));
+        assert_eq!(app.items[0].status(app.now), Status::Unreadable);
+        assert_eq!(app.items[0].bytes(), None);
+    }
+
+    #[test]
+    fn unknown_use_still_shows_the_size() {
+        let mut app = app(true, true);
+        let measure = Measure {
+            bytes: 7_000,
+            newest: 999_500,
+            busy: None,
+        };
+        app.update(Update::Measured("b".into(), FOLDER, Ok(measure)));
+        let item = app.items.iter().find(|i| i.lease().id == "b").unwrap();
+        assert_eq!(item.status(app.now), Status::Unknown);
+        assert_eq!(item.bytes(), Some(7_000));
     }
 
     #[test]
