@@ -3,7 +3,7 @@
 use crate::{
     blocked, brand, duration,
     merge::GitHub,
-    procs, scan,
+    procs, scan, scans,
     space::{self, LOCAL},
     store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store, Target},
     text,
@@ -127,6 +127,8 @@ struct Measure {
     newest: u64,
     /// `None` when processes could not be listed.
     busy: Option<bool>,
+    /// When the folder was walked, in Unix seconds.
+    at: u64,
 }
 
 #[derive(Clone)]
@@ -190,13 +192,19 @@ impl Item {
                 }),
                 None,
             ) => Status::Active,
-            (Some(_), None) => match self.last_used(now) {
-                Some(used) if now > self.shown.due_at(used) => Status::Due,
-                Some(used) if self.is_over() && now.saturating_sub(used) >= OVERSIZE_QUIET => {
-                    Status::Due
+            (Some(found), None) => {
+                let due = match self.last_used(now) {
+                    Some(used) if now > self.shown.due_at(used) => true,
+                    Some(used) => self.is_over() && now.saturating_sub(used) >= OVERSIZE_QUIET,
+                    None => false,
+                };
+                // A walk this old may have missed later use.
+                match due && now.saturating_sub(found.at) > STALE_AFTER {
+                    true => Status::Stale,
+                    false if due => Status::Due,
+                    false => Status::Idle,
                 }
-                _ => Status::Idle,
-            },
+            }
         }
     }
 }
@@ -590,6 +598,12 @@ impl App {
                 }
                 if let Some(max) = item.shown.max.filter(|_| item.is_over()) {
                     note = format!("over max {}  {note}", text::bytes(max));
+                }
+                if let Some(found) = item.found() {
+                    let age = self.now.saturating_sub(found.at);
+                    if age >= 60 {
+                        note = format!("measured {} ago  {note}", duration::format(age));
+                    }
                 }
                 if let Some(error) = &item.problem {
                     note = format!("{error}  {note}");
@@ -1370,17 +1384,136 @@ fn places(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
     Ok(())
 }
 
-fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
+/// A folder walked longer ago than this is not shown as due, because it may
+/// have been used since.
+const STALE_AFTER: u64 = 30 * 60;
+/// A walk is repeated after this many times as long as it took.
+const WALK_SPACING: u64 = 30;
+/// The least time between walks of one folder.
+const WALK_MIN: Duration = Duration::from_secs(30);
+/// The most time between walks of one folder that is not in use.
+const WALK_MAX: Duration = Duration::from_secs(15 * 60);
+/// The least time between saves of the walks.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+
+/// What the dashboard knows about each folder's walks across passes, so that
+/// a large folder is not walked on every pass.
+struct Schedule {
+    walks: HashMap<String, Walk>,
+    /// Folders were walked since the last save.
+    unsaved: bool,
+    saved_at: Option<Instant>,
+    /// The saved walks are not shown yet.
+    loaded: bool,
+}
+
+#[derive(Clone)]
+struct Walk {
+    folder: Folder,
+    /// The last walk that worked.
+    found: Option<scans::Saved>,
+    /// When the last walk, good or not, finished, in Unix seconds.
+    at: u64,
+    took: Duration,
+    /// The last walk failed. One that only ran out of time waits like any
+    /// other, and other errors are tried again on the next pass.
+    failed: Option<bool>,
+    /// The folder was in use at some point since the last walk.
+    was_busy: bool,
+}
+
+impl Walk {
+    fn from_saved(saved: scans::Saved) -> Self {
+        Self {
+            folder: saved.folder,
+            found: Some(saved),
+            at: saved.at,
+            took: Duration::from_millis(saved.took_ms),
+            failed: None,
+            was_busy: false,
+        }
+    }
+
+    /// Whether the folder should be walked now, given whether it is in use.
+    fn is_due(&self, folder: Folder, busy: Option<bool>, now: u64) -> bool {
+        if self.folder != folder || self.failed == Some(false) {
+            return true;
+        }
+        // It stopped being used, so its last use and size have moved on.
+        if self.was_busy && busy == Some(false) {
+            return true;
+        }
+        let wait = self
+            .took
+            .saturating_mul(WALK_SPACING as u32)
+            .clamp(WALK_MIN, WALK_MAX);
+        now.saturating_sub(self.at) >= wait.as_secs()
+    }
+}
+
+impl Schedule {
+    fn new() -> Self {
+        Self {
+            walks: HashMap::new(),
+            unsaved: false,
+            saved_at: None,
+            loaded: false,
+        }
+    }
+
+    /// Starts from the walks that an earlier dashboard saved.
+    fn load(store: &Store) -> Self {
+        let mut schedule = Self::new();
+        schedule.walks = scans::load(store.root())
+            .into_iter()
+            .map(|(id, saved)| (id, Walk::from_saved(saved)))
+            .collect();
+        schedule.loaded = true;
+        schedule
+    }
+
+    /// Saves the walks of the leases that still exist, at most every
+    /// `SAVE_EVERY`.
+    fn save(&mut self, store: &Store, leases: &[Lease]) {
+        if !self.unsaved || self.saved_at.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
+            return;
+        }
+        let ids: HashSet<_> = leases.iter().map(|lease| &lease.id).collect();
+        self.walks.retain(|id, _| ids.contains(id));
+        let saved = self
+            .walks
+            .iter()
+            .filter_map(|(id, walk)| {
+                let found = walk.found.filter(|found| found.folder == walk.folder)?;
+                Some((id.clone(), found))
+            })
+            .collect();
+        // Only a head start is lost if this fails.
+        let _ = scans::save(store.root(), saved);
+        self.unsaved = false;
+        self.saved_at = Some(Instant::now());
+    }
+}
+
+fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> Result<(), Closed> {
     let Ok((leases, _)) = store.list() else {
         return Ok(());
     };
     let mut error = None;
+    let loaded = std::mem::take(&mut schedule.loaded);
+    let walks = std::sync::Mutex::new(std::mem::take(&mut schedule.walks));
+    let walked = AtomicBool::new(false);
     // A disk that is slow comes after the sublet folder, and is waited for once.
     for on_space in [false, true] {
-        let group: Vec<_> = leases
+        let mut group: Vec<_> = leases
             .iter()
             .filter(|lease| lease.space.is_some() == on_space)
             .collect();
+        // Folders never walked go first, then those walked longest ago.
+        {
+            let walks = walks.lock().unwrap();
+            group.sort_by_key(|lease| walks.get(&lease.id).map(|walk| walk.at));
+        }
         let mut checked: HashMap<_, Result<Option<procs::InUse>, String>> = HashMap::new();
         for lease in &group {
             checked.entry(lease.space.clone()).or_insert_with(|| {
@@ -1395,8 +1528,32 @@ fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
                 Ok(busy.ok())
             });
         }
+        // The saved walks show before any folder is walked.
+        if loaded {
+            let walks = walks.lock().unwrap();
+            for lease in &group {
+                let Some(found) = walks.get(&lease.id).and_then(|walk| walk.found) else {
+                    continue;
+                };
+                let Some(Ok(busy)) = checked.get(&lease.space) else {
+                    continue;
+                };
+                let measure = Measure {
+                    bytes: found.bytes,
+                    newest: found.newest,
+                    busy: busy.as_ref().map(|busy| busy.contains_key(&lease.id)),
+                    at: found.at,
+                };
+                updates.send(Update::Measured(
+                    lease.id.clone(),
+                    found.folder,
+                    Ok(measure),
+                ))?;
+            }
+        }
         // A disk that fails one folder is not waited for again.
         let away = std::sync::Mutex::new(HashMap::<Option<String>, String>::new());
+        let walked = &walked;
         let measure_one = |lease: &&Lease| {
             let busy = match checked.get(&lease.space) {
                 Some(Ok(busy)) => busy,
@@ -1406,35 +1563,91 @@ fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
             if let Some(e) = away.lock().unwrap().get(&lease.space) {
                 return (None, Some(Err(e.clone())));
             }
-            let mut folder = None;
-            let measure = store
-                .folder(lease)
-                .and_then(|before| {
-                    folder = before;
-                    let scan = store.scan(lease, scan::now())?;
-                    Ok((scan, store.folder(lease)? == before))
-                })
-                .map(|(scan, same)| {
-                    let measure = Measure {
-                        bytes: scan.bytes,
-                        newest: scan.newest,
-                        busy: busy.as_ref().map(|busy| busy.contains_key(&lease.id)),
-                    };
-                    (measure, same)
+            let busy = busy.as_ref().map(|busy| busy.contains_key(&lease.id));
+            let now = scan::now();
+            let folder = match store.folder(lease) {
+                Ok(folder) => folder,
+                Err(e) => return (None, Some(Err(format!("{e:#}")))),
+            };
+            let last = walks.lock().unwrap().get(&lease.id).cloned();
+            if let Some(walk) = last.as_ref().filter(|walk| !walk.is_due(folder, busy, now)) {
+                let mut walks = walks.lock().unwrap();
+                if let Some(walk) = walks.get_mut(&lease.id) {
+                    walk.was_busy |= busy == Some(true);
+                }
+                // A failed walk keeps its error on screen until the next one.
+                let found = walk.found.filter(|_| walk.failed.is_none());
+                let measure = found.map(|found| {
+                    Ok(Measure {
+                        bytes: found.bytes,
+                        newest: found.newest,
+                        busy,
+                        at: found.at,
+                    })
                 });
+                return (folder, measure);
+            }
+            let started = Instant::now();
+            let result = store.scan(lease, now).and_then(|scan| {
+                let after = store.folder(lease)?;
+                Ok((scan, after == folder))
+            });
+            let took = started.elapsed();
+            let done = scan::now();
             // A walk that ran out of time had a disk that answered.
-            if measure.as_ref().is_err_and(|e| !scan::is_too_slow(e))
+            if result.as_ref().is_err_and(|e| !scan::is_too_slow(e))
                 && let Err(e) = store.verify(lease)
             {
                 away.lock()
                     .unwrap()
                     .insert(lease.space.clone(), format!("{e:#}"));
             }
-            let measure = match measure {
+            let measure = match result {
                 // Replaced meanwhile, so it is measured next time.
-                Ok((_, false)) => None,
-                Ok((measure, true)) => Some(Ok(measure)),
-                Err(e) => Some(Err(format!("{e:#}"))),
+                Ok((_, false)) => {
+                    walks.lock().unwrap().remove(&lease.id);
+                    None
+                }
+                Ok((scan, true)) => {
+                    let found = scans::Saved {
+                        folder,
+                        bytes: scan.bytes,
+                        newest: scan.newest,
+                        at: done,
+                        took_ms: took.as_millis().try_into().unwrap_or(u64::MAX),
+                    };
+                    let walk = Walk {
+                        was_busy: busy == Some(true),
+                        ..Walk::from_saved(found)
+                    };
+                    walks.lock().unwrap().insert(lease.id.clone(), walk);
+                    walked.store(true, Ordering::Relaxed);
+                    Some(Ok(Measure {
+                        bytes: scan.bytes,
+                        newest: scan.newest,
+                        busy,
+                        at: done,
+                    }))
+                }
+                Err(e) => {
+                    let mut walks = walks.lock().unwrap();
+                    let found = walks
+                        .get(&lease.id)
+                        .and_then(|walk| walk.found)
+                        .filter(|found| found.folder == folder);
+                    walks.insert(
+                        lease.id.clone(),
+                        Walk {
+                            folder,
+                            found,
+                            at: done,
+                            took,
+                            failed: Some(scan::is_too_slow(&e)),
+                            was_busy: busy == Some(true),
+                        },
+                    );
+                    Some(Err(format!("{e:#}")))
+                }
             };
             (folder, measure)
         };
@@ -1456,9 +1669,14 @@ fn measure(store: &Store, updates: &Sender<Update>) -> Result<(), Closed> {
             },
         );
         if closed {
+            schedule.walks = walks.into_inner().unwrap();
             return Err(Closed);
         }
     }
+    let walks = walks.into_inner().unwrap();
+    schedule.unsaved |= walked.into_inner();
+    schedule.walks = walks;
+    schedule.save(store, &leases);
     updates.send(Update::ProcessError(error))?;
     Ok(())
 }
@@ -1521,7 +1739,10 @@ fn drive(
     }
     {
         let (store, updates) = (store.clone(), updates.clone());
-        thread::spawn(move || repeat(&woken_measure, || measure(&store, &updates)));
+        thread::spawn(move || {
+            let mut schedule = Schedule::load(&store);
+            repeat(&woken_measure, || measure(&store, &updates, &mut schedule));
+        });
     }
     let mut app = App::new(Theme::from_env());
     if crate::setup::is_outdated() {
@@ -1635,6 +1856,7 @@ mod tests {
                 bytes,
                 newest,
                 busy: Some(id == "a"),
+                at: 1_000_000,
             };
             app.update(Update::Measured(id.into(), FOLDER, Ok(measure)));
         }
@@ -1665,6 +1887,7 @@ mod tests {
                 bytes: 5_000,
                 newest,
                 busy: Some(false),
+                at: 1_000_000,
             };
             app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
             let item = &app.items[app.index().unwrap()];
@@ -1690,6 +1913,7 @@ mod tests {
                 bytes: 1,
                 newest,
                 busy: Some(false),
+                at: 1_000_000,
             };
             app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
             let item = &app.items[app.index().unwrap()];
@@ -2073,6 +2297,7 @@ mod tests {
                 bytes: 1,
                 newest: 800_000,
                 busy: Some(false),
+                at: 1_000_000,
             };
             app.update(Update::Measured("b".into(), FOLDER, Ok(measure)));
         }
@@ -2152,6 +2377,7 @@ mod tests {
             bytes: 6_000,
             newest: 999_500,
             busy: Some(false),
+            at: 1_000_000,
         };
         app.update(Update::Measured("b".into(), FOLDER, Ok(measure)));
         assert_eq!(item(&app).status(app.now), Status::Idle);
@@ -2168,12 +2394,33 @@ mod tests {
     }
 
     #[test]
+    fn an_old_walk_does_not_show_a_folder_as_due() {
+        let mut app = app(true, true);
+        let measure = |at| Measure {
+            bytes: 1,
+            newest: 800_000,
+            busy: Some(false),
+            at,
+        };
+        let status = |app: &App| {
+            let item = app.items.iter().find(|i| i.lease().id == "b").unwrap();
+            item.status(app.now)
+        };
+        app.update(Update::Measured("b".into(), FOLDER, Ok(measure(app.now))));
+        assert_eq!(status(&app), Status::Due);
+        let old = app.now - 3600;
+        app.update(Update::Measured("b".into(), FOLDER, Ok(measure(old))));
+        assert_eq!(status(&app), Status::Stale);
+    }
+
+    #[test]
     fn unknown_use_still_shows_the_size() {
         let mut app = app(true, true);
         let measure = Measure {
             bytes: 7_000,
             newest: 999_500,
             busy: None,
+            at: 1_000_000,
         };
         app.update(Update::Measured("b".into(), FOLDER, Ok(measure)));
         let item = app.items.iter().find(|i| i.lease().id == "b").unwrap();
@@ -2229,7 +2476,7 @@ mod tests {
     type Sent = Vec<(String, Folder, Result<Measure, String>)>;
     fn measured(store: &Store) -> (Sent, Option<String>) {
         let (send, receive) = mpsc::channel();
-        assert!(measure(store, &send).is_ok());
+        assert!(measure(store, &send, &mut Schedule::new()).is_ok());
         drop(send);
         let (mut sent, mut error) = (Vec::new(), None);
         for update in receive {
@@ -2291,6 +2538,88 @@ mod tests {
                 .iter()
                 .all(|s| s.folder.is_some() == s.lease.space.is_none())
         );
+    }
+
+    /// What one pass with `schedule` sends for each lease.
+    fn pass(store: &Store, schedule: &mut Schedule) -> Sent {
+        let (send, receive) = mpsc::channel();
+        assert!(measure(store, &send, schedule).is_ok());
+        drop(send);
+        receive
+            .into_iter()
+            .filter_map(|update| match update {
+                Update::Measured(id, folder, result) => Some((id, folder, result)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_folder_is_walked_again_only_when_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(&dir.path().join("home")).unwrap();
+        let cwd = dir.path().join("a");
+        std::fs::create_dir(&cwd).unwrap();
+        let leased = store.lease(&cwd, Some("x"), Some(3600), None).unwrap();
+        let mut schedule = Schedule::new();
+        let first = pass(&store, &mut schedule);
+        let size = first[0].2.as_ref().unwrap().bytes;
+        std::fs::write(leased.1.join("f"), vec![1; 100_000]).unwrap();
+        // Walked a moment ago, so the last walk is sent again.
+        let second = pass(&store, &mut schedule);
+        assert_eq!(second[0].2.as_ref().unwrap().bytes, size);
+        // Once it is due, the folder is walked.
+        schedule.walks.values_mut().for_each(|walk| walk.at = 0);
+        let third = pass(&store, &mut schedule);
+        assert!(third[0].2.as_ref().unwrap().bytes > size);
+        // A new dashboard starts from the saved walks.
+        schedule.saved_at = None;
+        schedule.unsaved = true;
+        schedule.save(&store, &store.list().unwrap().0);
+        let mut loaded = Schedule::load(&store);
+        assert_eq!(loaded.walks.len(), 1);
+        let bytes = third[0].2.as_ref().unwrap().bytes;
+        let walk = loaded.walks.values().next().unwrap();
+        assert_eq!(walk.found.unwrap().bytes, bytes);
+        // It shows the saved walk first.
+        let fourth = pass(&store, &mut loaded);
+        assert_eq!(fourth[0].2.as_ref().unwrap().bytes, bytes);
+    }
+
+    #[test]
+    fn when_a_walk_is_due() {
+        let saved = scans::Saved {
+            folder: FOLDER,
+            bytes: 1,
+            newest: 1,
+            at: 1_000,
+            took_ms: 1_000,
+        };
+        let walk = Walk::from_saved(saved);
+        // 30 times one second.
+        assert!(!walk.is_due(FOLDER, Some(false), 1_029));
+        assert!(walk.is_due(FOLDER, Some(false), 1_030));
+        // A new folder, or one that stopped being used, is walked at once.
+        assert!(walk.is_due(Some((9, 9, 9, 9)), Some(false), 1_001));
+        let busy = Walk {
+            was_busy: true,
+            ..walk.clone()
+        };
+        assert!(!busy.is_due(FOLDER, Some(true), 1_001));
+        assert!(busy.is_due(FOLDER, Some(false), 1_001));
+        // A slow walk waits at most 15 minutes, and a failed one that was
+        // not slow is tried again on the next pass.
+        let slow = Walk {
+            took: Duration::from_secs(600),
+            ..walk.clone()
+        };
+        assert!(!slow.is_due(FOLDER, None, 1_899));
+        assert!(slow.is_due(FOLDER, None, 1_900));
+        let failed = Walk {
+            failed: Some(false),
+            ..walk
+        };
+        assert!(failed.is_due(FOLDER, None, 1_001));
     }
 
     #[test]
@@ -2572,6 +2901,7 @@ mod tests {
             bytes: 1,
             newest: 0,
             busy: Some(false),
+            at: 1_000_000,
         };
         let other = Some((1, 9, 9, 9));
         app.update(Update::Measured("a".into(), other, Ok(measure)));

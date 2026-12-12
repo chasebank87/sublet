@@ -26,6 +26,7 @@ mod notify;
 mod procs;
 mod run;
 mod scan;
+mod scans;
 mod service;
 mod setup;
 mod space;
