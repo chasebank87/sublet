@@ -1474,14 +1474,13 @@ impl Schedule {
 
     /// Saves the walks of the leases that still exist, at most every
     /// `SAVE_EVERY`.
-    fn save(&mut self, store: &Store, leases: &[Lease]) {
+    fn save(&mut self, store: &Store, leases: &[Lease], walks: &mut HashMap<String, Walk>) {
         if !self.unsaved || self.saved_at.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
             return;
         }
         let ids: HashSet<_> = leases.iter().map(|lease| &lease.id).collect();
-        self.walks.retain(|id, _| ids.contains(id));
-        let saved = self
-            .walks
+        walks.retain(|id, _| ids.contains(id));
+        let saved = walks
             .iter()
             .filter_map(|(id, walk)| {
                 let found = walk.found.filter(|found| found.folder == walk.folder)?;
@@ -1500,22 +1499,13 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
         return Ok(());
     };
     let mut error = None;
-    let loaded = std::mem::take(&mut schedule.loaded);
     let walks = std::sync::Mutex::new(std::mem::take(&mut schedule.walks));
     let walked = AtomicBool::new(false);
-    // A disk that is slow comes after the sublet folder, and is waited for once.
+    // Processes are listed in each place first, the sublet folder before a
+    // disk that may be slow. Each disk is waited for once.
+    let mut checked: HashMap<_, Result<Option<procs::InUse>, String>> = HashMap::new();
     for on_space in [false, true] {
-        let mut group: Vec<_> = leases
-            .iter()
-            .filter(|lease| lease.space.is_some() == on_space)
-            .collect();
-        // Folders never walked go first, then those walked longest ago.
-        {
-            let walks = walks.lock().unwrap();
-            group.sort_by_key(|lease| walks.get(&lease.id).map(|walk| walk.at));
-        }
-        let mut checked: HashMap<_, Result<Option<procs::InUse>, String>> = HashMap::new();
-        for lease in &group {
+        for lease in leases.iter().filter(|l| l.space.is_some() == on_space) {
             checked.entry(lease.space.clone()).or_insert_with(|| {
                 store.verify(lease).map_err(|e| format!("{e:#}"))?;
                 let busy = store.leases_of(lease).and_then(|dir| procs::in_use(&dir));
@@ -1528,28 +1518,41 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                 Ok(busy.ok())
             });
         }
-        // The saved walks show before any folder is walked.
-        if loaded {
+    }
+    let checked = &checked;
+    // The saved walks show before any folder is walked.
+    if std::mem::take(&mut schedule.loaded) {
+        let walks = walks.lock().unwrap();
+        for lease in &leases {
+            let Some(found) = walks.get(&lease.id).and_then(|walk| walk.found) else {
+                continue;
+            };
+            let Some(Ok(busy)) = checked.get(&lease.space) else {
+                continue;
+            };
+            let measure = Measure {
+                bytes: found.bytes,
+                newest: found.newest,
+                busy: busy.as_ref().map(|busy| busy.contains_key(&lease.id)),
+                at: found.at,
+            };
+            updates.send(Update::Measured(
+                lease.id.clone(),
+                found.folder,
+                Ok(measure),
+            ))?;
+        }
+    }
+    // A slow disk comes after the sublet folder.
+    for on_space in [false, true] {
+        let mut group: Vec<_> = leases
+            .iter()
+            .filter(|lease| lease.space.is_some() == on_space)
+            .collect();
+        // Folders never walked go first, then those walked longest ago.
+        {
             let walks = walks.lock().unwrap();
-            for lease in &group {
-                let Some(found) = walks.get(&lease.id).and_then(|walk| walk.found) else {
-                    continue;
-                };
-                let Some(Ok(busy)) = checked.get(&lease.space) else {
-                    continue;
-                };
-                let measure = Measure {
-                    bytes: found.bytes,
-                    newest: found.newest,
-                    busy: busy.as_ref().map(|busy| busy.contains_key(&lease.id)),
-                    at: found.at,
-                };
-                updates.send(Update::Measured(
-                    lease.id.clone(),
-                    found.folder,
-                    Ok(measure),
-                ))?;
-            }
+            group.sort_by_key(|lease| walks.get(&lease.id).map(|walk| walk.at));
         }
         // A disk that fails one folder is not waited for again.
         let away = std::sync::Mutex::new(HashMap::<Option<String>, String>::new());
@@ -1660,6 +1663,9 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                 let Some(measure) = measure else {
                     return true;
                 };
+                // Saved during a long pass too, so quitting loses little.
+                schedule.unsaved |= walked.swap(false, Ordering::Relaxed);
+                schedule.save(store, &leases, &mut walks.lock().unwrap());
                 let id = group[index].id.clone();
                 let sent = updates
                     .send(Update::ProcessError(error.clone()))
@@ -1673,10 +1679,10 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
             return Err(Closed);
         }
     }
-    let walks = walks.into_inner().unwrap();
+    let mut walks = walks.into_inner().unwrap();
     schedule.unsaved |= walked.into_inner();
+    schedule.save(store, &leases, &mut walks);
     schedule.walks = walks;
-    schedule.save(store, &leases);
     updates.send(Update::ProcessError(error))?;
     Ok(())
 }
@@ -2575,7 +2581,8 @@ mod tests {
         // A new dashboard starts from the saved walks.
         schedule.saved_at = None;
         schedule.unsaved = true;
-        schedule.save(&store, &store.list().unwrap().0);
+        let mut walks = std::mem::take(&mut schedule.walks);
+        schedule.save(&store, &store.list().unwrap().0, &mut walks);
         let mut loaded = Schedule::load(&store);
         assert_eq!(loaded.walks.len(), 1);
         let bytes = third[0].2.as_ref().unwrap().bytes;
