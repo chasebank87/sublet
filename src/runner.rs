@@ -527,6 +527,10 @@ impl Waiting {
         // `Instant` stops while the Mac sleeps, so a wait counts only the
         // time the Mac was awake.
         let deadline = Instant::now() + Duration::from_secs(wait);
+        // A run whose time is up still waits a little for `runs.lock`, so
+        // that another run's pass does not cost it the last look, or a
+        // `--no-wait` run its only one.
+        let last = deadline + END_LIMIT;
         let mut said: Option<Instant> = None;
         loop {
             if let Some(signal) = self.watch.withdrawn() {
@@ -536,9 +540,9 @@ impl Waiting {
                 });
             }
             // A process stopped while it holds `runs.lock` makes no pass, so
-            // the run stops waiting for the lock when a signal comes or its
-            // time is up, rather than wait on it unstoppably.
-            let stop = || self.watch.withdrawn().is_some() || Instant::now() >= deadline;
+            // the run stops waiting for the lock when a signal comes or just
+            // after its time is up, rather than wait on it unstoppably.
+            let stop = || self.watch.withdrawn().is_some() || Instant::now() >= last;
             let Some(lock) = runs.lock_unless(runs::LOCK_LIMIT, stop)? else {
                 if Instant::now() >= deadline && self.watch.withdrawn().is_none() {
                     return self.give_up(runs, wait, no_wait);
@@ -708,6 +712,10 @@ mod tests {
         io::{BufRead, BufReader, Read as _, Write as _},
         os::unix::process::CommandExt,
         process::{Child, Stdio},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
     };
 
     /// Variables that a test's own caller may have set, such as a
@@ -1808,6 +1816,30 @@ mod tests {
         fs::write(&file, "16").unwrap();
         let (code, _, _) = ended_within(child);
         assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_busy_lock_does_not_cost_a_run_its_last_look() {
+        // Other runs' passes hold `runs.lock` nearly all the time, so the
+        // look a `--no-wait` run makes once it has joined finds it busy.
+        let place = Place::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let busy = {
+            let runs = place.runs();
+            let done = Arc::clone(&done);
+            thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let lock = runs.lock().unwrap();
+                    thread::sleep(Duration::from_millis(100));
+                    drop(lock);
+                    thread::sleep(Duration::from_millis(20));
+                }
+            })
+        };
+        let (code, _, stderr) = ended_within(place.start(&["--no-wait", "--", "/usr/bin/true"]));
+        done.store(true, Ordering::Relaxed);
+        busy.join().unwrap();
+        assert_eq!(code, 0, "{stderr}");
     }
 
     #[test]
