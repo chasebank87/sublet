@@ -387,6 +387,11 @@ pub struct Store {
     /// Replaces each space's free space, unless it is `u64::MAX`.
     #[cfg(test)]
     space_free: std::sync::atomic::AtomicU64,
+    /// Whether a space on the internal disk counts as one. Test spaces are
+    /// on it, but their free space is replaced apart from the internal
+    /// disk's.
+    #[cfg(test)]
+    same_disk: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
@@ -497,6 +502,8 @@ impl Store {
             free: u64::MAX.into(),
             #[cfg(test)]
             space_free: u64::MAX.into(),
+            #[cfg(test)]
+            same_disk: false.into(),
         };
         for dir in [store.leases(), store.records(), store.left(), store.trash()] {
             make_dir(&dir)?;
@@ -525,6 +532,8 @@ impl Store {
             free: self.free.load(Ordering::Relaxed).into(),
             #[cfg(test)]
             space_free: self.space_free.load(Ordering::Relaxed).into(),
+            #[cfg(test)]
+            same_disk: self.same_disk.load(Ordering::Relaxed).into(),
         }
     }
 
@@ -608,8 +617,9 @@ impl Store {
         }
     }
 
-    /// The internal disk's free space, plus what cleanup deleted there that
-    /// Time Machine's local snapshots may still hold.
+    /// The internal disk's free space, plus what cleanup deleted there, in
+    /// the sublet folder or on a space, that Time Machine's local snapshots
+    /// may still hold.
     fn local_free(&self, now: u64) -> Result<u64> {
         let free = self.raw_free()?;
         let pending =
@@ -631,13 +641,34 @@ impl Store {
         }
     }
 
-    /// A space's free space, plus what cleanup deleted there that snapshots
-    /// may still hold.
+    /// A space's free space, plus what cleanup deleted on its disk that
+    /// snapshots may still hold.
     fn space_free(&self, space: &Space, now: u64) -> Result<u64> {
         let free = self.raw_space_free(space)?;
-        let pending =
-            usage::freed(&self.root, &space.id).map_or(0, |freed| freed.pending(free, now));
+        let key = self.freed_key(space)?;
+        let pending = usage::freed(&self.root, key).map_or(0, |freed| freed.pending(free, now));
         Ok(free.saturating_add(pending))
+    }
+
+    /// The key under which cleanup saves what it deleted on `space`. A space
+    /// on the internal disk shares the sublet folder's, so that each counts
+    /// what the other deleted, and a rise in free space is taken from those
+    /// bytes only once.
+    fn freed_key<'a>(&self, space: &'a Space) -> Result<&'a str> {
+        Ok(match self.on_internal_disk(space)? {
+            true => usage::LOCAL_KEY,
+            false => &space.id,
+        })
+    }
+
+    #[cfg(not(test))]
+    fn on_internal_disk(&self, space: &Space) -> Result<bool> {
+        space::same_disk(&space.path, &self.root)
+    }
+
+    #[cfg(test)]
+    fn on_internal_disk(&self, space: &Space) -> Result<bool> {
+        Ok(self.same_disk.load(Ordering::Relaxed) && space::same_disk(&space.path, &self.root)?)
     }
 
     /// The free space to keep on the internal disk. Tests do not depend on
@@ -1753,7 +1784,8 @@ impl Store {
     /// Deletes as `relieve` does, on `space`, which had `start` free before
     /// the pass before. Time Machine also keeps local snapshots of other APFS
     /// disks that it backs up, so the bytes that free space does not show
-    /// yet are saved for each space too.
+    /// yet are saved for each space too: with the sublet folder's for a space
+    /// on the internal disk.
     fn relieve_space(
         &self,
         space: &Space,
@@ -1764,7 +1796,8 @@ impl Store {
     ) -> Result<()> {
         let now = self.now();
         let free = self.raw_space_free(space)?;
-        let saved = usage::freed(&self.root, &space.id);
+        let key = self.freed_key(space)?;
+        let saved = usage::freed(&self.root, key);
         let earlier = saved.as_ref().map_or(0, |freed| freed.pending(free, now));
         // What the pass before deleted, beyond what free space rose by since.
         let before = gone
@@ -1773,10 +1806,8 @@ impl Store {
             .saturating_sub(free.saturating_sub(start));
         // A space on the internal disk also gets back what the sublet folder
         // freed. A dry run saved none of that, so count what it would have.
-        let local = match space::same_disk(&space.path, &self.root)? {
-            true => usage::freed(&self.root, usage::LOCAL_KEY)
-                .map_or(0, |freed| freed.pending(free, now))
-                .saturating_add(if dry_run { gone.at(None).freed } else { 0 }),
+        let local = match key == usage::LOCAL_KEY && dry_run {
+            true => gone.at(None).freed,
             false => 0,
         };
         let free0 = free
@@ -1788,7 +1819,7 @@ impl Store {
             // Each deletion counts for a day from when it happened.
             let record =
                 usage::Freed::next(saved.as_ref(), free, now, before.saturating_add(freed));
-            usage::record_freed(&self.root, &space.id, record);
+            usage::record_freed(&self.root, key, record);
         }
         Ok(())
     }
@@ -1818,16 +1849,15 @@ impl Store {
             Some(space) => format!("storage space {}", space.name),
             None => "the internal disk".into(),
         };
-        let already = gone.at(place).bytes;
-        // A dry run deleted nothing, so count what it would have deleted.
-        let pending = if dry_run { already } else { 0 };
+        // A deletion takes its folder out of the saved total, but a dry run
+        // deleted nothing, so count what it would have deleted.
+        let pending = if dry_run { gone.at(place).bytes } else { 0 };
         let used0 = match limit {
             None => None,
             // Its folders cannot use more than the whole disk does.
             Some(limit) if space::disk_used(disk).is_ok_and(|used| used < limit) => None,
             Some(limit) => {
-                // The saved total is from before this run.
-                let saved = usage::place(&self.root, key, now).map(|u| u.saturating_sub(already));
+                let saved = usage::place(&self.root, key, now).map(|u| u.saturating_sub(pending));
                 // A total saved in the last hour is used as it is, so that a
                 // slow disk is read about once an hour while it stays over.
                 let recent = !gone.emptied.contains(&trash)
@@ -2477,10 +2507,12 @@ impl Store {
             None => Outcome::Forgotten { lease, path },
             Some(trashed) => match remove_on(space.as_ref(), &trashed) {
                 Ok(()) => {
-                    // Cleanup measures this place again. A measurement that
-                    // began before must not be saved.
+                    // The saved total must not count it until cleanup
+                    // measures this place again, which may not happen in
+                    // this run. A measurement that began before must not be
+                    // saved.
                     let key = space.as_ref().map_or(usage::LOCAL_KEY, |space| &space.id);
-                    usage::deleted(&self.root, key, id);
+                    usage::forget(&self.root, key, id, found.bytes);
                     Outcome::Deleted(deleted(lease))
                 }
                 Err(e) => Outcome::Trashed {
@@ -6522,6 +6554,76 @@ mod tests {
             .store(SPACE_FREE + 2_100_000, Ordering::Relaxed);
         assert!(f.reap().is_empty());
         assert_eq!(usage::freed(f.store.root(), &a.id), None);
+    }
+
+    /// What pressure deleted on a space leaves its saved total at once, so a
+    /// run that does not measure the space again does not count it.
+    #[test]
+    fn pressure_on_a_space_takes_its_deletions_out_of_the_total() {
+        let f = fixture();
+        let (_, [(x, x_path), (y, y_path), (_, z_path)]) = over_its_limit(&f);
+        let a = f.store.spaces().unwrap().into_iter().next().unwrap();
+        let relieve = || {
+            let mut outcomes = Vec::new();
+            f.store
+                .relieve_from(Some(&a), false, u64::MAX, &mut Gone::default(), &mut |o| {
+                    outcomes.push(o)
+                })
+                .unwrap();
+            outcomes
+        };
+        let label = "to bring a under its limit";
+        let outcomes = relieve();
+        assert!(
+            matches!(&outcomes[..], [o, p] if pressure_on(o, &x, label) && pressure_on(p, &y, label)),
+            "{outcomes:?}"
+        );
+        let saved = usage::place(f.store.root(), &a.id, f.store.now()).unwrap();
+        assert!(saved < 2_500_000, "{saved}");
+        // The total is still recent, and no longer over.
+        skip(&f, 600);
+        assert!(relieve().is_empty());
+        assert!(!x_path.exists() && !y_path.exists() && z_path.exists());
+    }
+
+    /// A space on the internal disk shares the sublet folder's count of what
+    /// snapshots hold, so what pressure deleted there also counts for the
+    /// internal disk.
+    #[test]
+    fn pressure_on_a_space_on_the_internal_disk_counts_for_both() {
+        let f = fixture();
+        f.store.same_disk.store(true, Ordering::Relaxed);
+        let free = SPACE_FREE;
+        f.store.free.store(free, Ordering::Relaxed);
+        f.store.space_free.store(free, Ordering::Relaxed);
+        let a = space(&f, "a", None);
+        let (x, x_path) = filled(&f, "x", 2_000_000);
+        skip(&f, 100);
+        let (_, y_path) = filled(&f, "y", 2_000_000);
+        // A full space sends the next lease to the sublet folder.
+        set_space(&f, "a", limit(1));
+        let (_, z_path) = filled(&f, "z", 2_000_000);
+        assert_eq!(z_path.parent().unwrap(), f.store.leases());
+        set_space(&f, "a", limit(1_000_000_000_000));
+        skip(&f, QUIET + 100);
+        let change = space::Change {
+            min_free: Some(space::Limit(Some(free + 1_000_000))),
+            ..Default::default()
+        };
+        set_space(&f, "a", change);
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [o] if pressure_on(o, &x, "to free space on a")),
+            "{outcomes:?}"
+        );
+        let root = f.store.root();
+        assert_eq!(usage::freed(root, &a.id), None);
+        let saved = usage::freed(root, usage::LOCAL_KEY).unwrap();
+        assert!(saved.pending(free, f.store.now()) >= 2_000_000, "{saved:?}");
+        // Snapshots still hold x, which the internal disk counts too.
+        set_floor(&f, Some(free + 1_000_000));
+        assert!(f.reap().is_empty());
+        assert!(!x_path.exists() && y_path.exists() && z_path.exists());
     }
 
     /// A space that stops answering partway is skipped, which does not fail

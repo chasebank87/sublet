@@ -1,7 +1,7 @@
 //! Sizes measured earlier, so that a lease call rarely has to measure.
 //!
-//! Cleanup and `space list` write the totals, and a release takes its folder
-//! out of them. A lease call only reads them, so its own measurement cannot
+//! Cleanup and `space list` write the totals, and a release or a deletion by
+//! cleanup takes its folder out of them. A lease call only reads them, so its own measurement cannot
 //! hide later growth.
 //!
 //! A measurement can take a minute, and a folder may be deleted meanwhile.
@@ -45,12 +45,12 @@ struct File {
     /// By lease ID.
     #[serde(default)]
     leases: BTreeMap<String, Size>,
-    /// What cleanup deleted in the sublet folder that free space may not show
-    /// yet.
+    /// What cleanup deleted in the sublet folder, or on a space on the
+    /// internal disk, that free space may not show yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freed: Option<Freed>,
-    /// The same for each space, by space ID. Time Machine also keeps local
-    /// snapshots of other APFS disks that it backs up.
+    /// The same for each space on another disk, by space ID. Time Machine
+    /// also keeps local snapshots of other APFS disks that it backs up.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     freed_spaces: BTreeMap<String, Freed>,
     /// The number of the last deletion.
@@ -67,7 +67,7 @@ struct File {
     dropped: u64,
 }
 
-/// Bytes deleted in the sublet folder that free space may not show yet, and
+/// Bytes deleted on a disk that free space may not show yet, and
 /// the free space when they were last counted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -210,15 +210,6 @@ pub fn forget(root: &Path, key: &str, id: &str, bytes: u64) {
         if let Some(place) = file.places.get_mut(key) {
             place.bytes = place.bytes.saturating_sub(bytes);
         }
-        true
-    });
-}
-
-/// Notes that a folder was deleted, without changing the total of its
-/// place, which cleanup measures again.
-pub fn deleted(root: &Path, key: &str, id: &str) {
-    change(root, |file| {
-        file.note_deletion(key, id);
         true
     });
 }
@@ -494,7 +485,7 @@ mod tests {
         assert_eq!(place_age(root, "s1", 300), Some(0));
         // So is one that began before a deletion elsewhere.
         let since = mark(root);
-        deleted(root, "s2", "l3");
+        forget(root, "s2", "l3", 0);
         record(root, since, &[("s1".into(), 61)], &[], 400);
         assert_eq!(place(root, "s1", 400), Some(61));
         record(root, since, &[("s2".into(), 1)], &[], 400);
@@ -507,7 +498,7 @@ mod tests {
         let root = dir.path();
         let since = mark(root);
         for i in 0..=KEPT {
-            deleted(root, &format!("s{i}"), &format!("l{i}"));
+            forget(root, &format!("s{i}"), &format!("l{i}"), 0);
         }
         let file = read(root);
         assert_eq!(file.deleted_places.len(), KEPT);
