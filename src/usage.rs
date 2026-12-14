@@ -1,7 +1,7 @@
 //! Sizes measured earlier, so that a lease call rarely has to measure.
 //!
-//! Cleanup and `space list` write the totals, and a release takes its folder
-//! out of them. A lease call only reads them, so its own measurement cannot
+//! Cleanup and `space list` write the totals, and a release or a deletion by
+//! cleanup takes its folder out of them. A lease call only reads them, so its own measurement cannot
 //! hide later growth.
 //!
 //! A measurement can take a minute, and a folder may be deleted meanwhile.
@@ -45,10 +45,14 @@ struct File {
     /// By lease ID.
     #[serde(default)]
     leases: BTreeMap<String, Size>,
-    /// What cleanup deleted in the sublet folder that free space may not show
-    /// yet.
+    /// What cleanup deleted in the sublet folder, or on a space on the
+    /// internal disk, that free space may not show yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freed: Option<Freed>,
+    /// The same for each space on another disk, by space ID. Time Machine
+    /// also keeps local snapshots of other APFS disks that it backs up.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    freed_spaces: BTreeMap<String, Freed>,
     /// The number of the last deletion.
     #[serde(default)]
     deletions: u64,
@@ -63,7 +67,7 @@ struct File {
     dropped: u64,
 }
 
-/// Bytes deleted in the sublet folder that free space may not show yet, and
+/// Bytes deleted on a disk that free space may not show yet, and
 /// the free space when they were last counted.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,18 +169,34 @@ pub fn lease(root: &Path, id: &str, now: u64) -> Option<u64> {
     (now.saturating_sub(size.at) < FRESH).then_some(size.bytes)
 }
 
-/// What cleanup last deleted in the sublet folder.
-pub fn freed(root: &Path) -> Option<Freed> {
-    read(root).freed
+/// What cleanup last deleted in a place, by space ID or `LOCAL_KEY`.
+pub fn freed(root: &Path, key: &str) -> Option<Freed> {
+    let mut file = read(root);
+    match key {
+        LOCAL_KEY => file.freed,
+        _ => file.freed_spaces.remove(key),
+    }
 }
 
-/// Replaces what cleanup deleted in the sublet folder.
-pub fn record_freed(root: &Path, freed: Option<Freed>) {
+/// Replaces what cleanup deleted in a place, by space ID or `LOCAL_KEY`.
+pub fn record_freed(root: &Path, key: &str, freed: Option<Freed>) {
     change(root, |file| {
-        if file.freed == freed {
+        let saved = match key {
+            LOCAL_KEY => file.freed.clone(),
+            _ => file.freed_spaces.get(key).cloned(),
+        };
+        if saved == freed {
             return false;
         }
-        file.freed = freed;
+        match (key, freed) {
+            (LOCAL_KEY, freed) => file.freed = freed,
+            (_, Some(freed)) => {
+                file.freed_spaces.insert(key.into(), freed);
+            }
+            (_, None) => {
+                file.freed_spaces.remove(key);
+            }
+        }
         true
     });
 }
@@ -190,15 +210,6 @@ pub fn forget(root: &Path, key: &str, id: &str, bytes: u64) {
         if let Some(place) = file.places.get_mut(key) {
             place.bytes = place.bytes.saturating_sub(bytes);
         }
-        true
-    });
-}
-
-/// Notes that a folder was deleted, without changing the total of its
-/// place, which cleanup measures again.
-pub fn deleted(root: &Path, key: &str, id: &str) {
-    change(root, |file| {
-        file.note_deletion(key, id);
         true
     });
 }
@@ -356,10 +367,10 @@ mod tests {
     fn freed_bytes_count_until_free_space_shows_them() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        assert_eq!(freed(root), None);
+        assert_eq!(freed(root, LOCAL_KEY), None);
         let saved = Freed::next(None, 100, 1000, 30).unwrap();
-        record_freed(root, Some(saved.clone()));
-        let found = freed(root).unwrap();
+        record_freed(root, LOCAL_KEY, Some(saved.clone()));
+        let found = freed(root, LOCAL_KEY).unwrap();
         assert_eq!(found, saved);
         // Snapshots still hold them.
         assert_eq!(found.pending(100, 1000), 30);
@@ -370,11 +381,21 @@ mod tests {
         assert_eq!(found.pending(100, 1000 + PINNED), 0);
         // Other totals are kept.
         record(root, mark(root), &[("s1".into(), 10)], &[], 1000);
-        assert_eq!(freed(root), Some(saved));
+        assert_eq!(freed(root, LOCAL_KEY), Some(saved.clone()));
         assert_eq!(Freed::next(Some(&found), 100, 1000, 0), Some(found));
         assert_eq!(Freed::next(None, 100, 1000, 0), None);
-        record_freed(root, None);
-        assert_eq!(freed(root), None);
+        // Each space has its own.
+        assert_eq!(freed(root, "s1"), None);
+        let other = Freed::next(None, 500, 1000, 7).unwrap();
+        record_freed(root, "s1", Some(other.clone()));
+        assert_eq!(freed(root, "s1"), Some(other));
+        assert_eq!(freed(root, LOCAL_KEY), Some(saved));
+        record_freed(root, LOCAL_KEY, None);
+        assert_eq!(freed(root, LOCAL_KEY), None);
+        assert!(freed(root, "s1").is_some());
+        record_freed(root, "s1", None);
+        assert_eq!(freed(root, "s1"), None);
+        assert!(read(root).freed_spaces.is_empty());
         assert_eq!(place(root, "s1", 1000), Some(10));
     }
 
@@ -464,7 +485,7 @@ mod tests {
         assert_eq!(place_age(root, "s1", 300), Some(0));
         // So is one that began before a deletion elsewhere.
         let since = mark(root);
-        deleted(root, "s2", "l3");
+        forget(root, "s2", "l3", 0);
         record(root, since, &[("s1".into(), 61)], &[], 400);
         assert_eq!(place(root, "s1", 400), Some(61));
         record(root, since, &[("s2".into(), 1)], &[], 400);
@@ -477,7 +498,7 @@ mod tests {
         let root = dir.path();
         let since = mark(root);
         for i in 0..=KEPT {
-            deleted(root, &format!("s{i}"), &format!("l{i}"));
+            forget(root, &format!("s{i}"), &format!("l{i}"), 0);
         }
         let file = read(root);
         assert_eq!(file.deleted_places.len(), KEPT);

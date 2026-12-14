@@ -145,7 +145,8 @@ enum SpaceCommand {
         /// What to call it [default: the disk's name]
         #[arg(long)]
         name: Option<String>,
-        /// The size from which it takes no new folders, such as 200gb
+        /// The most its folders should use, such as 200gb. Over it, new
+        /// folders go elsewhere, and cleanup deletes the oldest unused ones
         #[arg(long, value_parser = space::parse_size)]
         limit: Option<u64>,
         /// Its place in the order, where 1 is tried first [default: after the others]
@@ -154,6 +155,10 @@ enum SpaceCommand {
         /// The most one lease may use before cleanup deletes it, such as 100gb
         #[arg(long, value_parser = space::parse_size)]
         max: Option<u64>,
+        /// Free space to keep on its disk, or `none`. Below it, new folders go
+        /// elsewhere, and cleanup deletes the oldest unused ones [default: 1gb]
+        #[arg(long, value_parser = space::parse_limit)]
+        min_free: Option<space::Limit>,
     },
     /// Show the spaces in the order they are tried
     List,
@@ -167,7 +172,8 @@ enum SpaceCommand {
     Set {
         /// The space, or `local` for the sublet folder
         name: String,
-        /// The new limit, or `none`
+        /// The new limit, or `none`. Over it, cleanup deletes the oldest
+        /// unused folders
         #[arg(long, value_parser = space::parse_limit)]
         limit: Option<space::Limit>,
         /// Its new place in the order
@@ -176,7 +182,7 @@ enum SpaceCommand {
         /// The most one lease may use before cleanup deletes it, or `none`
         #[arg(long, value_parser = space::parse_limit)]
         max: Option<space::Limit>,
-        /// Free space to keep on the internal disk, or `none`. Only for local
+        /// Free space to keep on its disk, or `none`
         #[arg(long, value_parser = space::parse_limit)]
         min_free: Option<space::Limit>,
     },
@@ -407,8 +413,12 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
             limit,
             priority,
             max,
+            min_free,
         } => {
-            let add = || space::add(store, &path, name.clone(), limit, priority.map(usize::from));
+            let add = || {
+                let position = priority.map(usize::from);
+                space::add_with(store, &path, name.clone(), limit, position, max, min_free)
+            };
             let space = match add() {
                 Err(e) if access::any_denied(&e) => {
                     let folder = path
@@ -426,13 +436,6 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
                 }
                 result => result?,
             };
-            if let Some(max) = max {
-                let change = space::Change {
-                    max: Some(space::Limit(Some(max))),
-                    ..Default::default()
-                };
-                space::set(store, &space.name, change)?;
-            }
             let path = text::clean(&space.path.display().to_string(), unicode);
             say!("Added {} at {path}.", space.name);
             say!("`sublet space list` shows the order in which spaces are tried.");
@@ -637,7 +640,7 @@ fn reap(store: &Store) -> Result<()> {
     let mut unavailable = Vec::new();
     let mut kept = Vec::new();
     let mut gone = Vec::new();
-    let mut low_space = None;
+    let mut low_space = Vec::new();
     // Spaces already away at the last run, which are not logged again.
     let away_before = if scheduled {
         service::last_unavailable(store.root())
@@ -691,7 +694,7 @@ fn reap(store: &Store) -> Result<()> {
             Outcome::Emptied { path } => format!("emptied {} from the trash", path.display()),
             Outcome::LowSpace(reason) => {
                 let line = format!("low on space: {reason}");
-                low_space = Some(reason);
+                low_space.push(reason);
                 line
             }
             Outcome::Fresh { .. } | Outcome::WouldDelete(_) | Outcome::WouldForget { .. } => return,

@@ -181,7 +181,7 @@ fn orphan_at(project: &Path, volumes: &Path) -> bool {
 }
 
 /// Why a folder was deleted.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Reason {
     Idle,
     /// The pull request's number.
@@ -193,19 +193,30 @@ pub enum Reason {
     Orphaned,
     /// The folder grew over this max.
     Oversize(u64),
-    /// The internal disk was below its floor or over its limit.
-    Pressure,
+    /// A place was below its floor or over its limit.
+    Pressure {
+        /// The space's name, or `None` for the internal disk.
+        place: Option<String>,
+        /// Over its limit, rather than below its floor.
+        limit: bool,
+    },
 }
 
 impl Reason {
-    pub fn label(self) -> String {
+    pub fn label(&self) -> String {
         match self {
             Self::Idle => "idle".into(),
             Self::Merged(pull) => format!("merged in #{pull}"),
             Self::Left => "left behind after the lease moved".into(),
             Self::Orphaned => "its project is gone".into(),
-            Self::Oversize(max) => format!("over its max of {}", text::bytes(max)),
-            Self::Pressure => "to free space on the internal disk".into(),
+            Self::Oversize(max) => format!("over its max of {}", text::bytes(*max)),
+            Self::Pressure { place, limit } => {
+                let place = place.as_deref().unwrap_or("the internal disk");
+                match limit {
+                    true => format!("to bring {place} under its limit"),
+                    false => format!("to free space on {place}"),
+                }
+            }
         }
     }
 }
@@ -322,8 +333,8 @@ pub enum Outcome {
     Unchecked(String),
     /// A storage space cannot be used now, so its folders stay.
     Unavailable(String),
-    /// The internal disk is still below its floor or over its limit, because
-    /// the leases there are in use or were used recently.
+    /// A place is still below its floor or over its limit, because the
+    /// leases there are in use or were used recently.
     LowSpace(String),
 }
 
@@ -367,6 +378,14 @@ pub struct Store {
     /// Replaces the internal disk's free space, unless it is `u64::MAX`.
     #[cfg(test)]
     free: std::sync::atomic::AtomicU64,
+    /// Replaces each space's free space, unless it is `u64::MAX`.
+    #[cfg(test)]
+    space_free: std::sync::atomic::AtomicU64,
+    /// Whether a space on the internal disk counts as one. Test spaces are
+    /// on it, but their free space is replaced apart from the internal
+    /// disk's.
+    #[cfg(test)]
+    same_disk: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
@@ -475,6 +494,10 @@ impl Store {
             reserve: 0.into(),
             #[cfg(test)]
             free: u64::MAX.into(),
+            #[cfg(test)]
+            space_free: u64::MAX.into(),
+            #[cfg(test)]
+            same_disk: false.into(),
         };
         for dir in [store.leases(), store.records(), store.left(), store.trash()] {
             make_dir(&dir)?;
@@ -501,6 +524,10 @@ impl Store {
             reserve: self.reserve.load(Ordering::Relaxed).into(),
             #[cfg(test)]
             free: self.free.load(Ordering::Relaxed).into(),
+            #[cfg(test)]
+            space_free: self.space_free.load(Ordering::Relaxed).into(),
+            #[cfg(test)]
+            same_disk: self.same_disk.load(Ordering::Relaxed).into(),
         }
     }
 
@@ -584,12 +611,58 @@ impl Store {
         }
     }
 
-    /// The internal disk's free space, plus what cleanup deleted there that
-    /// Time Machine's local snapshots may still hold.
+    /// The internal disk's free space, plus what cleanup deleted there, in
+    /// the sublet folder or on a space, that Time Machine's local snapshots
+    /// may still hold.
     fn local_free(&self, now: u64) -> Result<u64> {
         let free = self.raw_free()?;
-        let pending = usage::freed(&self.root).map_or(0, |freed| freed.pending(free, now));
+        let pending =
+            usage::freed(&self.root, usage::LOCAL_KEY).map_or(0, |freed| freed.pending(free, now));
         Ok(free.saturating_add(pending))
+    }
+
+    /// A space's free space.
+    #[cfg(not(test))]
+    fn raw_space_free(&self, space: &Space) -> Result<u64> {
+        space.free()
+    }
+
+    #[cfg(test)]
+    fn raw_space_free(&self, space: &Space) -> Result<u64> {
+        match self.space_free.load(Ordering::Relaxed) {
+            u64::MAX => space.free(),
+            free => Ok(free),
+        }
+    }
+
+    /// A space's free space, plus what cleanup deleted on its disk that
+    /// snapshots may still hold.
+    fn space_free(&self, space: &Space, now: u64) -> Result<u64> {
+        let free = self.raw_space_free(space)?;
+        let key = self.freed_key(space)?;
+        let pending = usage::freed(&self.root, key).map_or(0, |freed| freed.pending(free, now));
+        Ok(free.saturating_add(pending))
+    }
+
+    /// The key under which cleanup saves what it deleted on `space`. A space
+    /// on the internal disk shares the sublet folder's, so that each counts
+    /// what the other deleted, and a rise in free space is taken from those
+    /// bytes only once.
+    fn freed_key<'a>(&self, space: &'a Space) -> Result<&'a str> {
+        Ok(match self.on_internal_disk(space)? {
+            true => usage::LOCAL_KEY,
+            false => &space.id,
+        })
+    }
+
+    #[cfg(not(test))]
+    fn on_internal_disk(&self, space: &Space) -> Result<bool> {
+        space::same_disk(&space.path, &self.root)
+    }
+
+    #[cfg(test)]
+    fn on_internal_disk(&self, space: &Space) -> Result<bool> {
+        Ok(self.same_disk.load(Ordering::Relaxed) && space::same_disk(&space.path, &self.root)?)
     }
 
     /// The free space to keep on the internal disk. Tests do not depend on
@@ -747,8 +820,13 @@ impl Store {
     /// Whether a space can take a new folder. The error says why not.
     fn has_room(&self, space: &Space, now: u64) -> Result<(), String> {
         check_space(space).map_err(|e| short(space, &e))?;
-        if space.free().map_err(|e| short(space, &e))? < self.reserve() {
-            return Err(format!("storage space {} is almost full", space.name));
+        let floor = space.min_free(self.reserve());
+        if self.space_free(space, now).map_err(|e| short(space, &e))? < floor {
+            return Err(format!(
+                "storage space {} is below its floor of {} free",
+                space.name,
+                text::bytes(floor)
+            ));
         }
         let Some(limit) = space.limit else {
             return Ok(());
@@ -792,10 +870,14 @@ impl Store {
                 .iter()
                 .find(|space| space.id == *id)
                 .context("the storage space of this lease is not known")?;
+            // A lease leaves a space only when the space would not take a
+            // new folder either, and a floor above 1 GB does not move it:
+            // cleanup frees that space from quiet folders instead.
+            let keep = self.reserve().min(space.min_free(self.reserve()));
             let ready = check_space(space)
                 .map_err(|e| short(space, &e))
-                .and_then(|()| match space.free() {
-                    Ok(free) if free >= self.reserve() => Ok(()),
+                .and_then(|()| match self.space_free(space, self.now()) {
+                    Ok(free) if free >= keep => Ok(()),
                     Ok(_) => Err(format!("storage space {} is almost full", space.name)),
                     Err(e) => Err(short(space, &e)),
                 });
@@ -1528,13 +1610,17 @@ impl Store {
         if let Err(e) = self.relieve(dry_run, start, &mut gone, &mut report) {
             report(kept(self.leases().display(), &e));
         }
-        // A deleted folder must not pass its size to a new one with its ID.
-        sizes.retain(|(id, _)| !gone.folders.contains(&(id.clone(), false)));
         let mut note = |outcome: Outcome| {
             gone.note(&outcome);
             report(outcome);
         };
-        self.reap_part(true, dry_run, github, &mut sizes, &mut note)?;
+        let answered = self.reap_part(true, dry_run, github, &mut sizes, &mut note)?;
+        // The usage totals must still be saved.
+        if let Err(e) = self.relieve_spaces(dry_run, &answered, &mut gone, &mut report) {
+            report(kept("storage spaces", &e));
+        }
+        // A deleted folder must not pass its size to a new one with its ID.
+        sizes.retain(|(id, _)| !gone.has_current(id));
         if !dry_run {
             self.refresh_usage(since, &sizes, &gone.places);
         }
@@ -1553,7 +1639,7 @@ impl Store {
         &self,
         since: usage::Mark,
         sizes: &[(String, u64)],
-        changed: &HashSet<Option<String>>,
+        changed: &HashMap<Option<String>, Bytes>,
     ) {
         let now = self.now();
         let measuring = usage::mark(&self.root);
@@ -1566,7 +1652,7 @@ impl Store {
         let local = local.map(|_| (usage::LOCAL_KEY.to_string(), None));
         let mut measured = Vec::new();
         for (key, space) in local.into_iter().chain(limited) {
-            let changed = changed.contains(&space.map(|space| space.id.clone()));
+            let changed = changed.contains_key(&space.map(|space| space.id.clone()));
             if !changed
                 && usage::place_age(&self.root, &key, now).is_some_and(|age| age < usage::REFRESH)
             {
@@ -1606,44 +1692,146 @@ impl Store {
     ) -> Result<()> {
         let now = self.now();
         let free = self.raw_free()?;
-        let saved = usage::freed(&self.root);
+        let saved = usage::freed(&self.root, usage::LOCAL_KEY);
         let earlier = saved.as_ref().map_or(0, |freed| freed.pending(free, now));
         // What the pass before deleted, beyond what free space rose by since.
         let before = gone
+            .at(None)
             .freed
             .saturating_sub(free.saturating_sub(start.unwrap_or(free)));
         let free0 = free.saturating_add(earlier).saturating_add(before);
-        let freed = self.relieve_from(dry_run, free0, gone, report)?;
+        let freed = self.relieve_from(None, dry_run, free0, gone, report)?;
         if !dry_run {
             // Each deletion counts for a day from when it happened.
             let record =
                 usage::Freed::next(saved.as_ref(), free, now, before.saturating_add(freed));
-            usage::record_freed(&self.root, record);
+            usage::record_freed(&self.root, usage::LOCAL_KEY, record);
         }
         Ok(())
     }
 
-    /// Deletes as `relieve` does, from the free space `free0`, and returns
-    /// the bytes that the deletions give back.
+    /// Deletes folders on each space that answered in the pass before, while
+    /// it is below its floor or over its limit, as `relieve` does in the
+    /// sublet folder. `answered` has the free space of each of those spaces
+    /// before that pass, by ID. A space that stops answering is skipped, as
+    /// in the pass before.
+    fn relieve_spaces(
+        &self,
+        dry_run: bool,
+        answered: &HashMap<String, u64>,
+        gone: &mut Gone,
+        report: &mut impl FnMut(Outcome),
+    ) -> Result<()> {
+        for space in self.spaces()? {
+            let Some(&start) = answered.get(&space.id) else {
+                continue;
+            };
+            let Err(e) = self.relieve_space(&space, dry_run, start, gone, report) else {
+                continue;
+            };
+            match space.check() {
+                Err(away) => report(Outcome::Unavailable(format!("{away:#}"))),
+                Ok(()) if is_stalled(&e) => {
+                    let e = e.context(format!("storage space {} is not available", space.name));
+                    report(Outcome::Unavailable(format!("{e:#}")));
+                }
+                Ok(()) => report(kept(space.leases().display(), &e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes as `relieve` does, on `space`, which had `start` free before
+    /// the pass before. Time Machine also keeps local snapshots of other APFS
+    /// disks that it backs up, so the bytes that free space does not show
+    /// yet are saved for each space too: with the sublet folder's for a space
+    /// on the internal disk.
+    fn relieve_space(
+        &self,
+        space: &Space,
+        dry_run: bool,
+        start: u64,
+        gone: &mut Gone,
+        report: &mut impl FnMut(Outcome),
+    ) -> Result<()> {
+        let now = self.now();
+        let free = self.raw_space_free(space)?;
+        let key = self.freed_key(space)?;
+        let saved = usage::freed(&self.root, key);
+        let earlier = saved.as_ref().map_or(0, |freed| freed.pending(free, now));
+        // What the pass before deleted, beyond what free space rose by since.
+        let before = gone
+            .at(Some(&space.id))
+            .freed
+            .saturating_sub(free.saturating_sub(start));
+        // A space on the internal disk also gets back what the sublet folder
+        // freed. A dry run saved none of that, so count what it would have.
+        let local = match key == usage::LOCAL_KEY && dry_run {
+            true => gone.at(None).freed,
+            false => 0,
+        };
+        let free0 = free
+            .saturating_add(earlier)
+            .saturating_add(before)
+            .saturating_add(local);
+        let freed = self.relieve_from(Some(space), dry_run, free0, gone, report)?;
+        if !dry_run {
+            // Each deletion counts for a day from when it happened.
+            let record =
+                usage::Freed::next(saved.as_ref(), free, now, before.saturating_add(freed));
+            usage::record_freed(&self.root, key, record);
+        }
+        Ok(())
+    }
+
+    /// Deletes as `relieve` does, in the sublet folder or on `space`, from
+    /// the free space `free0`, and returns the bytes that the deletions give
+    /// back.
     fn relieve_from(
         &self,
+        space: Option<&Space>,
         dry_run: bool,
         free0: u64,
         gone: &mut Gone,
         report: &mut impl FnMut(Outcome),
     ) -> Result<u64> {
         let now = self.now();
-        let floor = self.floor()?;
-        let limit = self.local_limit()?;
-        // A dry run deleted nothing, so count what it would have deleted.
-        let pending = if dry_run { gone.bytes } else { 0 };
+        let place = space.map(|space| &space.id);
+        let (floor, limit) = match space {
+            Some(space) => (space.min_free(self.reserve()), space.limit),
+            None => (self.floor()?, self.local_limit()?),
+        };
+        let key = place.map_or(usage::LOCAL_KEY, String::as_str);
+        let disk = space.map_or(&*self.root, |space| &space.path);
+        let dir = space.map_or_else(|| self.leases(), Space::leases);
+        let trash = space.map_or_else(|| self.trash(), Space::trash);
+        let name = match space {
+            Some(space) => format!("storage space {}", space.name),
+            None => "the internal disk".into(),
+        };
+        // A deletion takes its folder out of the saved total, but a dry run
+        // deleted nothing, so count what it would have deleted.
+        let pending = if dry_run { gone.at(place).bytes } else { 0 };
         let used0 = match limit {
             None => None,
-            Some(_) => match usage::place(&self.root, usage::LOCAL_KEY, now) {
-                // The saved total is from before this run.
-                Some(used) => Some(used.saturating_sub(gone.bytes)),
-                None => self.used(None, now).ok().map(|u| u.saturating_sub(pending)),
-            },
+            // Its folders cannot use more than the whole disk does.
+            Some(limit) if space::disk_used(disk).is_ok_and(|used| used < limit) => None,
+            Some(limit) => {
+                let saved = usage::place(&self.root, key, now).map(|u| u.saturating_sub(pending));
+                // A total saved in the last hour is used as it is, so that a
+                // slow disk is read about once an hour while it stays over.
+                let recent = !gone.emptied.contains(&trash)
+                    && usage::place_age(&self.root, key, now)
+                        .is_some_and(|age| age < usage::REFRESH);
+                match saved {
+                    Some(used) if used <= limit || recent => Some(used),
+                    // An older total, or one that counts a trash emptied
+                    // since, may be too high, and no folder goes for that.
+                    _ => self
+                        .measure_place(space, key, dry_run, now)
+                        .map(|u| u.saturating_sub(pending)),
+                }
+            }
         };
         let over = match (limit, used0) {
             (Some(limit), Some(used)) => used.saturating_sub(limit),
@@ -1659,25 +1847,33 @@ impl Store {
         }
         let (mut leases, _) = self.list()?;
         leases.extend(self.list_left()?.0);
-        let mut quiet: Vec<(Lease, u64, bool)> = leases
-            .into_iter()
-            .filter(|lease| lease.space.is_none() && !gone.has(lease) && self.may_reap(lease))
-            .filter(|lease| matches!(self.folder(lease), Ok(Some(_))))
-            .filter_map(|lease| {
-                let scan = self.scan(&lease, now).ok()?;
-                let last_used = lease.last_used(&scan, now);
-                (now.saturating_sub(last_used) >= QUIET).then_some((
-                    lease,
-                    last_used,
-                    gives_little(&scan),
-                ))
-            })
-            .collect();
+        let mut quiet: Vec<(Lease, u64, bool)> = Vec::new();
+        for lease in leases {
+            if lease.space.as_ref() != place || gone.has(&lease) || !self.may_reap(&lease) {
+                continue;
+            }
+            let scan = match self.folder(&lease) {
+                Ok(Some(_)) => self.scan(&lease, now),
+                Ok(None) => continue,
+                Err(e) => Err(e),
+            };
+            let Ok(scan) = scan else {
+                // A disk that stopped answering would make each folder wait.
+                if let Some(Err(e)) = space.map(Space::check) {
+                    return Err(e);
+                }
+                continue;
+            };
+            let last_used = lease.last_used(&scan, now);
+            if now.saturating_sub(last_used) >= QUIET {
+                quiet.push((lease, last_used, gives_little(&scan)));
+            }
+        }
         quiet.sort_by_key(|(lease, last_used, _)| (!lease.left, *last_used));
-        let busy = match procs::in_use(&self.leases()) {
+        let busy = match procs::in_use(&dir) {
             Ok(busy) => busy,
             Err(e) => {
-                report(kept(self.leases().display(), &e));
+                report(kept(dir.display(), &e));
                 return Ok(0);
             }
         };
@@ -1695,7 +1891,13 @@ impl Store {
                 shared = true;
                 continue;
             }
-            let outcome = match self.reap_one(&lease, dry_run, Some(Reason::Pressure)) {
+            let reason = Reason::Pressure {
+                place: space.map(|space| space.name.clone()),
+                limit: dropped < over,
+            };
+            let result = self.reap_one(&lease, dry_run, Some(reason));
+            let failed = matches!(&result, Err(_) | Ok(Some(Outcome::Trashed { .. })));
+            let outcome = match result {
                 Ok(Some(outcome)) => outcome,
                 Ok(None) => continue,
                 Err(e) => kept(&lease.id, &e),
@@ -1706,6 +1908,10 @@ impl Store {
             }
             gone.note(&outcome);
             report(outcome);
+            // A disk that stopped answering would make each folder wait.
+            if failed && let Some(Err(e)) = space.map(Space::check) {
+                return Err(e);
+            }
         }
         if done(freed, dropped) {
             return Ok(freed);
@@ -1713,14 +1919,14 @@ impl Store {
         let free = free0.saturating_add(freed);
         let message = match (limit, used0) {
             (Some(limit), Some(used)) if free >= floor => format!(
-                "leases on the internal disk use {}, over their limit of {}, and the others are \
-                 in use or were used in the last hour",
+                "leases on {name} use {}, over their limit of {}, and the others are in use or \
+                 were used in the last hour",
                 text::bytes(used.saturating_sub(dropped)),
                 text::bytes(limit)
             ),
             _ => format!(
-                "the internal disk has {} free, below the {} that Sublet keeps free, and the \
-                 other leases there are in use, were used in the last hour{}",
+                "{name} has {} free, below the {} that Sublet keeps free, and the other leases \
+                 there are in use, were used in the last hour{}",
                 text::bytes(free),
                 text::bytes(floor),
                 match shared {
@@ -1733,8 +1939,25 @@ impl Store {
         Ok(freed)
     }
 
+    /// Measures a place, and saves its total unless this is a dry run.
+    fn measure_place(
+        &self,
+        space: Option<&Space>,
+        key: &str,
+        dry_run: bool,
+        now: u64,
+    ) -> Option<u64> {
+        let measuring = usage::mark(&self.root);
+        let used = self.used(space, now).ok()?;
+        if !dry_run {
+            usage::record(&self.root, measuring, &[(key.into(), used)], &[], now);
+        }
+        Some(used)
+    }
+
     /// Cleans up the sublet folder, or the spaces. Adds the sizes of the
-    /// folders it measured and kept to `sizes`.
+    /// folders it measured and kept to `sizes`. Returns the free space of
+    /// each space that answered, from before it deleted anything, by ID.
     fn reap_part(
         &self,
         on_spaces: bool,
@@ -1742,16 +1965,24 @@ impl Store {
         github: &mut GitHub,
         sizes: &mut Vec<(String, u64)>,
         mut report: &mut impl FnMut(Outcome),
-    ) -> Result<()> {
+    ) -> Result<HashMap<String, u64>> {
         let mut away = HashSet::new();
         let mut ready = Vec::new();
+        let mut answered = HashMap::new();
         let spaces = match on_spaces {
             true => self.spaces()?,
             false => Vec::new(),
         };
         for space in spaces {
-            match space.check() {
-                Ok(()) => ready.push(space),
+            let free = || {
+                self.raw_space_free(&space)
+                    .with_context(|| format!("storage space {} is not available", space.name))
+            };
+            match space.check().and_then(|()| free()) {
+                Ok(free) => {
+                    answered.insert(space.id.clone(), free);
+                    ready.push(space);
+                }
                 Err(e) => {
                     report(Outcome::Unavailable(format!("{e:#}")));
                     away.insert(space.id);
@@ -1921,7 +2152,8 @@ impl Store {
                 report(kept(space.trash().display(), &e));
             }
         }
-        Ok(())
+        answered.retain(|id, _| !away.contains(id));
+        Ok(answered)
     }
 
     /// Asks whether a lease's branch was merged, and records the answer unless
@@ -2188,7 +2420,7 @@ impl Store {
         }
         let lease = checked.clone();
         // Others wait for the lock, so Git runs only in the last check.
-        let Due::Yes(first) = self.due(&lease, false, force)? else {
+        let Due::Yes(first) = self.due(&lease, false, force.clone())? else {
             return Ok(None);
         };
         if let Some(process) = procs::in_use(&self.leases_of(&lease)?)?.get(id) {
@@ -2219,7 +2451,7 @@ impl Store {
             lease,
             bytes: found.bytes,
             freed: found.own,
-            reason: found.reason,
+            reason: found.reason.clone(),
             folder: found.folder,
         };
         if dry_run {
@@ -2235,10 +2467,12 @@ impl Store {
             None => Outcome::Forgotten { lease, path },
             Some(trashed) => match remove_on(space.as_ref(), &trashed) {
                 Ok(()) => {
-                    // Cleanup measures this place again. A measurement that
-                    // began before must not be saved.
+                    // The saved total must not count it until cleanup
+                    // measures this place again, which may not happen in
+                    // this run. A measurement that began before must not be
+                    // saved.
                     let key = space.as_ref().map_or(usage::LOCAL_KEY, |space| &space.id);
-                    usage::deleted(&self.root, key, id);
+                    usage::forget(&self.root, key, id, found.bytes);
                     Outcome::Deleted(deleted(lease))
                 }
                 Err(e) => Outcome::Trashed {
@@ -2385,33 +2619,56 @@ fn empty(space: Option<&Space>, trash: &Path, report: &mut impl FnMut(Outcome)) 
 /// What cleanup deleted, or would delete.
 #[derive(Default)]
 struct Gone {
-    /// Bytes in the sublet folder.
+    /// What each place lost, by space ID or `None`.
+    places: HashMap<Option<String>, Bytes>,
+    /// Each folder, by its place and ID, and whether it was a left folder.
+    folders: HashSet<(Option<String>, String, bool)>,
+    /// Each trash folder that this run emptied anything from.
+    emptied: HashSet<PathBuf>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Bytes {
     bytes: u64,
-    /// The part of `bytes` that the internal disk gets back.
+    /// The part of `bytes` that the disk gets back.
     freed: u64,
-    /// IDs in the sublet folder, and whether each was a left folder.
-    folders: HashSet<(String, bool)>,
-    /// The places that lost a folder, by space ID or `None`.
-    places: HashSet<Option<String>>,
 }
 
 impl Gone {
     fn note(&mut self, outcome: &Outcome) {
-        if let Outcome::Deleted(deleted) | Outcome::WouldDelete(deleted) = outcome {
-            self.places.insert(deleted.lease.space.clone());
-        }
-        if let Outcome::Deleted(deleted) | Outcome::WouldDelete(deleted) = outcome
-            && deleted.lease.space.is_none()
+        if let Outcome::Emptied { path } = outcome
+            && let Some(trash) = path.parent()
         {
-            self.bytes = self.bytes.saturating_add(deleted.bytes);
-            self.freed = self.freed.saturating_add(deleted.freed);
+            self.emptied.insert(trash.to_path_buf());
+        }
+        if let Outcome::Deleted(deleted) | Outcome::WouldDelete(deleted) = outcome {
             let lease = &deleted.lease;
-            self.folders.insert((lease.id.clone(), lease.left));
+            let place = self.places.entry(lease.space.clone()).or_default();
+            place.bytes = place.bytes.saturating_add(deleted.bytes);
+            place.freed = place.freed.saturating_add(deleted.freed);
+            let folder = (lease.space.clone(), lease.id.clone(), lease.left);
+            self.folders.insert(folder);
         }
     }
 
+    /// What a place lost, by space ID or `None`.
+    fn at(&self, place: Option<&String>) -> Bytes {
+        self.places
+            .get(&place.cloned())
+            .copied()
+            .unwrap_or_default()
+    }
+
     fn has(&self, lease: &Lease) -> bool {
-        self.folders.contains(&(lease.id.clone(), lease.left))
+        let folder = (lease.space.clone(), lease.id.clone(), lease.left);
+        self.folders.contains(&folder)
+    }
+
+    /// Whether the folder that the lease `id` uses is gone, wherever it was.
+    fn has_current(&self, id: &str) -> bool {
+        self.folders
+            .iter()
+            .any(|(_, gone, left)| !left && gone == id)
     }
 }
 
@@ -3733,6 +3990,12 @@ mod tests {
         assert!(path.join("f").exists());
     }
 
+    /// A time left such as "14m". A slow run can show less than the 15m
+    /// that `duration::parse` takes.
+    fn minutes(left: &str) -> u64 {
+        left.strip_suffix('m').unwrap().parse().unwrap()
+    }
+
     #[test]
     fn an_oversized_folder_is_explained() {
         let f = fixture();
@@ -3743,7 +4006,7 @@ mod tests {
         assert!(
             matches!(&reasons[..], [r] if r.ends_with("left; over its max of 1.0 MB")
                 && !r.starts_with("at least")
-                && duration::parse(r.split(' ').next().unwrap()).unwrap() <= OVERSIZE_QUIET),
+                && minutes(r.split(' ').next().unwrap()) * 60 <= OVERSIZE_QUIET),
             "{reasons:?}"
         );
     }
@@ -4169,7 +4432,8 @@ mod tests {
         let first = lease("first");
         assert_eq!(first.parent().unwrap(), a.leases());
         fs::write(first.join("f"), vec![1; 2_000_000]).unwrap();
-        // It is over its limit, so new folders go on, and old ones stay.
+        // It is over its limit, so new folders go on, and old ones stay until
+        // they are unused for an hour.
         assert_eq!(lease("second").parent().unwrap(), b.leases());
         assert_eq!(lease("first"), first);
         unplug(&b);
@@ -4185,9 +4449,16 @@ mod tests {
         assert_eq!(lease("third").parent().unwrap(), b.leases());
         // Inside a space is inside a lease.
         let (again, path) = f.store.lease(&first, None, None, None).unwrap();
-        assert_eq!((&*again.name, path), ("first", first));
-        // Nothing here is due or unknown.
-        assert!(f.reap().is_empty(), "{:?}", f.reap());
+        assert_eq!((&*again.name, path), ("first", first.clone()));
+        // Nothing here is due or unknown, and the folder over the limit was
+        // used just now.
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::LowSpace(m)]
+                if m.starts_with("leases on storage space a use")),
+            "{outcomes:?}"
+        );
+        assert!(first.exists());
     }
 
     #[test]
@@ -4561,7 +4832,7 @@ mod tests {
         let cwd = f.base.join("two");
         let error = format!("{:#}", f.store.lease(&cwd, None, None, None).unwrap_err());
         assert!(
-            error.contains("keeps") && error.contains("storage space a is almost full"),
+            error.contains("keeps") && error.contains("storage space a is below its floor"),
             "{error}"
         );
     }
@@ -5490,11 +5761,15 @@ mod tests {
     }
 
     fn is_pressure(outcome: &Outcome) -> bool {
-        matches!(outcome, Outcome::Deleted(d) | Outcome::WouldDelete(d) if d.reason == Reason::Pressure)
+        matches!(outcome, Outcome::Deleted(d) | Outcome::WouldDelete(d) if matches!(d.reason, Reason::Pressure { .. }))
     }
 
     #[test]
     fn pressure_deletes_the_least_recently_used_first() {
+        let over = Reason::Pressure {
+            place: None,
+            limit: true,
+        };
         let f = fixture();
         let (a, a_path) = filled(&f, "a", 2_000_000);
         skip(&f, 100);
@@ -5521,13 +5796,10 @@ mod tests {
         );
         let outcomes = f.reap();
         assert!(
-            matches!(&outcomes[..], [Outcome::Deleted(d)] if d.reason == Reason::Pressure && d.lease.id == a.id),
+            matches!(&outcomes[..], [Outcome::Deleted(d)] if d.reason == over && d.lease.id == a.id),
             "{outcomes:?}"
         );
-        assert_eq!(
-            Reason::Pressure.label(),
-            "to free space on the internal disk"
-        );
+        assert_eq!(over.label(), "to bring the internal disk under its limit");
         assert!(!a_path.exists() && b_path.exists() && c_path.exists());
         assert!(f.reap().is_empty());
         assert!(b_path.exists() && c_path.exists());
@@ -5560,7 +5832,8 @@ mod tests {
         child.wait().unwrap();
         assert!(
             matches!(&outcomes[..], [Outcome::Deleted(d), Outcome::LowSpace(m)]
-                if d.reason == Reason::Pressure && d.lease.id == old.id && m.contains("below the")),
+                if d.reason.label() == "to free space on the internal disk"
+                    && d.lease.id == old.id && m.contains("below the")),
             "{outcomes:?}"
         );
         assert!(!old_path.exists() && recent_path.exists() && busy_path.exists());
@@ -5613,7 +5886,7 @@ mod tests {
         // Once free space shows the deleted bytes, nothing more is counted.
         f.store.free.store(free + 4_100_000, Ordering::Relaxed);
         assert!(f.reap().is_empty());
-        assert_eq!(usage::freed(f.store.root()), None);
+        assert_eq!(usage::freed(f.store.root(), usage::LOCAL_KEY), None);
     }
 
     /// A lease folder whose file is also linked from outside it, as from a
@@ -5644,12 +5917,12 @@ mod tests {
         let outcomes = f.reap();
         assert!(
             matches!(&outcomes[..], [Outcome::Deleted(y)]
-                if y.reason == Reason::Pressure && y.lease.id == b_lease.id
+                if is_pressure(&outcomes[0]) && y.lease.id == b_lease.id
                     && y.freed >= 2_000_000),
             "{outcomes:?}"
         );
         assert!(a.exists() && !b.exists() && c.exists());
-        let saved = usage::freed(f.store.root()).unwrap();
+        let saved = usage::freed(f.store.root(), usage::LOCAL_KEY).unwrap();
         assert!(saved.pending(free, f.store.now()) < 2_100_000, "{saved:?}");
     }
 
@@ -5696,7 +5969,7 @@ mod tests {
         let outcomes = f.reap();
         assert!(
             matches!(&outcomes[..], [Outcome::Deleted(d)]
-                if d.reason == Reason::Pressure && d.lease.id == a_lease.id),
+                if is_pressure(&outcomes[0]) && d.lease.id == a_lease.id),
             "{outcomes:?}"
         );
         assert!(!a.exists() && b.exists());
@@ -5732,5 +6005,668 @@ mod tests {
         skip(&f, QUIET + 100);
         assert!(f.reap().is_empty());
         assert!(a.exists() && b.exists());
+    }
+
+    fn set_space(f: &Fixture, name: &str, change: space::Change) {
+        space::set(&f.store, name, change).unwrap();
+    }
+
+    fn limit(bytes: u64) -> space::Change {
+        space::Change {
+            limit: Some(space::Limit(Some(bytes))),
+            ..Default::default()
+        }
+    }
+
+    /// Leases a, b and c on space a, used in that order and not since, with
+    /// 2 MB each, under a limit that two of them must go for.
+    fn over_its_limit(f: &Fixture) -> (Space, [(Lease, PathBuf); 3]) {
+        let a = space(f, "a", None);
+        let first = filled(f, "a", 2_000_000);
+        skip(f, 100);
+        let second = filled(f, "b", 2_000_000);
+        skip(f, 100);
+        let third = filled(f, "c", 2_000_000);
+        skip(f, QUIET + 100);
+        for (_, path) in [&first, &second, &third] {
+            assert_eq!(path.parent().unwrap(), a.leases());
+        }
+        set_space(f, "a", limit(2_500_000));
+        (a, [first, second, third])
+    }
+
+    fn pressure_on(outcome: &Outcome, lease: &Lease, label: &str) -> bool {
+        matches!(outcome, Outcome::Deleted(d) | Outcome::WouldDelete(d)
+            if d.lease.id == lease.id && d.reason.label() == label)
+    }
+
+    #[test]
+    fn pressure_brings_a_space_under_its_limit() {
+        let f = fixture();
+        let (_, [(a, a_path), (b, b_path), (_, c_path)]) = over_its_limit(&f);
+        let outcomes = f.reap();
+        let label = "to bring a under its limit";
+        assert!(
+            matches!(&outcomes[..], [x, y] if pressure_on(x, &a, label) && pressure_on(y, &b, label)),
+            "{outcomes:?}"
+        );
+        assert!(!a_path.exists() && !b_path.exists() && c_path.exists());
+        // A new lease with a deleted folder's ID must not get its size.
+        let now = f.store.now();
+        assert_eq!(usage::lease(f.store.root(), &a.id, now), None);
+        assert_eq!(usage::lease(f.store.root(), &b.id, now), None);
+        assert!(f.reap().is_empty());
+        assert!(c_path.exists());
+    }
+
+    /// A saved total that is over the limit and over an hour old, such as one
+    /// that counts a trash emptied since, is measured again before any folder
+    /// goes.
+    #[test]
+    fn pressure_on_a_space_measures_an_old_total_again() {
+        let f = fixture();
+        let (a, leases) = over_its_limit(&f);
+        set_space(&f, "a", limit(7_000_000));
+        save_total(&f, &a, 90_000_000, usage::REFRESH + 100);
+        assert!(f.reap().is_empty());
+        assert!(leases.iter().all(|(_, path)| path.exists()));
+        let saved = usage::place(f.store.root(), &a.id, f.store.now()).unwrap();
+        assert!(saved < 7_000_000, "{saved}");
+    }
+
+    /// What the normal pass deleted on a space counts, and pressure takes
+    /// only what is still over.
+    #[test]
+    fn pressure_on_a_space_counts_what_the_normal_pass_deleted() {
+        let f = fixture();
+        let (_, [(a, a_path), (b, b_path), (c, c_path)]) = over_its_limit(&f);
+        set_space(&f, "a", limit(7_000_000));
+        assert!(f.reap().is_empty());
+        let cwd = f.base.join("one");
+        f.store.lease(&cwd, Some("a"), Some(QUIET), None).unwrap();
+        skip(&f, QUIET + 100);
+        set_space(&f, "a", limit(3_000_000));
+        // The normal pass deletes a, which is idle, and pressure only b.
+        let idle = |o: &Outcome| {
+            matches!(o, Outcome::Deleted(d) | Outcome::WouldDelete(d)
+                if d.lease.id == a.id && !is_pressure(o))
+        };
+        let label = "to bring a under its limit";
+        let mut outcomes = Vec::new();
+        f.store
+            .reap(true, &mut GitHub::with(None), |o| outcomes.push(o))
+            .unwrap();
+        outcomes.retain(|o| !matches!(o, Outcome::Fresh { .. }));
+        assert!(
+            matches!(&outcomes[..], [x @ Outcome::WouldDelete(_), y]
+                if idle(x) && pressure_on(y, &b, label)),
+            "{outcomes:?}"
+        );
+        assert!(a_path.exists() && b_path.exists() && c_path.exists());
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [x @ Outcome::Deleted(_), y]
+                if idle(x) && pressure_on(y, &b, label)),
+            "{outcomes:?}"
+        );
+        assert!(!a_path.exists() && !b_path.exists() && c_path.exists());
+        assert!(f.store.load(&c.id).is_ok());
+    }
+
+    /// The free space that tests give spaces.
+    const SPACE_FREE: u64 = 10_000_000_000;
+
+    /// Gives every space `SPACE_FREE`, and space `name` a floor above it.
+    fn below_its_floor(f: &Fixture, name: &str) {
+        f.store.space_free.store(SPACE_FREE, Ordering::Relaxed);
+        let change = space::Change {
+            min_free: Some(space::Limit(Some(SPACE_FREE + 1_000_000_000))),
+            ..Default::default()
+        };
+        set_space(f, name, change);
+    }
+
+    /// Saves `bytes` as the total of `space`, measured `age` ago.
+    fn save_total(f: &Fixture, space: &Space, bytes: u64, age: u64) {
+        let root = f.store.root();
+        let at = f.store.now() - age;
+        usage::record(
+            root,
+            usage::mark(root),
+            &[(space.id.clone(), bytes)],
+            &[],
+            at,
+        );
+    }
+
+    #[test]
+    fn pressure_on_a_space_names_each_cause() {
+        let f = fixture();
+        let (_, [(x, x_path), (y, y_path), (z, z_path)]) = over_its_limit(&f);
+        below_its_floor(&f, "a");
+        set_space(&f, "a", limit(4_500_000));
+        let outcomes = f.reap();
+        let floor = "to free space on a";
+        assert!(
+            matches!(&outcomes[..], [p, q, r, Outcome::LowSpace(m)]
+                if pressure_on(p, &x, "to bring a under its limit")
+                    && pressure_on(q, &y, floor) && pressure_on(r, &z, floor)
+                    && m.starts_with("storage space a has")),
+            "{outcomes:?}"
+        );
+        assert!(
+            outcomes[..3]
+                .iter()
+                .all(|o| matches!(o, Outcome::Deleted(_)))
+        );
+        assert!(!x_path.exists() && !y_path.exists() && !z_path.exists());
+    }
+
+    /// Below its floor with only linked folders quiet, a space keeps them.
+    #[test]
+    fn pressure_on_a_space_keeps_folders_that_give_little_back() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let paths: Vec<_> = ["a", "b"]
+            .iter()
+            .map(|name| {
+                skip(&f, 100);
+                linked(&f, name).1
+            })
+            .collect();
+        assert!(
+            paths
+                .iter()
+                .all(|path| path.parent().unwrap() == a.leases())
+        );
+        skip(&f, QUIET + 100);
+        below_its_floor(&f, "a");
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::LowSpace(m)]
+                if m.starts_with("storage space a has") && m.contains("share most of their files")),
+            "{outcomes:?}"
+        );
+        assert!(paths.iter().all(|path| path.exists()));
+    }
+
+    /// A space that did not answer in the normal pass is skipped, even when
+    /// it answers again.
+    #[test]
+    fn pressure_skips_a_space_that_did_not_answer_earlier() {
+        let f = fixture();
+        let (_, leases) = over_its_limit(&f);
+        let answered = HashMap::new();
+        let mut outcomes = Vec::new();
+        f.store
+            .relieve_spaces(false, &answered, &mut Gone::default(), &mut |o| {
+                outcomes.push(o)
+            })
+            .unwrap();
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert!(leases.iter().all(|(_, path)| path.exists()));
+    }
+
+    /// A space that stops answering is left at the first folder that waits
+    /// for it, whether in the scan or in the deletions.
+    #[test]
+    fn pressure_stops_on_a_space_that_stops_answering() {
+        for in_scan in [true, false] {
+            let f = fixture();
+            let (_, [(x, x_path), (_, y_path), (_, z_path)]) = over_its_limit(&f);
+            below_its_floor(&f, "a");
+            let a = f.store.spaces().unwrap().into_iter().next().unwrap();
+            // The folders are still there, but the disk is not its own.
+            let lose = || fs::write(a.path.join(".sublet-space"), "0123456789abcdef\n").unwrap();
+            if in_scan {
+                lose();
+            }
+            let mut outcomes = Vec::new();
+            let result = f
+                .store
+                .relieve_from(Some(&a), false, 0, &mut Gone::default(), &mut |o| {
+                    // It stops answering after the first deletion.
+                    if matches!(o, Outcome::Deleted(_)) {
+                        lose();
+                    }
+                    outcomes.push(o);
+                });
+            assert!(result.is_err(), "{outcomes:?}");
+            if in_scan {
+                assert!(outcomes.is_empty(), "{outcomes:?}");
+                assert!(x_path.exists());
+            } else {
+                assert!(
+                    matches!(&outcomes[..], [d, Outcome::Kept { .. }] if pressure_on(d, &x, "to bring a under its limit")),
+                    "{outcomes:?}"
+                );
+                assert!(!x_path.exists());
+            }
+            assert!(y_path.exists() && z_path.exists());
+        }
+    }
+
+    #[test]
+    fn pressure_on_a_space_keeps_folders_in_use() {
+        let f = fixture();
+        let (_, [(_, a_path), (b, b_path), (c, c_path)]) = over_its_limit(&f);
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(File::open(a_path.join("f")).unwrap())
+            .spawn()
+            .unwrap();
+        let outcomes = f.reap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let label = "to bring a under its limit";
+        assert!(
+            matches!(&outcomes[..], [x, y] if pressure_on(x, &b, label) && pressure_on(y, &c, label)),
+            "{outcomes:?}"
+        );
+        assert!(a_path.exists() && !b_path.exists() && !c_path.exists());
+    }
+
+    #[test]
+    fn pressure_on_a_space_keeps_recent_folders() {
+        let f = fixture();
+        let (_, leases) = over_its_limit(&f);
+        let cwd = f.base.join("one");
+        for name in ["a", "b", "c"] {
+            f.store.lease(&cwd, Some(name), None, None).unwrap();
+        }
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::LowSpace(m)]
+                if m.starts_with("leases on storage space a use") && m.contains("over their limit")),
+            "{outcomes:?}"
+        );
+        assert!(leases.iter().all(|(_, path)| path.exists()));
+    }
+
+    #[test]
+    fn pressure_dry_run_on_a_space_changes_nothing() {
+        let f = fixture();
+        let (space, [(a, _), (b, _), (c, _)]) = over_its_limit(&f);
+        // An old total is measured again, but not saved.
+        save_total(&f, &space, 90_000_000, usage::REFRESH + 100);
+        let mut outcomes = Vec::new();
+        f.store
+            .reap(true, &mut GitHub::with(None), |o| outcomes.push(o))
+            .unwrap();
+        outcomes.retain(|o| !matches!(o, Outcome::Fresh { .. }));
+        let label = "to bring a under its limit";
+        assert!(
+            matches!(&outcomes[..], [x, y] if pressure_on(x, &a, label) && pressure_on(y, &b, label)),
+            "{outcomes:?}"
+        );
+        for lease in [a, b, c] {
+            assert!(f.store.path(&lease).unwrap().exists());
+            assert!(f.store.load(&lease.id).is_ok());
+        }
+        let root = f.store.root();
+        assert_eq!(
+            usage::place(root, &space.id, f.store.now()),
+            Some(90_000_000)
+        );
+        assert_eq!(usage::freed(root, &space.id), None);
+    }
+
+    /// A total saved in the last hour is used as it is, so a space that stays
+    /// over its limit is not measured at each run.
+    #[test]
+    fn pressure_on_a_space_uses_a_recent_total() {
+        let f = fixture();
+        let (a, [(_, path), ..]) = over_its_limit(&f);
+        let cwd = f.base.join("one");
+        let relet = || {
+            for name in ["a", "b", "c"] {
+                f.store.lease(&cwd, Some(name), None, None).unwrap();
+            }
+        };
+        relet();
+        let low = |outcomes: Vec<Outcome>| match &outcomes[..] {
+            [Outcome::LowSpace(m)] => m.clone(),
+            _ => panic!("{outcomes:?}"),
+        };
+        let first = low(f.reap());
+        // It grows, but the total from the last run is still used.
+        fs::write(path.join("g"), vec![0; 3_000_000]).unwrap();
+        skip(&f, 600);
+        relet();
+        assert_eq!(low(f.reap()), first);
+        // Once that total is over an hour old, it is measured again.
+        let saved = usage::place(f.store.root(), &a.id, f.store.now()).unwrap();
+        save_total(&f, &a, saved, usage::REFRESH + 100);
+        relet();
+        let again = low(f.reap());
+        assert_ne!(again, first);
+    }
+
+    /// A recent total that counts a trash emptied in this run is measured
+    /// again.
+    #[test]
+    fn pressure_on_a_space_measures_again_after_emptying_its_trash() {
+        let f = fixture();
+        let (a, leases) = over_its_limit(&f);
+        set_space(&f, "a", limit(7_000_000));
+        fs::create_dir_all(a.trash().join("x")).unwrap();
+        save_total(&f, &a, 90_000_000, 0);
+        assert!(f.reap().is_empty());
+        assert!(!a.trash().join("x").exists());
+        assert!(leases.iter().all(|(_, path)| path.exists()));
+    }
+
+    /// A limit above what the whole disk uses needs no total.
+    #[test]
+    fn pressure_on_a_space_skips_a_limit_that_the_disk_cannot_pass() {
+        let f = fixture();
+        let (a, leases) = over_its_limit(&f);
+        let limit_bytes = space::disk_used(&a.path).unwrap() + 1_000_000_000_000;
+        set_space(&f, "a", limit(limit_bytes));
+        // A total that says otherwise is not even read.
+        save_total(&f, &a, limit_bytes * 2, 0);
+        assert!(f.reap().is_empty());
+        assert!(leases.iter().all(|(_, path)| path.exists()));
+    }
+
+    #[test]
+    fn pressure_on_a_space_leaves_other_places_alone() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let b = space(&f, "b", None);
+        let (x, x_path) = filled(&f, "x", 2_000_000);
+        set_space(&f, "a", limit(1));
+        let (_, y_path) = filled(&f, "y", 2_000_000);
+        set_space(&f, "b", limit(1));
+        let (_, z_path) = filled(&f, "z", 2_000_000);
+        assert_eq!(x_path.parent().unwrap(), a.leases());
+        assert_eq!(y_path.parent().unwrap(), b.leases());
+        assert_eq!(z_path.parent().unwrap(), f.store.leases());
+        set_space(&f, "b", limit(1_000_000_000_000));
+        skip(&f, QUIET + 100);
+        set_space(&f, "a", limit(1_000_000));
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [o] if pressure_on(o, &x, "to bring a under its limit")),
+            "{outcomes:?}"
+        );
+        assert!(!x_path.exists() && y_path.exists() && z_path.exists());
+        assert!(f.reap().is_empty());
+    }
+
+    /// A left folder goes before an older folder that is still in use by its
+    /// lease, and the lease's own folder stays.
+    #[test]
+    fn pressure_on_a_space_deletes_left_folders_first() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        space(&f, "b", None);
+        let (older, older_path) = filled(&f, "older", 2_000_000);
+        skip(&f, 100);
+        let (moved, left_path) = filled(&f, "moved", 2_000_000);
+        unplug(&a);
+        let cwd = f.base.join("one");
+        let (_, moved_path) = f.store.lease(&cwd, Some("moved"), None, None).unwrap();
+        plug(&a);
+        assert_eq!(older_path.parent().unwrap(), a.leases());
+        assert_eq!(left_path.parent().unwrap(), a.leases());
+        assert_ne!(moved_path, left_path);
+        skip(&f, QUIET + 100);
+        set_space(&f, "a", limit(2_500_000));
+        let a = f.store.spaces().unwrap().remove(0);
+        let mut gone = Gone::default();
+        let mut outcomes = Vec::new();
+        f.store
+            .relieve_from(Some(&a), false, u64::MAX, &mut gone, &mut |o| {
+                outcomes.push(o)
+            })
+            .unwrap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Deleted(d)]
+                if d.lease.id == moved.id && d.lease.left),
+            "{outcomes:?}"
+        );
+        assert!(!left_path.exists() && older_path.exists() && moved_path.exists());
+        assert!(!gone.has_current(&moved.id) && !gone.has_current(&older.id));
+    }
+
+    /// With no floor, a space takes new folders however full it is.
+    #[test]
+    fn a_space_with_no_floor_takes_folders_when_the_reserve_is_huge() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        f.store.reserve.store(u64::MAX, Ordering::Relaxed);
+        let change = space::Change {
+            min_free: Some(space::Limit(None)),
+            ..Default::default()
+        };
+        set_space(&f, "a", change);
+        let saved = f.store.spaces().unwrap().remove(0);
+        assert_eq!(saved.min_free, Some(None));
+        assert_eq!(saved.min_free(u64::MAX), 0);
+        let (lease, path) = filled(&f, "x", 2_000_000);
+        assert_eq!(path.parent().unwrap(), a.leases());
+        // It keeps its folder there too.
+        let cwd = f.base.join("one");
+        assert_eq!(f.store.lease(&cwd, Some("x"), None, None).unwrap().1, path);
+        skip(&f, QUIET + 100);
+        let outcomes = f.reap();
+        assert!(
+            !outcomes
+                .iter()
+                .any(|o| is_pressure(o) || matches!(o, Outcome::LowSpace(_))),
+            "{outcomes:?}"
+        );
+        assert!(path.exists() && f.store.load(&lease.id).is_ok());
+    }
+
+    /// Each place that stays low is reported, the internal disk first.
+    #[test]
+    fn each_low_place_is_reported() {
+        let f = fixture();
+        over_its_limit(&f);
+        let cwd = f.base.join("one");
+        for name in ["a", "b", "c"] {
+            f.store.lease(&cwd, Some(name), None, None).unwrap();
+        }
+        let free = 10_000_000_000;
+        f.store.free.store(free, Ordering::Relaxed);
+        set_floor(&f, Some(free + 1_000_000));
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::LowSpace(m), Outcome::LowSpace(n)]
+                if m.starts_with("the internal disk has")
+                    && n.starts_with("leases on storage space a use")),
+            "{outcomes:?}"
+        );
+    }
+
+    /// Snapshots can keep what cleanup deleted on a space, so the next runs
+    /// count it until free space shows it.
+    #[test]
+    fn pressure_on_a_space_counts_what_snapshots_hold() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (x, x_path) = filled(&f, "x", 2_000_000);
+        skip(&f, 100);
+        let (_, y_path) = filled(&f, "y", 2_000_000);
+        skip(&f, QUIET + 100);
+        f.store.space_free.store(SPACE_FREE, Ordering::Relaxed);
+        let change = space::Change {
+            min_free: Some(space::Limit(Some(SPACE_FREE + 1_000_000))),
+            ..Default::default()
+        };
+        set_space(&f, "a", change);
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [o] if pressure_on(o, &x, "to free space on a")),
+            "{outcomes:?}"
+        );
+        assert!(!x_path.exists() && y_path.exists());
+        // Free space did not rise, and y still stays.
+        assert!(f.reap().is_empty());
+        assert!(y_path.exists());
+        let saved = usage::freed(f.store.root(), &a.id).unwrap();
+        assert!(saved.pending(SPACE_FREE, f.store.now()) >= 2_000_000);
+        // Once free space shows it, nothing more is counted.
+        f.store
+            .space_free
+            .store(SPACE_FREE + 2_100_000, Ordering::Relaxed);
+        assert!(f.reap().is_empty());
+        assert_eq!(usage::freed(f.store.root(), &a.id), None);
+    }
+
+    /// What pressure deleted on a space leaves its saved total at once, so a
+    /// run that does not measure the space again does not count it.
+    #[test]
+    fn pressure_on_a_space_takes_its_deletions_out_of_the_total() {
+        let f = fixture();
+        let (_, [(x, x_path), (y, y_path), (_, z_path)]) = over_its_limit(&f);
+        let a = f.store.spaces().unwrap().into_iter().next().unwrap();
+        let relieve = || {
+            let mut outcomes = Vec::new();
+            f.store
+                .relieve_from(Some(&a), false, u64::MAX, &mut Gone::default(), &mut |o| {
+                    outcomes.push(o)
+                })
+                .unwrap();
+            outcomes
+        };
+        let label = "to bring a under its limit";
+        let outcomes = relieve();
+        assert!(
+            matches!(&outcomes[..], [o, p] if pressure_on(o, &x, label) && pressure_on(p, &y, label)),
+            "{outcomes:?}"
+        );
+        let saved = usage::place(f.store.root(), &a.id, f.store.now()).unwrap();
+        assert!(saved < 2_500_000, "{saved}");
+        // The total is still recent, and no longer over.
+        skip(&f, 600);
+        assert!(relieve().is_empty());
+        assert!(!x_path.exists() && !y_path.exists() && z_path.exists());
+    }
+
+    /// A space on the internal disk shares the sublet folder's count of what
+    /// snapshots hold, so what pressure deleted there also counts for the
+    /// internal disk.
+    #[test]
+    fn pressure_on_a_space_on_the_internal_disk_counts_for_both() {
+        let f = fixture();
+        f.store.same_disk.store(true, Ordering::Relaxed);
+        let free = SPACE_FREE;
+        f.store.free.store(free, Ordering::Relaxed);
+        f.store.space_free.store(free, Ordering::Relaxed);
+        let a = space(&f, "a", None);
+        let (x, x_path) = filled(&f, "x", 2_000_000);
+        skip(&f, 100);
+        let (_, y_path) = filled(&f, "y", 2_000_000);
+        // A full space sends the next lease to the sublet folder.
+        set_space(&f, "a", limit(1));
+        let (_, z_path) = filled(&f, "z", 2_000_000);
+        assert_eq!(z_path.parent().unwrap(), f.store.leases());
+        set_space(&f, "a", limit(1_000_000_000_000));
+        skip(&f, QUIET + 100);
+        let change = space::Change {
+            min_free: Some(space::Limit(Some(free + 1_000_000))),
+            ..Default::default()
+        };
+        set_space(&f, "a", change);
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [o] if pressure_on(o, &x, "to free space on a")),
+            "{outcomes:?}"
+        );
+        let root = f.store.root();
+        assert_eq!(usage::freed(root, &a.id), None);
+        let saved = usage::freed(root, usage::LOCAL_KEY).unwrap();
+        assert!(saved.pending(free, f.store.now()) >= 2_000_000, "{saved:?}");
+        // Snapshots still hold x, which the internal disk counts too.
+        set_floor(&f, Some(free + 1_000_000));
+        assert!(f.reap().is_empty());
+        assert!(!x_path.exists() && y_path.exists() && z_path.exists());
+    }
+
+    /// A space that stops answering partway is skipped, which does not fail
+    /// the run.
+    #[test]
+    fn a_space_that_stops_answering_is_unavailable() {
+        let f = fixture();
+        let (a, _) = over_its_limit(&f);
+        let answered = HashMap::from([(a.id.clone(), SPACE_FREE)]);
+        fs::write(a.path.join(".sublet-space"), "0123456789abcdef\n").unwrap();
+        let mut outcomes = Vec::new();
+        f.store
+            .relieve_spaces(false, &answered, &mut Gone::default(), &mut |o| {
+                outcomes.push(o)
+            })
+            .unwrap();
+        assert!(
+            matches!(&outcomes[..], [Outcome::Unavailable(m)]
+                if m.starts_with("storage space a is not available")),
+            "{outcomes:?}"
+        );
+    }
+
+    #[test]
+    fn a_space_below_its_floor_takes_no_new_folders_and_is_cleaned() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        let (old, old_path) = filled(&f, "old", 2_000_000);
+        assert_eq!(old_path.parent().unwrap(), a.leases());
+        skip(&f, QUIET + 100);
+        let (_, recent_path) = filled(&f, "recent", 2_000_000);
+        below_its_floor(&f, "a");
+        let cwd = f.base.join("two");
+        let leased = f
+            .store
+            .lease_as(&cwd, None, None, None, None, None)
+            .unwrap();
+        assert_eq!(leased.path.parent().unwrap(), f.store.leases());
+        assert!(
+            matches!(&leased.skipped[..], [s] if s.starts_with("storage space a is below its floor of")),
+            "{:?}",
+            leased.skipped
+        );
+        let mut outcomes = Vec::new();
+        f.store
+            .reap(true, &mut GitHub::with(None), |o| outcomes.push(o))
+            .unwrap();
+        let found: Vec<_> = outcomes.iter().filter(|o| is_pressure(o)).collect();
+        assert!(
+            matches!(&found[..], [x] if pressure_on(x, &old, "to free space on a")),
+            "{outcomes:?}"
+        );
+        assert!(old_path.exists());
+        let outcomes = f.reap();
+        assert!(
+            matches!(&outcomes[..], [x, Outcome::LowSpace(m)]
+                if pressure_on(x, &old, "to free space on a")
+                    && m.starts_with("storage space a has")
+                    && m.contains("that Sublet keeps free")),
+            "{outcomes:?}"
+        );
+        assert!(!old_path.exists() && recent_path.exists());
+    }
+
+    #[test]
+    fn a_disconnected_space_is_skipped_and_the_internal_disk_is_cleaned() {
+        let f = fixture();
+        let (a, leases) = over_its_limit(&f);
+        unplug(&a);
+        let (x, x_path) = filled(&f, "x", 2_000_000);
+        assert_eq!(x_path.parent().unwrap(), f.store.leases());
+        skip(&f, QUIET + 100);
+        let free = 10_000_000_000;
+        f.store.free.store(free, Ordering::Relaxed);
+        set_floor(&f, Some(free + 1_000_000));
+        let outcomes = f.reap();
+        plug(&a);
+        assert!(
+            matches!(&outcomes[..], [y, Outcome::Unavailable(_)]
+                if pressure_on(y, &x, "to free space on the internal disk")),
+            "{outcomes:?}"
+        );
+        assert!(!x_path.exists());
+        assert!(leases.iter().all(|(_, path)| path.exists()));
     }
 }
