@@ -26,8 +26,8 @@ pub const PROBE: &str = ".new-sublet-probe";
 const MARKER: &str = ".sublet-space";
 /// A disk may have to spin up.
 pub const LIMIT: Duration = Duration::from_secs(10);
-/// A disk with less free space than this takes no more folders.
-#[cfg_attr(test, expect(dead_code))]
+/// A disk with less free space than this takes no more folders, unless its
+/// space has a floor of its own.
 pub const RESERVE: u64 = 1_000_000_000;
 pub const LOCAL: &str = "local";
 /// The default limit of the sublet folder while any space exists.
@@ -52,6 +52,14 @@ pub struct Space {
     /// The most one lease on it may use. None by default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<u64>,
+    /// The free space to keep on its disk. A missing field means `RESERVE`,
+    /// and `null` means none.
+    #[serde(
+        default,
+        deserialize_with = "explicit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub min_free: Option<Option<u64>>,
 }
 
 /// Settings for the sublet folder. A missing field means the default, and
@@ -207,12 +215,22 @@ impl Space {
         free(&self.path)
     }
 
+    /// The free space to keep on its disk, with `reserve` as the default.
+    /// None is 0.
+    pub fn min_free(&self, reserve: u64) -> u64 {
+        match self.min_free {
+            Some(floor) => floor.unwrap_or(0),
+            None => reserve,
+        }
+    }
+
     fn is_valid(&self) -> bool {
         self.id.len() == 16
             && self.id.bytes().all(|b| b.is_ascii_hexdigit())
             && is_name(&self.name)
             && self.path.is_absolute()
             && self.max != Some(0)
+            && self.min_free != Some(Some(0))
     }
 }
 
@@ -233,6 +251,14 @@ pub fn disk_used(path: &Path) -> Result<u64> {
         let stat = rustix::fs::statfs(&path)?;
         let blocks = stat.f_blocks.saturating_sub(stat.f_bfree);
         Ok(blocks.saturating_mul(stat.f_bsize.into()))
+    })
+}
+
+/// Whether `path` and `other` are on the same disk.
+pub fn same_disk(path: &Path, other: &Path) -> Result<bool> {
+    let (path, other) = (path.to_path_buf(), other.to_path_buf());
+    run::limited(LIMIT, move || {
+        Ok(fs::metadata(&path)?.dev() == fs::metadata(&other)?.dev())
     })
 }
 
@@ -419,6 +445,7 @@ pub fn add(
         path,
         limit,
         max: None,
+        min_free: None,
     };
     prepare(&space)?;
     let place = position.map_or(spaces.len(), |p| p.saturating_sub(1).min(spaces.len()));
@@ -556,9 +583,6 @@ pub fn set(store: &Store, name: &str, change: Change) -> Result<()> {
         }
         return save(store.root(), &config);
     }
-    if change.min_free.is_some() {
-        bail!("--min-free applies only to local; other spaces keep 1 GB free");
-    }
     let spaces = &mut config.spaces;
     let index = index(spaces, name)?;
     if let Some(Limit(limit)) = change.limit {
@@ -567,11 +591,61 @@ pub fn set(store: &Store, name: &str, change: Change) -> Result<()> {
     if let Some(Limit(max)) = change.max {
         spaces[index].max = max;
     }
+    if let Some(Limit(floor)) = change.min_free {
+        if let Some(floor) = floor {
+            check_floor(&spaces[index].path, floor)?;
+        }
+        spaces[index].min_free = Some(floor);
+    }
     if let Some(position) = change.priority {
         let space = spaces.remove(index);
         spaces.insert(position.saturating_sub(1).min(spaces.len()), space);
     }
     save(store.root(), &config)
+}
+
+/// Refuses a floor that the disk at `path` can never have free, which is
+/// more likely a limit given as a floor. A disk that is not connected is
+/// not checked.
+fn check_floor(path: &Path, floor: u64) -> Result<()> {
+    if let Ok(size) = disk_size(path) {
+        ensure!(
+            floor < size,
+            "its disk holds {}, so it can never have {} free; --limit caps what its folders use",
+            text::bytes(size),
+            text::bytes(floor)
+        );
+    }
+    Ok(())
+}
+
+/// Adds a space as `add` does, with a max per lease and a floor.
+pub fn add_with(
+    store: &Store,
+    path: &Path,
+    name: Option<String>,
+    limit: Option<u64>,
+    position: Option<usize>,
+    max: Option<u64>,
+    min_free: Option<Limit>,
+) -> Result<Space> {
+    // Checked first, so that a floor that is refused adds no space.
+    if let (Some(Limit(Some(floor))), Some(parent)) = (min_free, path.parent()) {
+        check_floor(parent, floor)?;
+    }
+    let space = add(store, path, name, limit, position)?;
+    if max.is_some() || min_free.is_some() {
+        let change = Change {
+            max: max.map(|max| Limit(Some(max))),
+            min_free,
+            ..Default::default()
+        };
+        set(store, &space.name, change)?;
+    }
+    Ok(load(store.root())?
+        .into_iter()
+        .find(|added| added.id == space.id)
+        .unwrap_or(space))
 }
 
 /// Gives a space a new name. Leases refer to spaces by ID, so they stay on it.
@@ -633,6 +707,15 @@ pub fn remove(store: &Store, name: &str, forget: bool) -> Result<usize> {
     Ok(count)
 }
 
+/// How `list` shows a space's floor.
+fn floor_line(min_free: Option<Option<u64>>) -> String {
+    match min_free {
+        Some(None) => "none".into(),
+        Some(Some(floor)) => format!("{} free", text::bytes(floor)),
+        None => format!("{} free (default)", text::bytes(RESERVE)),
+    }
+}
+
 pub fn list(store: &Store) -> Result<()> {
     let Config { spaces, local, .. } = read(store.root())?;
     let unicode = text::unicode();
@@ -685,6 +768,7 @@ pub fn list(store: &Store) -> Result<()> {
             Some(limit) => say!("  limit  {}", text::bytes(limit)),
             None => say!("  limit  none"),
         }
+        say!("  floor  {}", floor_line(space.min_free));
         if let Some(max) = space.max {
             say!("  max    {} per lease", text::bytes(max));
         }
@@ -815,6 +899,27 @@ mod tests {
     }
 
     #[test]
+    fn a_space_floor_is_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = r#"{"version":1,"spaces":[{"id":"0123456789abcdef","name":"a","path":"/a"}]}"#;
+        fs::write(dir.path().join(CONFIG), good).unwrap();
+        let space = &load(dir.path()).unwrap()[0];
+        assert_eq!((space.min_free, space.min_free(RESERVE)), (None, RESERVE));
+        for (floor, field, bytes) in [
+            ("null", Some(None), 0),
+            ("5000000", Some(Some(5_000_000)), 5_000_000),
+        ] {
+            let set = good.replace("\"/a\"", &format!("\"/a\",\"min_free\":{floor}"));
+            fs::write(dir.path().join(CONFIG), &set).unwrap();
+            let space = &load(dir.path()).unwrap()[0];
+            assert_eq!((space.min_free, space.min_free(RESERVE)), (field, bytes));
+        }
+        let bad = good.replace("\"/a\"", "\"/a\",\"min_free\":0");
+        fs::write(dir.path().join(CONFIG), &bad).unwrap();
+        assert!(load(dir.path()).is_err(), "{bad}");
+    }
+
+    #[test]
     fn local_defaults() {
         let local = Local::default();
         assert_eq!(local.min_free(4_000_000_000_000), 100_000_000_000);
@@ -839,6 +944,79 @@ mod tests {
         save(dir.path(), &config).unwrap();
         let text = fs::read_to_string(dir.path().join(CONFIG)).unwrap();
         assert!(!text.contains("local"), "{text}");
+    }
+
+    #[test]
+    fn a_space_floor_is_set_when_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let store = Store::at(&base.join("home")).unwrap();
+        let floor = Some(Limit(Some(5_000_000)));
+        let a = add_with(
+            &store,
+            &base.join("a"),
+            Some("a".into()),
+            None,
+            None,
+            Some(9),
+            floor,
+        )
+        .unwrap();
+        assert_eq!((a.min_free, a.max), (Some(Some(5_000_000)), Some(9)));
+        let none = Some(Limit(None));
+        let b = add_with(
+            &store,
+            &base.join("b"),
+            Some("b".into()),
+            None,
+            None,
+            None,
+            none,
+        )
+        .unwrap();
+        assert_eq!(b.min_free, Some(None));
+        let c = add_with(
+            &store,
+            &base.join("c"),
+            Some("c".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!((c.min_free, c.max), (None, None));
+        let saved: Vec<_> = load(store.root()).unwrap();
+        assert_eq!(saved, [a.clone(), b, c]);
+        // A floor that the disk can never have free adds nothing.
+        let size = disk_size(&base).unwrap();
+        let huge = Some(Limit(Some(size)));
+        let error = add_with(
+            &store,
+            &base.join("d"),
+            Some("d".into()),
+            None,
+            None,
+            None,
+            huge,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("--limit"), "{error}");
+        assert_eq!(load(store.root()).unwrap().len(), 3);
+        assert!(!base.join("d").exists());
+        let change = Change {
+            min_free: huge,
+            ..Default::default()
+        };
+        assert!(set(&store, "a", change).is_err());
+        assert_eq!(load(store.root()).unwrap()[0], a);
+    }
+
+    #[test]
+    fn a_space_floor_is_listed() {
+        assert_eq!(floor_line(None), "1.0 GB free (default)");
+        assert_eq!(floor_line(Some(None)), "none");
+        assert_eq!(floor_line(Some(Some(50_000_000_000))), "50.0 GB free");
     }
 
     #[test]
@@ -874,7 +1052,12 @@ mod tests {
             min_free: Some(Limit(Some(1_000_000))),
             ..Default::default()
         };
-        assert!(set(&store, "a", floor).is_err());
+        set(&store, "a", floor).unwrap();
+        let a = &load(store.root()).unwrap()[0];
+        assert_eq!(
+            (a.min_free, a.min_free(RESERVE)),
+            (Some(Some(1_000_000)), 1_000_000)
+        );
         let max = Change {
             max: Some(Limit(Some(9_000_000))),
             ..Default::default()

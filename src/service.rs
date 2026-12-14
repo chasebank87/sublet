@@ -159,9 +159,37 @@ struct LastRun {
     /// Folders kept because they could not be checked, with the reason.
     #[serde(default)]
     kept: Vec<String>,
-    /// Why the internal disk stayed low on space.
-    #[serde(default)]
-    low_space: Option<String>,
+    /// Why each place stayed low on space.
+    #[serde(
+        default,
+        deserialize_with = "one_or_more",
+        serialize_with = "as_older",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    low_space: Vec<String>,
+}
+
+/// Writes one reason as older versions did, so that they can still read
+/// the run unless more than one place was low.
+fn as_older<S: serde::Serializer>(reasons: &[String], s: S) -> Result<S::Ok, S::Error> {
+    match reasons {
+        [one] => s.serialize_str(one),
+        more => more.serialize(s),
+    }
+}
+
+/// Reads a list, or the single reason or `null` that older versions wrote.
+fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMore {
+        One(Option<String>),
+        More(Vec<String>),
+    }
+    Ok(match OneOrMore::deserialize(d)? {
+        OneOrMore::One(one) => one.into_iter().collect(),
+        OneOrMore::More(more) => more,
+    })
 }
 
 pub struct Run {
@@ -170,7 +198,7 @@ pub struct Run {
     pub unchecked: Option<String>,
     pub unavailable: Vec<String>,
     pub kept: Vec<String>,
-    pub low_space: Option<String>,
+    pub low_space: Vec<String>,
 }
 
 pub fn record_run(store_root: &Path, run: Run) {
@@ -291,11 +319,8 @@ pub fn status() -> Result<()> {
         for why in run.kept {
             say!("It kept {}", text::clean(&why, unicode));
         }
-        if let Some(why) = run.low_space {
-            say!(
-                "The internal disk was low on space: {}",
-                text::clean(&why, unicode)
-            );
+        for why in run.low_space {
+            say!("It was low on space: {}", text::clean(&why, unicode));
         }
     } else if loaded {
         say!("No finished run is recorded yet.");
@@ -390,17 +415,47 @@ mod tests {
             unchecked: Some("why".into()),
             unavailable: vec!["away".into()],
             kept: vec!["/leases/x: it has no lease record".into()],
-            low_space: Some("the internal disk has 1 GB free".into()),
+            low_space: vec!["the internal disk has 1 GB free".into()],
         };
         record_run(dir.path(), run);
         let text = fs::read(dir.path().join(LAST_RUN)).unwrap();
         let run: LastRun = serde_json::from_slice(&text).unwrap();
         assert!(run.ok && run.deleted == 2 && run.unchecked.as_deref() == Some("why"));
         assert_eq!(run.kept, ["/leases/x: it has no lease record"]);
-        assert_eq!(
-            run.low_space.as_deref(),
-            Some("the internal disk has 1 GB free")
-        );
+        assert_eq!(run.low_space, ["the internal disk has 1 GB free"]);
         assert_eq!(last_unavailable(dir.path()), ["away"]);
+        // Older versions read one reason as a string, and none as missing.
+        let old = |text: &[u8]| serde_json::from_slice::<serde_json::Value>(text).unwrap();
+        assert_eq!(old(&text)["low_space"], "the internal disk has 1 GB free");
+        let reasons = |low_space: Vec<&str>| Run {
+            ok: true,
+            deleted: 0,
+            unchecked: None,
+            unavailable: Vec::new(),
+            kept: Vec::new(),
+            low_space: low_space.into_iter().map(String::from).collect(),
+        };
+        record_run(dir.path(), reasons(vec![]));
+        let text = fs::read(dir.path().join(LAST_RUN)).unwrap();
+        assert!(old(&text).get("low_space").is_none());
+        // Each place that stayed low is kept, in order.
+        let both = vec![
+            "the internal disk has 1 GB free",
+            "leases on storage space a use 6 MB, over their limit of 2.5 MB",
+        ];
+        record_run(dir.path(), reasons(both.clone()));
+        let text = fs::read(dir.path().join(LAST_RUN)).unwrap();
+        let run: LastRun = serde_json::from_slice(&text).unwrap();
+        assert_eq!(run.low_space, both);
+        // Older versions wrote one reason, or none.
+        let old = r#"{"finished":1,"ok":true,"deleted":0,"unchecked":null"#;
+        for (rest, low_space) in [
+            ("}", vec![]),
+            (",\"low_space\":null}", vec![]),
+            (",\"low_space\":\"x\"}", vec!["x"]),
+        ] {
+            let run: LastRun = serde_json::from_str(&format!("{old}{rest}")).unwrap();
+            assert_eq!(run.low_space, low_space);
+        }
     }
 }

@@ -49,6 +49,10 @@ struct File {
     /// yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     freed: Option<Freed>,
+    /// The same for each space, by space ID. Time Machine also keeps local
+    /// snapshots of other APFS disks that it backs up.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    freed_spaces: BTreeMap<String, Freed>,
     /// The number of the last deletion.
     #[serde(default)]
     deletions: u64,
@@ -165,18 +169,34 @@ pub fn lease(root: &Path, id: &str, now: u64) -> Option<u64> {
     (now.saturating_sub(size.at) < FRESH).then_some(size.bytes)
 }
 
-/// What cleanup last deleted in the sublet folder.
-pub fn freed(root: &Path) -> Option<Freed> {
-    read(root).freed
+/// What cleanup last deleted in a place, by space ID or `LOCAL_KEY`.
+pub fn freed(root: &Path, key: &str) -> Option<Freed> {
+    let mut file = read(root);
+    match key {
+        LOCAL_KEY => file.freed,
+        _ => file.freed_spaces.remove(key),
+    }
 }
 
-/// Replaces what cleanup deleted in the sublet folder.
-pub fn record_freed(root: &Path, freed: Option<Freed>) {
+/// Replaces what cleanup deleted in a place, by space ID or `LOCAL_KEY`.
+pub fn record_freed(root: &Path, key: &str, freed: Option<Freed>) {
     change(root, |file| {
-        if file.freed == freed {
+        let saved = match key {
+            LOCAL_KEY => file.freed.clone(),
+            _ => file.freed_spaces.get(key).cloned(),
+        };
+        if saved == freed {
             return false;
         }
-        file.freed = freed;
+        match (key, freed) {
+            (LOCAL_KEY, freed) => file.freed = freed,
+            (_, Some(freed)) => {
+                file.freed_spaces.insert(key.into(), freed);
+            }
+            (_, None) => {
+                file.freed_spaces.remove(key);
+            }
+        }
         true
     });
 }
@@ -356,10 +376,10 @@ mod tests {
     fn freed_bytes_count_until_free_space_shows_them() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        assert_eq!(freed(root), None);
+        assert_eq!(freed(root, LOCAL_KEY), None);
         let saved = Freed::next(None, 100, 1000, 30).unwrap();
-        record_freed(root, Some(saved.clone()));
-        let found = freed(root).unwrap();
+        record_freed(root, LOCAL_KEY, Some(saved.clone()));
+        let found = freed(root, LOCAL_KEY).unwrap();
         assert_eq!(found, saved);
         // Snapshots still hold them.
         assert_eq!(found.pending(100, 1000), 30);
@@ -370,11 +390,21 @@ mod tests {
         assert_eq!(found.pending(100, 1000 + PINNED), 0);
         // Other totals are kept.
         record(root, mark(root), &[("s1".into(), 10)], &[], 1000);
-        assert_eq!(freed(root), Some(saved));
+        assert_eq!(freed(root, LOCAL_KEY), Some(saved.clone()));
         assert_eq!(Freed::next(Some(&found), 100, 1000, 0), Some(found));
         assert_eq!(Freed::next(None, 100, 1000, 0), None);
-        record_freed(root, None);
-        assert_eq!(freed(root), None);
+        // Each space has its own.
+        assert_eq!(freed(root, "s1"), None);
+        let other = Freed::next(None, 500, 1000, 7).unwrap();
+        record_freed(root, "s1", Some(other.clone()));
+        assert_eq!(freed(root, "s1"), Some(other));
+        assert_eq!(freed(root, LOCAL_KEY), Some(saved));
+        record_freed(root, LOCAL_KEY, None);
+        assert_eq!(freed(root, LOCAL_KEY), None);
+        assert!(freed(root, "s1").is_some());
+        record_freed(root, "s1", None);
+        assert_eq!(freed(root, "s1"), None);
+        assert!(read(root).freed_spaces.is_empty());
         assert_eq!(place(root, "s1", 1000), Some(10));
     }
 

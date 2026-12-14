@@ -77,14 +77,19 @@ sublet space add /Volumes/SSD/sublet --limit 200gb
 sublet space list
 ```
 
-A new lease goes to the first space that is connected, below its limit, and has at least 1 GB free. `~/.sublet` comes last. `--priority 1` puts a space first, `sublet space set` changes the order or the limit, and `sublet space rename OLD NEW` changes the name.
+A new lease goes to the first space that is connected, below its limit, and above its floor. The floor is 1 GB free unless `--min-free` sets it. `~/.sublet` comes last. `--priority 1` puts a space first, `sublet space set` changes the order, the limit or the floor, and `sublet space rename OLD NEW` changes the name.
 
-- A lease keeps its folder while its space is connected and has 1 GB free. Otherwise the next `lease` call prints a new, empty folder in the next space and says so. The old folder is deleted after an hour without use.
+```sh
+sublet space set ssd --limit 500gb --min-free 50gb
+```
+
+- A lease keeps its folder while its space is connected and has 1 GB free, or its floor if that is lower. A higher floor only turns new leases away, and cleanup frees the rest from quiet folders. Otherwise the next `lease` call prints a new, empty folder in the next space and says so. The old folder is deleted after an hour without use.
 - A lease that moved to another space stays there when the disk comes back. A lease on the internal disk moves to the first space with room at its next `lease` call when nothing uses it, and the old folder goes after an hour without use. `lease` prints the old path. A lease that holds a git checkout does not move by itself.
 - When a lease lands on the internal disk while spaces exist, `lease` says why on stderr. `reap.log` gets a line at most once an hour per lease, and notifications send it at most once every 6 hours.
 - A space check that stalls is tried once more after 2 seconds.
 - Cleanup skips folders on a disconnected disk. Releasing one deletes it when the disk is back.
 - The limit is checked when a new folder is leased. A folder that grows later can pass it. Sublet first compares the disk's whole used space with the limit, then a total measured in the last 2 hours, and measures only after that. A folder it cannot measure does not make the space count as full.
+- When a space is over its limit or below its floor, cleanup deletes its folders that are not in use and were last used over an hour ago. Left folders go first, then the least recently used. `reap.log` says "to bring NAME under its limit" or "to free space on NAME" for each, and `sublet service status` says when that was not enough. A space that does not answer is skipped.
 - The disk must be formatted as APFS or Mac OS Extended. Network folders and exFAT are refused. Sublet recognizes the disk by an ID that it writes there.
 - macOS decides which apps may read an external disk. It asks about the app that runs sublet, such as your terminal or an agent's app, not about sublet itself. Errors name that app and the setting to turn on, as described [below](#let-the-agents-app-read-external-spaces).
 - When a space is blocked, `sublet lease` uses the next one and tells the agent to pass the fix on to you. Sublet also records it, so `sublet top`, `sublet space list` and `sublet service status` show it until a lease from that app gets through. With notifications on, you get a message about it once a day.
@@ -155,7 +160,7 @@ Sublet sends one [ntfy](https://ntfy.sh) message after a cleanup that deleted fo
 - **Some tools replace links.** npm replaces a linked `node_modules`, so that folder stays in the worktree.
 - **A process that starts using an idle folder during cleanup, without leasing it, can lose the folder.**
 - **Some folders cannot be released.** A folder with an unreadable subfolder, a path over 1024 bytes, or a locked file with several hard links is kept and reported.
-- **Older versions cannot read newer records.** Sublet 0.1.0 cannot read records with an agent, a merge setting or a storage space, and `lease` fails for them after a downgrade. Older versions cannot read records with `max`, or a `spaces.json` with `local` settings or a space `max`. Each keeps the folders it cannot read. Restart `sublet top` after an upgrade.
+- **Older versions cannot read newer records.** Sublet 0.1.0 cannot read records with an agent, a merge setting or a storage space, and `lease` fails for them after a downgrade. Older versions cannot read records with `max`, or a `spaces.json` with `local` settings, a space `max` or a space `min_free`. Older `sublet service status` cannot read a run where more than one place was low on space. Each keeps the folders it cannot read. Restart `sublet top` after an upgrade.
 - **A sandboxed agent needs write access to `~/.sublet`, and to each storage space.** Without the latter it uses the next space.
 - **Output an agent does not lease is not managed.**
 
