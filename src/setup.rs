@@ -47,8 +47,8 @@ pub fn skill() -> String {
 fn skill_body() -> String {
     format!(
         "---\nname: sublet\ndescription: Lease a disposable folder before creating build output, \
-         test data, scratch databases, datasets, caches or temporary files. Worktrees are only \
-         for code.\n---\n\n{RULE}"
+         test data, scratch databases, datasets, caches or temporary files, and run builds and \
+         tests through `sublet run`. Worktrees are only for code.\n---\n\n{RULE}"
     )
 }
 
@@ -713,6 +713,51 @@ mod tests {
         let (outdated, output) = update(skill_target());
         assert!(!outdated && output.contains("kept"));
         assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+    }
+
+    /// The skill that 0.3.0 wrote, before the rule covered runs.
+    const SKILL_0_3_0: &str = include_str!("testdata/skill-0.3.0.md");
+
+    #[test]
+    fn update_replaces_the_skill_from_0_3_0() {
+        assert!(is_unmodified(SKILL_0_3_0));
+        assert_ne!(SKILL_0_3_0, skill());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("skills/sublet/SKILL.md");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, SKILL_0_3_0).unwrap();
+        let target = Target {
+            kind: Kind::Skill,
+            path: path.clone(),
+        };
+        assert!(has_updates(std::slice::from_ref(&target)));
+        let mut output = Vec::new();
+        run_with(&[target], true, Job::Update, &mut &b""[..], &mut output).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), skill());
+    }
+
+    #[test]
+    fn the_rule_covers_runs() {
+        let example = "dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR=\"$dir\" \
+                       sublet run --name cargo -- cargo test";
+        // Once in the storage section and once in the runs section, so both
+        // show one pattern.
+        assert_eq!(RULE.matches(example).count(), 2, "{RULE}");
+        let runs = RULE.find("## Builds and tests").unwrap();
+        assert!(RULE.find("## Storage").unwrap() < runs);
+        assert!(!RULE.contains("\" cargo test") && !RULE.contains("\" npm test"));
+        for text in [
+            "Exit code 75",
+            "within 2 minutes",
+            "Exit code 125",
+            "-jobs \"$SUBLET_CPU\"",
+            "--size large",
+        ] {
+            assert!(RULE[runs..].contains(text), "{text}");
+        }
+        // Sizes come only from flags, built-in sizes and the default until
+        // sublet measures runs.
+        assert!(!RULE.contains("learns"), "{RULE}");
     }
 
     #[test]

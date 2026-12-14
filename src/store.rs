@@ -4,6 +4,7 @@ use crate::{
     access, agent, duration,
     merge::{self, Answer, Binding, Ended, GitHub},
     procs, run,
+    runs::{self, Runs, Taken},
     scan::{self, FUTURE_SLACK, Scan},
     space::{self, Space},
     text, usage,
@@ -327,6 +328,11 @@ pub enum Outcome {
     /// A merge was confirmed, so the lease ends soon.
     Merged {
         lease: Lease,
+        dry_run: bool,
+    },
+    /// A run whose `sublet` process and command are gone was taken back.
+    TookBack {
+        run: Taken,
         dry_run: bool,
     },
     /// GitHub could not be asked.
@@ -1071,6 +1077,12 @@ impl Store {
         Ok((lease.project, Some(lease.name)))
     }
 
+    /// The project that contains `cwd`, and the name of the lease there,
+    /// for a run.
+    pub fn project_of(&self, cwd: &Path) -> Result<(PathBuf, Option<String>)> {
+        self.project(cwd)
+    }
+
     /// The ID for a name in the project that contains `cwd`.
     pub fn find(&self, cwd: &Path, name: &str) -> Result<String> {
         let (project, _) = self.project(cwd)?;
@@ -1595,6 +1607,7 @@ impl Store {
                 Err(TryLockError::Error(e)) => return Err(e.into()),
             }
         };
+        self.take_back_runs(dry_run, &mut report);
         // Sizes measured from here on are saved unless a release changes them.
         let since = usage::mark(&self.root);
         // The sublet folder is finished before other disks are touched.
@@ -1628,6 +1641,33 @@ impl Store {
             report(Outcome::Unchecked(reason.clone()));
         }
         Ok(())
+    }
+
+    /// Takes back runs whose processes are all gone. It holds only
+    /// `runs.lock`, never the store's lock, so the two never wait on each
+    /// other.
+    fn take_back_runs(&self, dry_run: bool, report: &mut impl FnMut(Outcome)) {
+        // Looking creates nothing.
+        if !self.root.join(runs::DIR).is_dir() {
+            return;
+        }
+        // It holds `runs.lock` for milliseconds, unless its holder was
+        // stopped. Then the runs wait for the next cleanup, which is no
+        // problem with any folder.
+        let taken = Runs::open(&self.root).and_then(|runs| {
+            match runs.try_lock(Duration::from_secs(5))? {
+                Some(lock) => runs.tidy(&lock, self.now(), dry_run),
+                None => Ok(Vec::new()),
+            }
+        });
+        match taken {
+            Ok(taken) => {
+                for run in taken {
+                    report(Outcome::TookBack { run, dry_run });
+                }
+            }
+            Err(e) => report(kept("runs", &e)),
+        }
     }
 
     /// Measures each place with a limit again once its total is old, so that
@@ -2777,7 +2817,7 @@ pub fn raise_file_limit() {
 }
 
 /// A readable prefix and a hash of the project and name.
-fn make_id(project: &Path, name: &str) -> String {
+pub fn make_id(project: &Path, name: &str) -> String {
     let project_name = project.file_name().unwrap_or_default().to_string_lossy();
     let mut slug = String::new();
     for c in format!("{project_name}-{name}").chars() {

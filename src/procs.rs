@@ -1,7 +1,8 @@
-//! Finds processes using leased folders.
+//! Finds processes using leased folders, and tells processes apart.
 
 use crate::run;
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap, ffi::OsStr, fs::File, os::unix::fs::MetadataExt, path::Path,
     process::Command, time::Duration,
@@ -51,6 +52,155 @@ pub fn in_use(leases: &Path) -> Result<InUse> {
         program: own,
     };
     Ok(parse(&text, &format!("{}/", leases.display()), &own))
+}
+
+/// A process of this user. Its start time tells it apart from a later process
+/// that gets the same pid.
+///
+/// Unknown fields are read, not refused, because run records from a later
+/// version hold these too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proc {
+    pub pid: i32,
+    /// Microseconds since 1970.
+    pub start: u64,
+}
+
+impl Proc {
+    /// This process.
+    pub fn current() -> Result<Self> {
+        let pid = std::process::id() as i32;
+        Self::of(pid).context("read this process's start time")
+    }
+
+    /// The process with this pid now, if it belongs to this user.
+    pub fn of(pid: i32) -> Option<Self> {
+        Some(Self {
+            pid,
+            start: started(pid)?,
+        })
+    }
+
+    /// Whether the same process still runs.
+    pub fn is_alive(&self) -> bool {
+        Self::of(self.pid) == Some(*self)
+    }
+
+    /// Whether the same process is stopped, such as by Ctrl-Z or SIGSTOP.
+    pub fn is_stopped(&self) -> bool {
+        bsd_info(self.pid).is_some_and(|info| info.start == self.start && info.stopped)
+    }
+
+    /// Whether this process is this one or one of its parents. Its start
+    /// time must match, so a reused pid is never taken for it.
+    pub fn is_ancestor(&self) -> bool {
+        let mut pid = std::process::id() as i32;
+        // A parent chain cannot be longer than the processes on the Mac.
+        for _ in 0..100_000 {
+            if pid == self.pid {
+                return self.is_alive();
+            }
+            match bsd_info(pid) {
+                Some(info) if info.ppid > 0 && info.ppid != pid => pid = info.ppid,
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
+/// The processes under `roots`, through every level of parents, with the
+/// roots themselves. Only the user's own processes count, and each is told
+/// apart by its start time, so a reused pid is never taken for one of them.
+pub fn tree(roots: &[Proc]) -> Vec<Proc> {
+    let mut found: Vec<Proc> = roots.iter().copied().filter(Proc::is_alive).collect();
+    let all: Vec<(Proc, i32)> = all_pids()
+        .into_iter()
+        .filter_map(|pid| {
+            let info = bsd_info(pid)?;
+            Some((
+                Proc {
+                    pid,
+                    start: info.start,
+                },
+                info.ppid,
+            ))
+        })
+        .collect();
+    let mut next = 0;
+    while let Some(parent) = found.get(next).copied() {
+        next += 1;
+        for (child, ppid) in &all {
+            // A child cannot start before its parent, which rules out a
+            // parent pid that was reused.
+            if *ppid == parent.pid && child.start >= parent.start && !found.contains(child) {
+                found.push(*child);
+            }
+        }
+    }
+    found
+}
+
+/// Every pid on the Mac.
+#[cfg(target_os = "macos")]
+fn all_pids() -> Vec<i32> {
+    // Processes start between the two calls, so the list gets room to spare.
+    // SAFETY: with no buffer, the call only returns the number of pids.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+    let mut pids = vec![0i32; count + 64];
+    let size = (pids.len() * std::mem::size_of::<i32>()) as i32;
+    // SAFETY: the call writes at most `size` bytes, the buffer's own size.
+    let written = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(written).unwrap_or(0).min(pids.len()));
+    pids
+}
+
+#[cfg(not(target_os = "macos"))]
+fn all_pids() -> Vec<i32> {
+    Vec::new()
+}
+
+/// What macOS says about one of the user's processes.
+struct Info {
+    ppid: i32,
+    /// Microseconds since 1970.
+    start: u64,
+    stopped: bool,
+}
+
+/// When a process of this user started. None for a process that is gone or
+/// belongs to someone else, because only the user's own processes count.
+fn started(pid: i32) -> Option<u64> {
+    bsd_info(pid).map(|info| info.start)
+}
+
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: i32) -> Option<Info> {
+    if pid <= 0 {
+        return None;
+    }
+    // SAFETY: the struct is plain data, for which all zeros is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: the call writes at most `size` bytes, the struct's own size.
+    let written =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    let own = info.pbi_uid == rustix::process::getuid().as_raw();
+    // A process that ended but was not reaped yet holds nothing.
+    let ended = info.pbi_status == libc::SZOMB;
+    (written == size && own && !ended && info.pbi_pid == pid as u32).then(|| Info {
+        ppid: info.pbi_ppid as i32,
+        start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        stopped: info.pbi_status == libc::SSTOP,
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn bsd_info(_pid: i32) -> Option<Info> {
+    None
 }
 
 /// Whether this process appears with the leases folder open.
@@ -155,6 +305,98 @@ fn parse(text: &str, prefix: &str, own: &Own) -> InUse {
 mod tests {
     use super::*;
     use std::{fs, process::Stdio};
+
+    #[test]
+    fn a_process_is_told_apart_by_its_start() {
+        let me = Proc::current().unwrap();
+        assert!(me.is_alive());
+        assert_eq!(Proc::of(me.pid), Some(me));
+        let later = Proc {
+            start: me.start + 1,
+            ..me
+        };
+        assert!(!later.is_alive());
+        let mut child = Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as i32;
+        child.wait().unwrap();
+        assert_eq!(Proc::of(pid), None);
+        // launchd belongs to root.
+        assert_eq!(Proc::of(1), None);
+        assert_eq!(Proc::of(0), None);
+    }
+
+    #[test]
+    fn a_tree_has_every_level_under_its_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        // A shell, a shell under it, and a sleep under that.
+        let script = "/bin/sh -c 'echo $$ > \"$0\"; /bin/sleep 30; :' \"$1\" & wait";
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", script, "sh"])
+            .arg(&pid_file)
+            .spawn()
+            .unwrap();
+        let root = Proc::of(child.id() as i32).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let inner = loop {
+            let pid = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|t| t.trim().parse().ok());
+            if let Some(pid) = pid
+                && let Some(inner) = Proc::of(pid)
+            {
+                break inner;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let found = loop {
+            let found = tree(&[root]);
+            if found.len() >= 3 {
+                break found;
+            }
+            assert!(std::time::Instant::now() < deadline, "{found:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(found[0], root);
+        assert!(found.contains(&inner), "{found:?}");
+        assert!(!found.contains(&Proc::current().unwrap()));
+        // A root that is gone, or whose pid was reused, has no tree.
+        let reused = Proc {
+            start: root.start + 1,
+            ..root
+        };
+        assert!(tree(&[reused]).is_empty());
+        for proc in found.iter().rev() {
+            let _ = rustix::process::kill_process(
+                rustix::process::Pid::from_raw(proc.pid).unwrap(),
+                rustix::process::Signal::KILL,
+            );
+        }
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn ancestors_are_found_by_pid_and_start() {
+        let me = Proc::current().unwrap();
+        assert!(me.is_ancestor());
+        // The test runner's parent, such as cargo, belongs to the user too.
+        let parent = bsd_info(me.pid).unwrap().ppid;
+        if let Some(parent) = Proc::of(parent) {
+            assert!(parent.is_ancestor());
+            let reused = Proc {
+                start: parent.start + 1,
+                ..parent
+            };
+            assert!(!reused.is_ancestor());
+        }
+        let mut child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let sleeping = Proc::of(child.id() as i32).unwrap();
+        assert!(sleeping.is_alive() && !sleeping.is_ancestor());
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 
     #[test]
     fn matches_whole_ids() {

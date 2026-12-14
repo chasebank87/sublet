@@ -1,13 +1,16 @@
-//! Runs other programs with a time limit.
+//! Runs other programs: with a time limit, or for `sublet run`, as the
+//! caller's own command.
 
 use anyhow::{Context, Result, bail};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 use std::{
     env,
     io::{self, Read, Write},
-    os::unix::process::CommandExt,
+    os::unix::process::{CommandExt, ExitStatusExt},
     path::{Path, PathBuf},
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -166,6 +169,194 @@ pub fn is_program(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+/// Where a `sublet run` is, for its signals.
+enum Phase {
+    /// On the waitlist. The first stopping signal withdraws it.
+    Waiting(Option<i32>),
+    /// Its command runs with this pid.
+    Running(i32),
+    /// Its command ended and was reaped, so its pid may belong to another
+    /// process now.
+    Ended,
+}
+
+/// Catches the signals that stop a waiting run, and once its command runs,
+/// passes SIGTERM and SIGHUP on to it and ignores SIGINT and SIGQUIT. Those
+/// two reach the command through the caller's process group anyway.
+///
+/// A signal the caller ignored, such as SIGHUP under `nohup`, stays ignored,
+/// so the command still ignores it too.
+pub struct Watch {
+    phase: Arc<Mutex<Phase>>,
+    caught: Vec<i32>,
+    handle: signal_hook::iterator::Handle,
+}
+
+impl Watch {
+    pub fn new() -> Result<Self> {
+        let caught: Vec<i32> = [SIGINT, SIGTERM, SIGHUP, SIGQUIT]
+            .into_iter()
+            .filter(|signal| !is_ignored(*signal))
+            .collect();
+        // Handlers, unlike ignoring, are reset when the command starts, so
+        // the command gets the signals as usual.
+        let mut signals = signal_hook::iterator::Signals::new(&caught)?;
+        let handle = signals.handle();
+        let phase = Arc::new(Mutex::new(Phase::Waiting(None)));
+        let shared = phase.clone();
+        thread::spawn(move || {
+            for signal in signals.forever() {
+                let mut phase = shared.lock().unwrap_or_else(|e| e.into_inner());
+                match *phase {
+                    Phase::Waiting(ref mut withdrawn) => {
+                        withdrawn.get_or_insert(signal);
+                    }
+                    Phase::Running(pid) => {
+                        if let Some(signal) = passed_on(signal)
+                            && let Some(pid) = rustix::process::Pid::from_raw(pid)
+                        {
+                            let _ = rustix::process::kill_process(pid, signal);
+                        }
+                    }
+                    Phase::Ended => {}
+                }
+            }
+        });
+        Ok(Self {
+            phase,
+            caught,
+            handle,
+        })
+    }
+
+    /// The signals it catches, for a waiting run to wake on.
+    pub fn caught(&self) -> &[i32] {
+        &self.caught
+    }
+
+    /// The signal that withdrew a waiting run, if one came.
+    pub fn withdrawn(&self) -> Option<i32> {
+        match *self.phase.lock().unwrap_or_else(|e| e.into_inner()) {
+            Phase::Waiting(withdrawn) => withdrawn,
+            _ => None,
+        }
+    }
+
+    /// Notes a signal seen by other means, before the handler thread saw it.
+    pub fn withdraw(&self, signal: i32) {
+        if let Phase::Waiting(withdrawn) =
+            &mut *self.phase.lock().unwrap_or_else(|e| e.into_inner())
+        {
+            withdrawn.get_or_insert(signal);
+        }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.handle.close();
+    }
+}
+
+fn passed_on(signal: i32) -> Option<rustix::process::Signal> {
+    match signal {
+        SIGTERM => Some(rustix::process::Signal::TERM),
+        SIGHUP => Some(rustix::process::Signal::HUP),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_ignored(signal: i32) -> bool {
+    // SAFETY: the struct is plain data, for which all zeros is valid.
+    let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+    // SAFETY: with no new action, the call only writes the current one into
+    // `old`.
+    let read = unsafe { libc::sigaction(signal, std::ptr::null(), &raw mut old) };
+    read == 0 && old.sa_sigaction == libc::SIG_IGN
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_ignored(_signal: i32) -> bool {
+    false
+}
+
+/// Why `exec` did not return the command's status.
+#[derive(Debug)]
+pub enum Failed {
+    /// A signal withdrew the run before its command started.
+    Withdrawn(i32),
+    /// The command could not start.
+    Start(io::Error),
+    /// The command started, but its end could not be read.
+    Wait(io::Error),
+}
+
+/// Runs the caller's command in the caller's process group, with its input
+/// and output, so that a tool that kills its whole group stops the command
+/// too, and a terminal's Ctrl-C reaches both. `started` gets the pid once it
+/// runs.
+pub fn exec(
+    command: &mut Command,
+    watch: &Watch,
+    started: impl FnOnce(u32),
+) -> Result<ExitStatus, Failed> {
+    take_child_signal(command);
+    let mut child = {
+        let mut phase = watch.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if let Phase::Waiting(Some(signal)) = *phase {
+            return Err(Failed::Withdrawn(signal));
+        }
+        let child = command.spawn().map_err(Failed::Start)?;
+        *phase = Phase::Running(child.id() as i32);
+        child
+    };
+    started(child.id());
+    // Waits without reaping first, so that a signal passed on can never
+    // reach a later process that gets the same pid.
+    let pid = rustix::process::Pid::from_child(&child);
+    let options = rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT;
+    while let Err(rustix::io::Errno::INTR) =
+        rustix::process::waitid(rustix::process::WaitId::Pid(pid), options)
+    {}
+    *watch.phase.lock().unwrap_or_else(|e| e.into_inner()) = Phase::Ended;
+    child.wait().map_err(Failed::Wait)
+}
+
+/// A caller that ignores SIGCHLD makes macOS reap the command as soon as it
+/// ends, so its exit code would be lost, and a signal passed on could reach a
+/// later process with its pid. Sublet takes SIGCHLD back for itself, and the
+/// command still starts with it ignored, as the caller left it.
+#[cfg(target_os = "macos")]
+fn take_child_signal(command: &mut Command) {
+    if !is_ignored(libc::SIGCHLD) {
+        return;
+    }
+    // SAFETY: setting a signal to its default action is always allowed.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    // SAFETY: `signal` is async-signal-safe, so it may run between fork and
+    // exec.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn take_child_signal(_command: &mut Command) {}
+
+/// The exit code for a command's status: its own code, or 128 plus the
+/// signal that ended it, as shells report it.
+pub fn code(status: ExitStatus) -> u8 {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => code as u8,
+        (None, Some(signal)) => (128 + signal) as u8,
+        (None, None) => 125,
+    }
 }
 
 #[cfg(test)]
