@@ -7,7 +7,7 @@ extra checkouts. Never use the session scratchpad, `/tmp` or a scratch folder of
 your own for these.
 
 ```sh
-dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" cargo test
+dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" sublet run --name cargo -- cargo test
 ```
 
 - Run `sublet lease` before each use, including later reads. It prints the same
@@ -34,7 +34,7 @@ dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" cargo test
   folders behind:
 
   ```sh
-  dir=$(sublet lease --name tmp --idle 1d) && TMPDIR="$dir" npm test
+  dir=$(sublet lease --name tmp --idle 1d) && TMPDIR="$dir" sublet run --name npm -- npm test
   ```
 
 - Tests must not start the user's Google Chrome. Use the browser the test tool
@@ -82,3 +82,28 @@ dir=$(sublet lease --name web --idle 1d) && mkdir -p "$dir/dist" &&
 Lease and repeat the `mkdir` before each use, because cleanup leaves the link
 pointing at nothing. Never commit the link. npm replaces a linked
 `node_modules`, so leave that folder in the worktree.
+
+## Builds and tests: run them through Sublet
+
+Many agents share this Mac. Put `sublet run` in front of builds, test suites and
+other heavy commands, so they wait their turn instead of slowing the Mac down
+together. It starts your command when there is room, and passes its output and
+exit code through.
+
+```sh
+dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" sublet run --name cargo -- cargo test
+```
+
+- Give `sublet run` the same `--name` as the folder lease, or the tool's name
+  when the lease is only for temporary files, such as `--name npm`. Sublet knows
+  the size of common build and test tools, and gives other commands a default
+  size. For a heavy command it does not know, add `--size large` or `--memory`.
+- Do not use it for dev servers, watchers or quick commands like `git status`.
+  They would hold their share for as long as they run.
+- It can wait up to 9 minutes. Give the command a longer time limit, or run it in
+  the background. Exit code 75 means nothing ran. Run the same command again
+  within 2 minutes to keep your place on the waitlist.
+- Exit code 125 means Sublet itself failed. Stop and tell the user what it
+  printed. Any other code comes from your command.
+- Do not set `-j` or other job counts yourself. Sublet sets them for cargo, make,
+  nextest and CMake. For xcodebuild, pass `-jobs "$SUBLET_CPU"`.

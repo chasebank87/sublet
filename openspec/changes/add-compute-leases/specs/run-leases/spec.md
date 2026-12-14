@@ -12,7 +12,7 @@
 - **THEN** the run's name is `cargo`, and inside a leased folder the project and name come from that lease
 
 ### Requirement: Exit codes
-`sublet run` SHALL exit with the command's code, or 128 plus the signal that ended it. It SHALL exit 75 when `--wait` ran out, `--no-wait` found no room or the run was taken off the waitlist; 125 when sublet failed; 126 when the command cannot run; 127 when it was not found; and 129, 130 or 143 when SIGHUP, SIGINT or SIGTERM withdrew a waiting run. When sublet chooses the code, its last stderr line SHALL say why.
+`sublet run` SHALL exit with the command's code, or 128 plus the signal that ended it. It SHALL exit 75 when `--wait` ran out, `--no-wait` found no room or the run was taken off the waitlist; 125 when sublet failed; 126 when the command cannot run; 127 when it was not found; and 129, 130, 131 or 143 when SIGHUP, SIGINT, SIGQUIT or SIGTERM withdrew a waiting run. When sublet chooses the code, its last stderr line SHALL say why.
 
 #### Scenario: Tests fail
 - **WHEN** the command exits 101

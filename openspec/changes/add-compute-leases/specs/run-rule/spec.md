@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: The rule covers runs
-The rule SHALL tell agents to put `sublet run --name NAME --` in front of builds, test suites and other heavy commands, with the same name as the folder lease, and not to use it for servers, watchers or quick commands.
+The rule SHALL tell agents to put `sublet run --name NAME --` in front of builds, test suites and other heavy commands, with the same name as the folder lease, or the tool's name when the lease is only for temporary files, and not to use it for servers, watchers or quick commands.
 
 #### Scenario: Printed rule
 - **WHEN** `sublet instructions` runs

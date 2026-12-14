@@ -48,15 +48,15 @@ We rejected "queue", which appears nowhere in sublet, "applications", which soun
 ### 3. The budget
 Each value can be changed with `sublet host set`, and `none` turns that check off.
 
-- Cores: `cpu = cores - max(2, ceil(cores / 8))`, using `hw.logicalcpu`. The cores held back leave room for macOS, the agents themselves and the user's apps.
-- Memory budget: `memory = RAM - max(8 GB, 25% of RAM)`. This caps how much runs may reserve between them.
+- Cores: `cpu = cores - max(2, ceil(cores / 8))`, using `hw.logicalcpu`, and at least 1. The cores held back leave room for macOS, the agents themselves and the user's apps. A 2-core Mac still runs one run at a time.
+- Memory budget: `memory = RAM - max(8 GB, 25% of RAM)`, and at least 1 GB. This caps how much runs may reserve between them. An 8 GB Mac still runs a small run.
 - Memory floor: `max(2 GB, 5% of RAM)`. Runs never count on this much of live free memory.
 - Per-run maximums: `max-cpu` and `max-memory` default to the whole budget. An agent can ask for less but not more, as with `lease --max`. A maximum set above the budget counts as the budget.
 
 There is no overbooking. Cores could be overbooked safely, but a CPU-bound build already uses every core it is told to.
 
 ### 4. Who may start
-A waiting run asks for `c` cores and `m` bytes. Each running or orphaned run `i` has granted cores `g_i`, an estimate `est_i` and its last measured footprint `live_i`. Free memory is `avail = (free + inactive + speculative + purgeable) * page size`, read from `host_statistics64`.
+A waiting run asks for `c` cores and `m` bytes. Each running or orphaned run `i` has granted cores `g_i`, an estimate `est_i` and its last measured footprint `live_i`. Free memory is `avail = (free + inactive) * page size`, read from `host_statistics64`. Its free count already holds the speculative pages, and purgeable pages sit in the active and inactive counts, so neither is added again.
 
 A run may start only when all of these pass:
 
@@ -119,7 +119,10 @@ The order of steps keeps a record from outliving its holder unseen. The run take
 
 Every admission pass, and every cleanup, checks each record whose `.lock` it can take:
 
-- A waiting run whose `sublet` process is gone is kept for 2 minutes and then deleted.
+- A waiting run whose `sublet` process is gone is kept for 2 minutes from when it last looked for room, and then deleted. Each pass sets the time of the run's `.lock` file, which wakes no other waiter, so a death that no pass noticed for a while does not keep the place longer.
+- A waiting run whose `sublet` process is stopped, such as by Ctrl-Z, holds its lock but makes no passes. Like a kept place, it holds up nobody, and it keeps its number for when it goes on. Cleanup tries `runs.lock` for a few seconds and leaves the runs for its next pass, so a process stopped while it holds the lock never stops cleanup.
+- A lock file that cannot be opened, such as one made by another user's `sublet`, counts as held, and a file that cannot be changed is left for the next pass, so one bad file never stops runs from starting.
+- Records from a later version are read: unknown fields are kept and a higher version is accepted, so both versions see each other's runs during an upgrade.
 - A running run whose `sublet` process is gone becomes orphaned while its command, or any process from its last sample, is still alive with the same start time. Only processes owned by the user count. It keeps counting at `max(estimate, live footprint)`, and admission measures those processes and their children itself. Checking the start time means a reused pid never keeps a run alive. Once none is left, the run is taken back.
 - A record that cannot be read is kept and listed, as bad folder records are. If its `.lock` is held, it counts at the default size, so a bad file cannot let in more than the Mac can take.
 - After a restart no lock is held and no group remains, so the first pass takes everything back.
@@ -152,7 +155,7 @@ Exit codes follow `env` and `timeout`, so an agent can tell sublet's results fro
 - the command's own code, or 128 plus the signal that killed it
 - 75 when `--wait` ran out, `--no-wait` found no room, or the run was taken off the waitlist
 - 125 when sublet itself failed, 126 when the command cannot run, 127 when it was not found
-- 129, 130 or 143 when SIGHUP, SIGINT or SIGTERM withdrew a waiting run
+- 129, 130, 131 or 143 when SIGHUP, SIGINT, SIGQUIT or SIGTERM withdrew a waiting run
 
 Once the command has started, sublet never stops it or changes its exit code because of its own failures. If a record write or a measurement fails, sublet says so on stderr and still exits with the command's code.
 
@@ -190,7 +193,7 @@ We rejected asking for one more core after a run used 80% of its grant. Cargo us
 `estimates.json` uses the same locked read-modify-write as `usage.json`, and a damaged file counts as empty. Only a finishing run writes it, outside `runs.lock`. A lost write only makes the next estimate weaker.
 
 ### 13. Settings
-`host.json` holds `cpu`, `memory`, `max_cpu`, `max_memory`, `default_cpu`, `default_memory` and `nice`. A missing field means the default, `null` means none, and 0 is refused, as with the `local` settings in `spaces.json`. It is a new file because `spaces.json` refuses unknown keys, so a new key there would break every older `sublet`.
+`host.json` holds `cpu`, `memory`, `max_cpu`, `max_memory`, `default_cpu`, `default_memory` and `nice`. A missing field means the default, `null` means none, and 0 is refused, as with the `local` settings in `spaces.json`. It is a new file because `spaces.json` refuses unknown keys, so a new key there would break every older `sublet`. For the same reason `host.json` keeps keys it does not know instead of refusing them, so `nice` from a later version does not break an earlier one.
 
 `nice` is off by default. A run with `--nice N` or a host `nice` setting gets that priority in the child before it starts. On by default, it would slow agents' builds even when the Mac is idle.
 
@@ -216,9 +219,10 @@ exit code through.
 
     dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" sublet run --name cargo -- cargo test
 
-- Give `sublet run` the same `--name` as the folder lease. Sublet learns how much
-  CPU and memory each name needs, so you do not need to say. For a first run you
-  know is heavy, add `--size large`.
+- Give `sublet run` the same `--name` as the folder lease, or the tool's name
+  when the lease is only for temporary files, such as `--name npm`. Sublet learns
+  how much CPU and memory each name needs, so you do not need to say. For a
+  first run you know is heavy, add `--size large`.
 - Do not use it for dev servers, watchers or quick commands like `git status`.
   They would hold their share for as long as they run.
 - It can wait up to 9 minutes. Give the command a longer time limit, or run it in
@@ -230,7 +234,7 @@ exit code through.
   nextest and CMake. For xcodebuild, pass `-jobs "$SUBLET_CPU"`.
 ```
 
-Each line gives a reason or an exit code, because agents act on what the rule says and nothing else.
+Each line gives a reason or an exit code, because agents act on what the rule says and nothing else. A `tmp` lease holds temporary files for many tools, so a run under it takes the tool's name instead. Otherwise `npm test` and `pytest` would share one estimate.
 
 ## Risks / Trade-offs
 

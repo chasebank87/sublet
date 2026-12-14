@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A budget from the Mac
-Sublet SHALL work out a budget of `cores - max(2, ceil(cores / 8))` cores and `RAM - max(8 GB, 25% of RAM)` of memory, and a memory floor of `max(2 GB, 5% of RAM)`, from `hw.logicalcpu` and `hw.memsize`. Each value SHALL be read with no child process.
+Sublet SHALL work out a budget of `cores - max(2, ceil(cores / 8))` cores, at least 1, and `RAM - max(8 GB, 25% of RAM)` of memory, at least 1 GB, and a memory floor of `max(2 GB, 5% of RAM)`, from `hw.logicalcpu` and `hw.memsize`. Each value SHALL be read with no child process.
 
 #### Scenario: A 16-core, 64 GB Mac
 - **WHEN** `sublet host` runs on a Mac with 16 cores and 64 GB and no settings

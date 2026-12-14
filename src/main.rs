@@ -15,25 +15,32 @@ macro_rules! warn {
 }
 
 mod access;
+mod admit;
 mod agent;
 mod blocked;
 mod brand;
 mod clock;
 mod duration;
 mod fallback;
+mod host;
 mod merge;
 mod notify;
 mod procs;
 mod run;
+mod runner;
+mod runs;
+mod runview;
 mod scan;
 mod scans;
 mod service;
 mod setup;
 mod space;
+mod stop;
 mod store;
 mod text;
 mod ui;
 mod usage;
+mod wake;
 
 use anyhow::{Result, anyhow, ensure};
 use clap::{Parser, Subcommand};
@@ -76,14 +83,19 @@ enum Commands {
     },
     /// List leases
     List,
-    /// Delete a leased folder now
+    /// Delete a leased folder now, or with --run, end a run
     #[command(group(clap::ArgGroup::new("which").required(true).args(["id", "name"])))]
     Release {
-        /// The ID shown by `sublet list`
+        /// The ID shown by `sublet list`, or with --run, the ticket shown by
+        /// `sublet runs`
         id: Option<String>,
-        /// The name of a lease in this project
+        /// The name of a lease in this project, or with --run, of its runs
         #[arg(long)]
         name: Option<String>,
+        /// End a run instead: its command gets SIGTERM, and SIGKILL 10s
+        /// later. A waiting run is taken off the waitlist. Folders stay
+        #[arg(long)]
+        run: bool,
     },
     /// Delete idle folders, and folders whose branch was merged
     Reap {
@@ -94,6 +106,10 @@ enum Commands {
         #[arg(long, requires = "dry_run")]
         explain: bool,
     },
+    /// Run a command once the Mac has room for it
+    Run(runner::Args),
+    /// List running and waiting runs
+    Runs,
     /// Delete folders unused for this long now, whatever their lifespan
     Terminate {
         /// How long a folder must be unused, such as 12h, 2d or 1w
@@ -114,6 +130,11 @@ enum Commands {
     /// Choose other disks for leased folders
     #[command(subcommand)]
     Space(SpaceCommand),
+    /// Show the cores and memory that runs may use
+    Host {
+        #[command(subcommand)]
+        command: Option<HostCommand>,
+    },
     /// Offer to add the rule or skill to agent files
     Setup {
         /// Only change this instruction file
@@ -198,6 +219,40 @@ enum SpaceCommand {
 }
 
 #[derive(Subcommand)]
+enum HostCommand {
+    /// Change the cores and memory that runs may use. Memory sizes count a
+    /// GB as 1024 MB, as macOS does
+    #[command(group(
+        clap::ArgGroup::new("what")
+            .required(true)
+            .multiple(true)
+            .args(["cpu", "memory", "max_cpu", "max_memory", "default_cpu", "default_memory"])
+    ))]
+    Set {
+        /// The cores that runs may hold at once, or `none` [default: all but
+        /// 2, or all but an eighth if that is more]
+        #[arg(long, value_parser = host::parse_cpu_limit)]
+        cpu: Option<host::Cores>,
+        /// The memory that runs may reserve at once, such as 48gb, or `none`
+        /// [default: all but 8gb, or all but a quarter if that is more]
+        #[arg(long, value_parser = host::parse_memory_limit)]
+        memory: Option<space::Limit>,
+        /// The most cores one run may have, or `none` [default: the budget]
+        #[arg(long, value_parser = host::parse_cpu_limit)]
+        max_cpu: Option<host::Cores>,
+        /// The most memory one run may reserve, or `none` [default: the budget]
+        #[arg(long, value_parser = host::parse_memory_limit)]
+        max_memory: Option<space::Limit>,
+        /// The cores of a run that does not say [default: 4]
+        #[arg(long, value_parser = host::parse_cpu)]
+        default_cpu: Option<u32>,
+        /// The memory of a run that does not say [default: 4gb]
+        #[arg(long, value_parser = host::parse_memory)]
+        default_memory: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
 enum NotifyCommand {
     /// Send messages to an ntfy topic
     Ntfy {
@@ -233,8 +288,23 @@ enum ServiceCommand {
 }
 
 fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // A usage error in `sublet run` must not look like the command's own
+        // exit code.
+        Err(e) if e.use_stderr() && env::args_os().nth(1).is_some_and(|a| a == "run") => {
+            let _ = e.print();
+            return ExitCode::from(runner::FAILED);
+        }
+        Err(e) => e.exit(),
+    };
+    // The command gets the caller's limits, not the raised one.
+    let command = match cli.command {
+        Commands::Run(args) => return ExitCode::from(runner::main(args)),
+        command => command,
+    };
     store::raise_file_limit();
-    match run(Cli::parse().command) {
+    match run(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e)
             if e.downcast_ref::<io::Error>()
@@ -328,7 +398,27 @@ fn run(command: Commands) -> Result<()> {
             Ok(())
         }
         Commands::List => list(&Store::open()?),
-        Commands::Release { id, name } => {
+        Commands::Release {
+            id,
+            name,
+            run: true,
+        } => {
+            let store = Store::open()?;
+            let which = match (id, name) {
+                (Some(ticket), _) => stop::Which::Ticket(ticket),
+                (None, name) => stop::Which::Name {
+                    project: store.project_of(&env::current_dir()?)?.0,
+                    name: name.unwrap_or_else(|| "default".into()),
+                },
+            };
+            let unicode = text::unicode();
+            for line in stop::release(store.root(), &which)? {
+                say!("{}", text::clean(&line, unicode));
+            }
+            Ok(())
+        }
+        Commands::Runs => runview::list(Store::open()?.root()),
+        Commands::Release { id, name, .. } => {
             let store = Store::open()?;
             let id = match (id, name) {
                 (Some(id), _) => id,
@@ -384,6 +474,29 @@ fn run(command: Commands) -> Result<()> {
             setup::run(file, yes, job)
         }
         Commands::Space(command) => space_command(&Store::open()?, command),
+        Commands::Host { command } => {
+            let store = Store::open()?;
+            if let Some(HostCommand::Set {
+                cpu,
+                memory,
+                max_cpu,
+                max_memory,
+                default_cpu,
+                default_memory,
+            }) = command
+            {
+                let change = host::Change {
+                    cpu,
+                    memory,
+                    max_cpu,
+                    max_memory,
+                    default_cpu,
+                    default_memory,
+                };
+                host::set(store.root(), change)?;
+            }
+            host::show(store.root())
+        }
         Commands::Service(ServiceCommand::Install) => service::install(Store::open()?.root()),
         Commands::Service(ServiceCommand::Status) => service::status(),
         Commands::Notify(command) => {
@@ -401,6 +514,7 @@ fn run(command: Commands) -> Result<()> {
             }
         }
         Commands::Service(ServiceCommand::Uninstall) => service::uninstall(),
+        Commands::Run(_) => unreachable!("handled in main"),
     }
 }
 
@@ -579,6 +693,25 @@ fn list(store: &Store) -> Result<()> {
             text::clean(&format!("{name}: {error:#}"), unicode)
         );
     }
+    // Runs come after the folders, which matter more here.
+    match runview::read(store.root()) {
+        Ok((runs, bad)) => {
+            if !runs.is_empty() {
+                writeln!(out, "\nRuns")?;
+                runview::print(&mut out, &runs, now, unicode)?;
+            }
+            for (name, error) in bad {
+                warn!(
+                    "sublet: {}",
+                    text::clean(&format!("{name}: {error:#}"), unicode)
+                );
+            }
+        }
+        Err(e) => warn!(
+            "sublet: could not list runs: {}",
+            text::clean(&format!("{e:#}"), unicode)
+        ),
+    }
     Ok(())
 }
 
@@ -615,6 +748,7 @@ fn preview(store: &Store, explain: bool) -> Result<()> {
             }
             Outcome::Busy { what, reason } => format!("would keep {what}: {reason}"),
             Outcome::Fresh { what, reason } if explain => format!("would keep {what}: {reason}"),
+            Outcome::TookBack { run, .. } => format!("would take back {}", run.describe()),
             Outcome::Unchecked(reason) => format!("could not check for merges: {reason}"),
             Outcome::Unavailable(reason) => reason,
             Outcome::LowSpace(reason) => reason,
@@ -677,6 +811,7 @@ fn reap(store: &Store) -> Result<()> {
                 line
             }
             Outcome::Busy { what, reason } => format!("kept {what}: {reason}"),
+            Outcome::TookBack { run, .. } => format!("took back {}", run.describe()),
             Outcome::Unchecked(reason) => {
                 let line = format!("could not check for merges: {reason}");
                 unchecked = Some(reason);

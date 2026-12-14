@@ -4,10 +4,10 @@
 
 Disposable storage for AI agents that cleans itself up when nobody is using it.
 
-Agents leave behind build output, test data, scratch databases and caches, often one copy for every worktree. Sublet gives them one rule: **worktrees hold code, and everything disposable goes in a leased folder.**
+Agents leave behind build output, test data, scratch databases and caches, often one copy for every worktree. Sublet gives them one rule: **worktrees hold code, and everything disposable goes in a leased folder.** When several agents build at once, `sublet run` makes their builds and tests take turns, so they don't slow the Mac down together.
 
 ```sh
-dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" cargo test
+dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" sublet run --name cargo -- cargo test
 ```
 
 - Each `lease` call prints the folder's path and restarts its idle clock.
@@ -15,7 +15,7 @@ dir=$(sublet lease --name cargo --idle 1d) && CARGO_TARGET_DIR="$dir" cargo test
 - Writing files or running programs in the folder also restarts the clock.
 - A scheduled job deletes folders unused for longer than their lifespan. It deletes only folders Sublet created, and skips folders your processes are using.
 
-Sublet does not run your tools. Anything that lets you choose a folder can use one.
+Sublet never changes a command's arguments or its folders. `sublet run` only waits for room, sets a few variables, and runs the command as given. Any tool that lets you choose a folder can use one.
 
 ## Install
 
@@ -41,6 +41,10 @@ After an upgrade, run `sublet setup --update`. It updates the rules and skills t
 | `sublet list` | Show every lease |
 | `sublet top` | Open the dashboard: `r` releases the selected folder, `e` changes its lifespan, `t` terminates folders unused for a time you enter |
 | `sublet release ID` or `--name NAME` | Delete a folder now |
+| `sublet run [--name NAME] [--cpu N] [--memory SIZE] [--size small\|medium\|large] [--wait 9m \| --no-wait] -- COMMAND` | Run a command once the Mac has room for it |
+| `sublet runs` | Show running and waiting runs. `sublet list` shows them too, after the folders |
+| `sublet release --run TICKET` or `--run --name NAME` | End a run, or take it off the waitlist |
+| `sublet host [set]` | Show or change the cores and memory that runs may use |
 | `sublet reap [--dry-run [--explain]]` | Delete idle and merged folders, or show what would happen and why |
 | `sublet terminate --idle 2d [--dry-run]` | Delete every folder unused for that long now, whatever its lifespan |
 | `sublet notify ntfy\|off\|status\|test` | Send a message when cleanup deletes folders |
@@ -52,6 +56,42 @@ After an upgrade, run `sublet setup --update`. It updates the rules and skills t
 Lifespans run from 15 minutes to 365 days, in `m`, `h`, `d`, `w` or `mo` (30 days). The default is 7 days. A lease whose project folder is gone is deleted an hour after its last use.
 
 Everything is stored in `~/.sublet`, unless you add a storage space. Set `SUBLET_HOME` to use another folder, which the service does not clean. The dashboard honors `NO_COLOR`, and `SUBLET_ASCII=1` turns off Unicode.
+
+## Runs
+
+```sh
+sublet run --name cargo -- cargo test
+```
+
+`sublet run` waits until the Mac has room for the command, then runs it with your input and output, and passes its exit code through. A run leases cores and memory while its command runs, and gives them back when it exits. It never writes to stdout.
+
+- The command gets its share of cores in `SUBLET_CPU`, `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL` and `MAKEFLAGS=-jN`, and its memory in MB in `SUBLET_MEMORY`. A variable you already set is kept. xcodebuild reads none of them, so pass it `-jobs "$SUBLET_CPU"`.
+- Sizes come from `--cpu` and `--memory`, or `--size small` (1 core, 1 GB), `medium` (4 cores, 4 GB) or `large` (8 cores, 12 GB). Without them, cargo, rustc and swift get half the cores and 8 GB, xcodebuild 8 cores and 12 GB, go and the JavaScript tools 4 cores and 4 GB, pytest 2 cores and 2 GB, and anything else the host default of 4 cores and 4 GB.
+- A run starts when its memory fits the budget beside the running runs, when free memory less what running runs may still grow into stays above a floor, and when at least half the cores it asked for are free. It gets the cores that are free, up to what it asked for. At warn memory pressure the floor doubles, and at critical nothing starts. When nothing else runs, the first run in line starts even if free memory looks short, and says so.
+- The waitlist is first come, first served. A small run (1 core and 1 GB at most) can go ahead while the first run in line has waited under 10 minutes. Runs with the same project and name start one at a time, because they usually share a folder.
+- `--wait` defaults to 9 minutes and takes whole `s`, `m` or `h`, up to `24h`. `--no-wait` starts now or not at all. A run that stops waiting keeps its place for 2 minutes, so running the same command again in that time does not go to the back.
+- Inside a run, `sublet run` joins the outer run's share instead of waiting for it.
+- The command stays in your process group, so a tool that kills the group stops it too. While it runs, Sublet ignores Ctrl-C and SIGQUIT, which reach the command through the group, and passes SIGTERM and SIGHUP on to it.
+- When `sublet` is killed but its command goes on, the run is orphaned and counts until the command's processes end. The next `sublet run` or cleanup takes it back then, and `reap.log` says so. `sublet release --run` ends it.
+
+Exit codes follow `env` and `timeout`. Whenever Sublet picks the code, its last line on stderr says why.
+
+| Code | Meaning |
+|---|---|
+| The command's own, or 128 plus the signal that ended it | The command ran |
+| 75 | Nothing ran: the wait ran out, `--no-wait` found no room, or the run was taken off the waitlist |
+| 125 | Sublet itself failed |
+| 126, 127 | The command cannot run, or was not found |
+| 129, 130, 131, 143 | SIGHUP, SIGINT, SIGQUIT or SIGTERM stopped a waiting run |
+
+### The budget
+
+```sh
+sublet host
+sublet host set --cpu 8 --memory 32gb
+```
+
+By default runs may hold all cores but 2, or all but an eighth if that is more, and all memory but 8 GB, or all but a quarter if that is more. The floor of free memory is 2 GB or 5% of memory, whichever is more. A 16-core, 64 GB Mac gets 14 cores, 48 GB and a 3.2 GB floor. `--max-cpu` and `--max-memory` cap one run, and `--default-cpu` and `--default-memory` size a run that says nothing. Each takes `none` to turn it off, where that makes sense. Memory sizes count a GB as 1024 MB, as macOS does. The settings are in `~/.sublet/host.json`.
 
 ## Delete after a merge
 
@@ -163,6 +203,11 @@ Sublet sends one [ntfy](https://ntfy.sh) message after a cleanup that deleted fo
 - **Older versions cannot read newer records.** Sublet 0.1.0 cannot read records with an agent, a merge setting or a storage space, and `lease` fails for them after a downgrade. Older versions cannot read records with `max`, or a `spaces.json` with `local` settings, a space `max` or a space `min_free`. Older `sublet service status` cannot read a run where more than one place was low on space. Each keeps the folders it cannot read. Restart `sublet top` after an upgrade.
 - **A sandboxed agent needs write access to `~/.sublet`, and to each storage space.** Without the latter it uses the next space.
 - **Output an agent does not lease is not managed.**
+- **Memory is a budget, not a cap.** macOS cannot cap another process's memory, so a run that grows past its size can still make the Mac swap.
+- **Tools that ignore job counts use every core.** Examples are xcodebuild without `-jobs`, many test runners, and Docker builds.
+- **Some memory is not counted.** Processes that leave the command's process tree, and memory inside Docker, Colima or Simulator virtual machines, do not count toward a run. They still lower free memory.
+- **Older versions do not see runs.** Sublet 0.3.0 and earlier ignore `runs/`, `host.json` and `estimates.json`, so an older `sublet top` or `sublet list` shows no runs.
+- **Work outside `sublet run` does not wait.** Only its memory counts, through free memory.
 
 ## License
 
