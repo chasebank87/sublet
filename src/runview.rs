@@ -47,21 +47,24 @@ pub fn read(root: &Path) -> Result<(Vec<Shown>, BadRecords)> {
     read_with(root, |runs| {
         runs.try_lock(std::time::Duration::from_secs(5))
     })?
+    .map(|(shown, bad, _)| (shown, bad))
     .ok_or_else(runs::busy)
 }
 
 /// Like `read`, but only if `runs.lock` is free now. None means it is busy.
 /// The dashboard reads runs this way, so drawing never waits on the lock.
-pub fn read_now(root: &Path) -> Result<Option<(Vec<Shown>, BadRecords)>> {
+/// The count is of the unreadable records a live `sublet` still holds,
+/// which an admission pass counts at the default size.
+pub fn read_now(root: &Path) -> Result<Option<(Vec<Shown>, BadRecords, usize)>> {
     read_with(root, Runs::lock_now)
 }
 
 fn read_with(
     root: &Path,
     lock: impl FnOnce(&Runs) -> Result<Option<runs::Guard>>,
-) -> Result<Option<(Vec<Shown>, BadRecords)>> {
+) -> Result<Option<(Vec<Shown>, BadRecords, usize)>> {
     if !root.join(runs::DIR).is_dir() {
-        return Ok(Some((Vec::new(), Vec::new())));
+        return Ok(Some((Vec::new(), Vec::new(), 0)));
     }
     let runs = Runs::open(root)?;
     let Some(lock) = lock(&runs)? else {
@@ -84,6 +87,7 @@ fn read_with(
         };
         shown.push(Shown { run, status });
     }
+    let held_bad = runs.count_held(&lock, &bad);
     drop(lock);
     shown.sort_by_key(|shown| {
         let rank = match shown.status {
@@ -100,7 +104,7 @@ fn read_with(
             *at = place;
         }
     }
-    Ok(Some((shown, bad)))
+    Ok(Some((shown, bad, held_bad)))
 }
 
 /// Writes one block per run.
@@ -199,6 +203,17 @@ mod tests {
     use super::*;
     use crate::{host::GB, procs::Proc, runs::Ask, scan};
     use std::{fs, process::Command};
+
+    #[test]
+    fn an_unreadable_record_with_no_sublet_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        Runs::open(dir.path()).unwrap();
+        let record = dir.path().join(runs::DIR).join("0123456789abcdef.json");
+        fs::write(record, "not json").unwrap();
+        let (shown, bad, held) = read_now(dir.path()).unwrap().unwrap();
+        assert!(shown.is_empty());
+        assert_eq!((bad.len(), held), (1, 0));
+    }
 
     fn ask(project: &str, name: &str, cpu: u32) -> Ask {
         Ask {

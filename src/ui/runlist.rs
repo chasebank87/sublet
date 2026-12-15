@@ -38,7 +38,8 @@ const BUSY_READS: u32 = 3;
 /// What one read found. A part that could not be read is `None`, and the
 /// table keeps showing the last one.
 pub(super) struct Snapshot {
-    pub runs: Option<(Vec<Shown>, usize)>,
+    /// The runs, the unreadable records and those of them still held.
+    pub runs: Option<(Vec<Shown>, usize, usize)>,
     pub host: Option<Host>,
     pub error: Option<String>,
     /// `runs.lock` stayed busy, so the runs were not read.
@@ -51,8 +52,8 @@ pub(super) fn read(root: &Path) -> Snapshot {
     let mut runs = None;
     for _ in 0..TRIES {
         match runview::read_now(root) {
-            Ok(Some((shown, bad))) => {
-                runs = Some((shown, bad.len()));
+            Ok(Some((shown, bad, held_bad))) => {
+                runs = Some((shown, bad.len(), held_bad));
                 break;
             }
             Ok(None) => thread::sleep(TRY_AGAIN),
@@ -109,6 +110,9 @@ pub(super) struct Board {
     runs: Option<Vec<Shown>>,
     /// Records that cannot be read.
     bad: usize,
+    /// Those of them whose `sublet` still holds their lock, which a pass
+    /// counts at the default size.
+    held_bad: usize,
     host: Option<Host>,
     error: Option<String>,
     /// Reads in a row that found `runs.lock` busy.
@@ -204,6 +208,7 @@ impl Board {
         Self {
             runs: None,
             bad: 0,
+            held_bad: 0,
             host: None,
             error: None,
             busy: 0,
@@ -214,9 +219,10 @@ impl Board {
 
     pub fn update(&mut self, snapshot: Snapshot) {
         let row = self.row();
-        if let Some((runs, bad)) = snapshot.runs {
+        if let Some((runs, bad, held_bad)) = snapshot.runs {
             self.runs = Some(runs);
             self.bad = bad;
+            self.held_bad = held_bad;
         }
         if let Some(host) = snapshot.host {
             self.host = Some(host);
@@ -458,7 +464,7 @@ impl Board {
                 _ => Some(shown.run.clone()),
             })
             .collect();
-        let decision = admit::decide(run, &runs, self.bad, &host, now);
+        let decision = admit::decide(run, &runs, self.held_bad, &host, now);
         match decision {
             Decision::Start { .. } => "It has room, and starts at its next check.".into(),
             Decision::Wait(_) => {
@@ -558,7 +564,7 @@ impl Board {
     #[cfg(test)]
     pub fn set(&mut self, runs: Vec<Shown>, host: Option<Host>) {
         self.update(Snapshot {
-            runs: Some((runs, 0)),
+            runs: Some((runs, 0, 0)),
             host,
             error: None,
             busy: false,
@@ -577,7 +583,7 @@ mod tests {
         // Looking creates no runs folder.
         let snapshot = read(dir.path());
         assert_eq!(
-            snapshot.runs.map(|(runs, bad)| (runs.len(), bad)),
+            snapshot.runs.map(|(runs, bad, _)| (runs.len(), bad)),
             Some((0, 0))
         );
         assert!(!snapshot.busy);

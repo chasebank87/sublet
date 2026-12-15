@@ -7,11 +7,11 @@
 //! here cannot cause a deletion.
 
 use crate::store::{Folder, Store, write_atomic};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::Mutex,
@@ -22,6 +22,8 @@ const FILE: &str = "scans.json";
 /// Held while the file is read and replaced, so that two writers keep each
 /// other's walks.
 const LOCK: &str = "scans.lock";
+/// How long a save waits for another writer.
+const LOCK_LIMIT: Duration = Duration::from_secs(2);
 const VERSION: u32 = 1;
 
 /// One finished walk.
@@ -56,16 +58,34 @@ pub fn load(root: &Path) -> BTreeMap<String, Saved> {
         .unwrap_or_default()
 }
 
-/// Adds `walks` to the saved walks, keeping the later walk of each lease,
-/// and forgets leases that are not in `live`.
-pub fn save(root: &Path, walks: BTreeMap<String, Saved>, live: &HashSet<&str>) -> Result<()> {
+/// Adds `walks` to the saved walks, keeping the later walk of each lease.
+/// It forgets leases that are not in `live`, the writer's list from
+/// `listed_at`, unless their walk was saved since: another writer may have
+/// listed a newer lease.
+pub fn save(
+    root: &Path,
+    walks: BTreeMap<String, Saved>,
+    live: &HashSet<&str>,
+    listed_at: u64,
+) -> Result<()> {
     let lock = File::options()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
         .open(root.join(LOCK))?;
-    lock.lock()?;
+    // A writer that was stopped while it held the lock must not hold up
+    // scheduled cleanup or the dashboard. Only a head start is lost.
+    let give_up = Instant::now() + LOCK_LIMIT;
+    while let Err(e) = lock.try_lock() {
+        match e {
+            TryLockError::WouldBlock if Instant::now() < give_up => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            TryLockError::WouldBlock => bail!("{LOCK} stayed busy"),
+            TryLockError::Error(e) => return Err(e.into()),
+        }
+    }
     let mut leases = load(root);
     for (id, walk) in walks {
         match leases.get(&id) {
@@ -75,7 +95,7 @@ pub fn save(root: &Path, walks: BTreeMap<String, Saved>, live: &HashSet<&str>) -
             }
         }
     }
-    leases.retain(|id, _| live.contains(id.as_str()));
+    leases.retain(|id, walk| live.contains(id.as_str()) || walk.at > listed_at);
     let file = SavedFile {
         version: VERSION,
         leases,
@@ -89,6 +109,7 @@ pub fn save(root: &Path, walks: BTreeMap<String, Saved>, live: &HashSet<&str>) -
 /// not hold up the small ones, and then what is left of the budget.
 pub fn warm(store: &Store, budget: Duration, quick: Duration) -> Result<usize> {
     let deadline = Instant::now() + budget;
+    let listed_at = crate::scan::now();
     let (leases, _) = store.list()?;
     let saved = load(store.root());
     // A disk that does not answer would make each of its folders wait.
@@ -155,7 +176,7 @@ pub fn warm(store: &Store, budget: Duration, quick: Duration) -> Result<usize> {
     let count = found.len();
     if count > 0 {
         let live = leases.iter().map(|lease| lease.id.as_str()).collect();
-        save(store.root(), found, &live)?;
+        save(store.root(), found, &live, listed_at)?;
     }
     Ok(count)
 }
@@ -181,6 +202,7 @@ mod tests {
             dir.path(),
             BTreeMap::from([("a".to_string(), saved)]),
             &live,
+            100,
         )
         .unwrap();
         assert_eq!(load(dir.path())["a"], saved);
@@ -207,17 +229,36 @@ mod tests {
         };
         let live = HashSet::from(["a", "b", "c"]);
         let one = BTreeMap::from([("a".to_string(), walk(10)), ("b".to_string(), walk(20))]);
-        save(dir.path(), one, &live).unwrap();
+        save(dir.path(), one, &live, 100).unwrap();
         // A dashboard that loaded earlier saves an older walk of b, and a.
         let two = BTreeMap::from([("b".to_string(), walk(5)), ("c".to_string(), walk(30))]);
-        save(dir.path(), two, &live).unwrap();
+        save(dir.path(), two, &live, 100).unwrap();
         let saved = load(dir.path());
         assert_eq!(saved["a"], walk(10));
         assert_eq!(saved["b"], walk(20));
         assert_eq!(saved["c"], walk(30));
         // Leases that are gone are forgotten.
-        save(dir.path(), BTreeMap::new(), &HashSet::from(["c"])).unwrap();
+        save(dir.path(), BTreeMap::new(), &HashSet::from(["c"]), 100).unwrap();
         assert_eq!(load(dir.path()).keys().collect::<Vec<_>>(), ["c"]);
+        // A walk saved after a writer listed its leases is kept, because the
+        // lease may be newer than that list.
+        let d = BTreeMap::from([("d".to_string(), walk(150))]);
+        save(dir.path(), d, &HashSet::from(["c", "d"]), 120).unwrap();
+        save(dir.path(), BTreeMap::new(), &HashSet::from(["c"]), 120).unwrap();
+        assert_eq!(load(dir.path()).keys().collect::<Vec<_>>(), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_busy_lock_skips_the_save_instead_of_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = File::create(dir.path().join(LOCK)).unwrap();
+        held.lock().unwrap();
+        let start = Instant::now();
+        let walks = BTreeMap::new();
+        assert!(save(dir.path(), walks, &HashSet::new(), 0).is_err());
+        assert!(start.elapsed() < LOCK_LIMIT + Duration::from_secs(2));
+        drop(held);
+        assert!(save(dir.path(), BTreeMap::new(), &HashSet::new(), 0).is_ok());
     }
 
     #[test]
@@ -251,7 +292,7 @@ mod tests {
         fs::remove_file(store.root().join(FILE)).unwrap();
         let live = HashSet::from([a.id.as_str(), b.id.as_str()]);
         let walks = BTreeMap::from([(a.id.clone(), saved[&a.id]), (b.id.clone(), old)]);
-        save(store.root(), walks, &live).unwrap();
+        save(store.root(), walks, &live, 0).unwrap();
         assert_eq!(warm(&store, budget, quick).unwrap(), 1);
         assert_eq!(load(store.root())[&b.id].folder, store.folder(&b).unwrap());
     }

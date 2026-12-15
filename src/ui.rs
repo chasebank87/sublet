@@ -1621,6 +1621,9 @@ struct Schedule {
     saved_at: Option<Instant>,
     /// The saved walks are not shown yet.
     loaded: bool,
+    /// When this pass listed the leases, in Unix seconds. Walks that another
+    /// writer saved since are kept, even of leases this list lacks.
+    listed_at: u64,
 }
 
 #[derive(Clone)]
@@ -1674,6 +1677,7 @@ impl Schedule {
             unsaved: false,
             saved_at: None,
             loaded: false,
+            listed_at: 0,
         }
     }
 
@@ -1704,13 +1708,14 @@ impl Schedule {
             })
             .collect();
         // Only a head start is lost if this fails.
-        let _ = scans::save(store.root(), saved, &ids);
+        let _ = scans::save(store.root(), saved, &ids, self.listed_at);
         self.unsaved = false;
         self.saved_at = Some(Instant::now());
     }
 }
 
 fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> Result<(), Closed> {
+    schedule.listed_at = scan::now();
     let Ok((leases, _)) = store.list() else {
         return Ok(());
     };
@@ -3323,7 +3328,7 @@ mod tests {
     /// What a read of the runs found.
     fn snapshot(runs: Vec<runview::Shown>, pressure: Pressure) -> Update {
         Update::Runs(Box::new(runlist::Snapshot {
-            runs: Some((runs, 0)),
+            runs: Some((runs, 0, 0)),
             host: Some(host(pressure)),
             error: None,
             busy: false,
@@ -3827,7 +3832,7 @@ mod tests {
         );
         app.message.clear();
         app.update(Update::Runs(Box::new(runlist::Snapshot {
-            runs: Some((runs_list(app.now), 2)),
+            runs: Some((runs_list(app.now), 2, 0)),
             host: Some(host(Pressure::Normal)),
             error: Some("read runs: broken".into()),
             busy: false,
@@ -3956,7 +3961,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         let listed = |root: &Path| {
-            let (shown, _) = runlist::read(root).runs.unwrap();
+            let (shown, _, _) = runlist::read(root).runs.unwrap();
             shown.iter().any(|shown| shown.run.ticket == ticket)
         };
         assert!(listed(dir.path()));
