@@ -42,15 +42,31 @@ pub struct Shown {
 /// Every run, in the order they are shown, with records that cannot be read
 /// listed apart. Looking creates nothing.
 pub fn read(root: &Path) -> Result<(Vec<Shown>, BadRecords)> {
-    if !root.join(runs::DIR).is_dir() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let runs = Runs::open(root)?;
     // A process stopped while it holds the lock must not hold up `sublet
     // list`, which shows folders first.
-    let lock = runs
-        .try_lock(std::time::Duration::from_secs(5))?
-        .ok_or_else(runs::busy)?;
+    read_with(root, |runs| {
+        runs.try_lock(std::time::Duration::from_secs(5))
+    })?
+    .ok_or_else(runs::busy)
+}
+
+/// Like `read`, but only if `runs.lock` is free now. None means it is busy.
+/// The dashboard reads runs this way, so drawing never waits on the lock.
+pub fn read_now(root: &Path) -> Result<Option<(Vec<Shown>, BadRecords)>> {
+    read_with(root, Runs::lock_now)
+}
+
+fn read_with(
+    root: &Path,
+    lock: impl FnOnce(&Runs) -> Result<Option<runs::Guard>>,
+) -> Result<Option<(Vec<Shown>, BadRecords)>> {
+    if !root.join(runs::DIR).is_dir() {
+        return Ok(Some((Vec::new(), Vec::new())));
+    }
+    let runs = Runs::open(root)?;
+    let Some(lock) = lock(&runs)? else {
+        return Ok(None);
+    };
     let (all, bad) = runs.list()?;
     let now = crate::scan::now();
     let mut shown = Vec::new();
@@ -84,7 +100,7 @@ pub fn read(root: &Path) -> Result<(Vec<Shown>, BadRecords)> {
             *at = place;
         }
     }
-    Ok((shown, bad))
+    Ok(Some((shown, bad)))
 }
 
 /// Writes one block per run.
@@ -150,7 +166,7 @@ pub fn print(out: &mut impl io::Write, shown: &[Shown], now: u64, unicode: bool)
 }
 
 /// Such as `40s`, `12m` or `3h 4m`.
-fn ago(seconds: u64) -> String {
+pub fn ago(seconds: u64) -> String {
     match seconds {
         s if s < 60 => format!("{s}s"),
         s => duration::format(s),

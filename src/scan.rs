@@ -191,6 +191,10 @@ mod bulk {
     const EXTENDED: u32 = ATTR_CMNEXT_PRIVATESIZE | ATTR_CMNEXT_EXT_FLAGS;
     /// Room for about a thousand entries per call.
     const BUFFER: usize = 128 << 10;
+    /// Room for about 250 entries, for a walk with a deadline. On a busy disk
+    /// a call can wait for each entry, and the deadline is checked between
+    /// calls.
+    const SHORT_BUFFER: usize = 32 << 10;
     const THREADS: usize = 8;
 
     /// What `walk` reads from `lstat` for one entry.
@@ -341,9 +345,16 @@ mod bulk {
         let dev = top.dev() as i32;
         let mut tally = Tally::default();
         tally.scan.see(top.ctime(), now);
-        let mut buf = vec![0; BUFFER];
+        let size = if deadline.is_some() {
+            SHORT_BUFFER
+        } else {
+            BUFFER
+        };
+        let mut buf = vec![0; size];
         let mut dirs = Vec::new();
-        read(root, true, dev, now, &mut buf, &mut tally, &mut dirs)?;
+        read(
+            root, true, dev, now, deadline, &mut buf, &mut tally, &mut dirs,
+        )?;
         if dirs.is_empty() {
             return Ok(tally.finish());
         }
@@ -362,11 +373,12 @@ mod bulk {
                 .map(|_| {
                     s.spawn(|| {
                         let mut tally = Tally::default();
-                        let mut buf = vec![0; BUFFER];
+                        let mut buf = vec![0; size];
                         while let Some(dir) = queue.take() {
                             let mut found = Vec::new();
-                            let read =
-                                read(&dir, false, dev, now, &mut buf, &mut tally, &mut found);
+                            let read = read(
+                                &dir, false, dev, now, deadline, &mut buf, &mut tally, &mut found,
+                            );
                             queue.done(read.map(|()| found));
                         }
                         tally
@@ -390,12 +402,16 @@ mod bulk {
     }
 
     /// Reads one folder's entries into `tally` and lists its subfolders in
-    /// `dirs`. A subfolder that is gone is skipped, as in `walk`.
+    /// `dirs`. A subfolder that is gone is skipped, as in `walk`. A folder
+    /// with many entries on a slow disk can take many seconds, so `deadline`
+    /// is checked after each batch of entries, not only between folders.
+    #[allow(clippy::too_many_arguments)]
     fn read(
         dir: &Path,
         top: bool,
         dev: i32,
         now: u64,
+        deadline: Option<Instant>,
         buf: &mut [u8],
         tally: &mut Tally,
         dirs: &mut Vec<PathBuf>,
@@ -436,6 +452,9 @@ mod bulk {
             }
             if count == 0 {
                 return Ok(());
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(super::TooSlow.into());
             }
             let mut at = 0;
             for _ in 0..count {
@@ -664,6 +683,19 @@ mod tests {
                     .set_modified(at(mtime)),
             )
             .unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn the_deadline_counts_within_one_folder() {
+        // A folder with no subfolders used to be read whole, however late.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..50 {
+            fs::write(dir.path().join(format!("f{i}")), "x").unwrap();
+        }
+        let past = std::time::Instant::now();
+        let error = scan_until(dir.path(), now(), past).unwrap_err();
+        assert!(is_too_slow(&error));
     }
 
     #[test]

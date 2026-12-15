@@ -1,10 +1,15 @@
 //! The dashboard.
 
+mod runlist;
+
 use crate::{
     blocked, brand, duration,
     merge::GitHub,
-    procs, scan, scans,
+    procs,
+    runs::State,
+    scan, scans,
     space::{self, LOCAL},
+    stop,
     store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store, Target},
     text,
 };
@@ -138,6 +143,8 @@ struct Item {
     last: Option<Measure>,
     /// Why the latest measure failed, if it did.
     problem: Option<String>,
+    /// `last` is a saved walk shown before processes were listed.
+    pending: bool,
 }
 
 impl Item {
@@ -182,6 +189,7 @@ impl Item {
     fn status(&self, now: u64) -> Status {
         match (&self.last, &self.problem) {
             (None, None) => Status::Checking,
+            (Some(_), None) if self.pending => Status::Checking,
             (None, Some(_)) => Status::Unreadable,
             // An old size cannot show that a folder is due.
             (Some(_), Some(_)) => Status::Stale,
@@ -224,6 +232,9 @@ enum Update {
     /// The leases that exist, before their folders are measured.
     Leases(Vec<Shown>, usize),
     Measured(String, Folder, Result<Measure, String>),
+    /// Walks saved by an earlier dashboard or by cleanup, shown while
+    /// processes are listed.
+    Saved(Vec<(String, Folder, Measure)>),
     /// The spaces in the order they are tried, the sublet folder last.
     Places(Vec<Place>),
     /// Spaces that macOS keeps from an agent's app, one line each.
@@ -235,6 +246,16 @@ enum Update {
     /// Why records or processes cannot be read, if they cannot.
     ListError(Option<String>),
     ProcessError(Option<String>),
+    /// The run records and host numbers.
+    Runs(Box<runlist::Snapshot>),
+}
+
+/// What the table lists. `w` switches between them, so the minimum size
+/// still holds.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Listing {
+    Folders,
+    Runs,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -316,6 +337,25 @@ enum Dialog {
     /// they are counted, with no tally, so that no key pressed before the
     /// count is shown can confirm it.
     Terminate { idle: u64, tally: Option<Tally> },
+    /// Confirms ending a run, or taking it off the waitlist when it has not
+    /// started.
+    EndRun {
+        ticket: String,
+        what: String,
+        ending: Ending,
+    },
+}
+
+/// What `r` does to a run, by the state it showed when the dialog opened.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ending {
+    /// Its command and the processes under it get SIGTERM.
+    Run,
+    /// It is taken off the waitlist. One that started since keeps running,
+    /// because the user did not agree to end it.
+    Waitlist,
+    /// Its processes are gone, so only its record is taken back.
+    Gone,
 }
 
 #[derive(PartialEq, Debug)]
@@ -328,6 +368,8 @@ enum Action {
     Preview(u64),
     /// Deletes the folders that a preview counted, if they are still due.
     Terminate(u64, Tally),
+    /// Ends the run with this ticket, as `sublet release --run` does.
+    EndRun(String, Ending),
 }
 
 /// What `sublet terminate --idle` deletes, or would delete.
@@ -438,9 +480,13 @@ struct App {
     list_error: Option<String>,
     process_error: Option<String>,
     blocked: Vec<String>,
+    /// Saved walks by lease ID, for leases listed after they arrive.
+    saved: HashMap<String, (Folder, Measure)>,
     now: u64,
     /// Only the resize message is visible.
     small: bool,
+    table: Listing,
+    board: runlist::Board,
 }
 
 impl App {
@@ -461,8 +507,11 @@ impl App {
             list_error: None,
             process_error: None,
             blocked: Vec::new(),
+            saved: HashMap::new(),
             now: scan::now(),
             small: false,
+            table: Listing::Folders,
+            board: runlist::Board::new(),
         }
     }
 
@@ -479,14 +528,25 @@ impl App {
                     .into_iter()
                     .map(|shown| {
                         // A new folder has not been measured.
-                        let (last, problem) = old
+                        let old = old
                             .remove(&shown.lease.id)
-                            .filter(|item| item.shown.folder == shown.folder)
-                            .map_or((None, None), |item| (item.last, item.problem));
+                            .filter(|item| item.shown.folder == shown.folder);
+                        let saved = || {
+                            let (folder, measure) = self.saved.get(&shown.lease.id)?;
+                            (*folder == shown.folder).then(|| measure.clone())
+                        };
+                        let (last, problem, pending) = match old {
+                            Some(item) => (item.last, item.problem, item.pending),
+                            None => match saved() {
+                                Some(measure) => (Some(measure), None, true),
+                                None => (None, None, false),
+                            },
+                        };
                         Item {
                             shown,
                             last,
                             problem,
+                            pending,
                         }
                     })
                     .collect();
@@ -499,6 +559,7 @@ impl App {
                 let same = |i: &&mut Item| i.lease().id == id && i.shown.folder == folder;
                 // A folder that was replaced meanwhile is measured next time.
                 if let Some(item) = self.items.iter_mut().find(same) {
+                    item.pending = false;
                     match measure {
                         Ok(measure) => {
                             item.last = Some(measure);
@@ -507,6 +568,20 @@ impl App {
                         // The last good size stays, marked stale.
                         Err(error) => item.problem = Some(error),
                     }
+                }
+                self.arrange(row);
+            }
+            Update::Saved(saved) => {
+                let row = self.row();
+                for (id, folder, measure) in saved {
+                    let fresh = |i: &&mut Item| {
+                        i.lease().id == id && i.shown.folder == folder && i.last.is_none()
+                    };
+                    if let Some(item) = self.items.iter_mut().find(fresh) {
+                        item.last = Some(measure.clone());
+                        item.pending = true;
+                    }
+                    self.saved.insert(id, (folder, measure));
                 }
                 self.arrange(row);
             }
@@ -553,6 +628,7 @@ impl App {
             }
             Update::ListError(error) => self.list_error = error,
             Update::ProcessError(error) => self.process_error = error,
+            Update::Runs(snapshot) => self.board.update(*snapshot),
         }
     }
 
@@ -572,6 +648,9 @@ impl App {
     fn note(&self) -> String {
         if !self.message.is_empty() {
             return self.message.clone();
+        }
+        if self.table == Listing::Runs {
+            return self.board.note(self.now, self.theme.unicode);
         }
         if let Some(error) = &self.list_error {
             return error.clone();
@@ -876,6 +955,34 @@ impl App {
                 (KeyCode::Char('y' | 'Y'), Some(tally)) => return Action::Terminate(idle, tally),
                 (_, tally) => self.dialog = Some(Dialog::Terminate { idle, tally }),
             },
+            Some(Dialog::EndRun {
+                ticket,
+                what,
+                ending,
+            }) => match key.code {
+                KeyCode::Char('y' | 'Y') => return Action::EndRun(ticket, ending),
+                KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => {}
+                _ => {
+                    self.dialog = Some(Dialog::EndRun {
+                        ticket,
+                        what,
+                        ending,
+                    })
+                }
+            },
+            None if self.table == Listing::Runs => match key.code {
+                KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+                KeyCode::Up | KeyCode::Char('k') => self.board.step(-1),
+                KeyCode::Down | KeyCode::Char('j') => self.board.step(1),
+                KeyCode::PageUp => self.board.step(-10),
+                KeyCode::PageDown => self.board.step(10),
+                KeyCode::Home => self.board.step(isize::MIN),
+                KeyCode::End => self.board.step(isize::MAX),
+                KeyCode::Char('s') => self.board.next_sort(),
+                KeyCode::Char('w') => self.table = Listing::Folders,
+                KeyCode::Char('r') => self.dialog = self.board.dialog(self.theme.unicode),
+                _ => {}
+            },
             None => {
                 let chosen = self.index().map(|i| &self.items[i].shown);
                 match key.code {
@@ -901,6 +1008,7 @@ impl App {
                         }
                         self.arrange(None);
                     }
+                    KeyCode::Char('w') => self.table = Listing::Runs,
                     KeyCode::Tab if self.view == View::Space => self.turn(true),
                     KeyCode::BackTab if self.view == View::Space => self.turn(false),
                     KeyCode::Char('r') => {
@@ -956,11 +1064,23 @@ impl App {
         }
         let note = self.note();
         let note = text::clean(&note, self.theme.unicode);
-        let width = Line::raw(note.as_str()).width();
-        let note = Paragraph::new(note).wrap(Wrap { trim: true });
         // Wrapping at words leaves gaps, so allow for one more line.
-        let lines = width.div_ceil(usize::from(area.width));
-        let height = (lines + usize::from(lines > 1)).clamp(1, 4) as u16;
+        let lines_of = |text: &str| {
+            let lines = Line::raw(text).width().div_ceil(usize::from(area.width));
+            lines + usize::from(lines > 1)
+        };
+        let mut height = lines_of(&note).clamp(1, 4);
+        let mut text = Vec::new();
+        // A line about memory pressure comes before the note on runs.
+        if self.table == Listing::Runs
+            && let Some(pressure) = self.board.pressure(self.theme)
+        {
+            height += lines_of(&pressure.to_string()).max(1);
+            text.push(pressure);
+        }
+        text.push(Line::raw(note));
+        let height = height.min(6) as u16;
+        let note = Paragraph::new(text).wrap(Wrap { trim: true });
         let [header, body, message, keys] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(3),
@@ -969,7 +1089,9 @@ impl App {
         ])
         .areas(area);
         self.render_header(frame, header);
-        if self.items.is_empty() {
+        if self.table == Listing::Runs {
+            self.board.render(frame, body, self.theme, self.now);
+        } else if self.items.is_empty() {
             self.render_empty(frame, body);
         } else {
             self.render_table(frame, body);
@@ -989,20 +1111,54 @@ impl App {
         // arrows.
         let sort = self.sort.label();
         let view = self.view.label();
-        let choices = [
-            format!(
-                " {arrows} select  {tab}r release  e lifespan  t terminate  s sort:{sort}  \
-                 f free:{view}  q quit"
-            ),
-            format!(
-                " {arrows} select  {tab}r release  e lifespan  t terminate  s sort  f free  q quit"
-            ),
-            format!(" {arrows}  {tab}r release  e lifespan  t term  s sort  f free  q quit"),
-            format!(" {arrows}  r release  e lifespan  t term  s sort  f free  q quit"),
-            " r release  e lifespan  t term  s sort  f free  q quit".into(),
-        ];
+        let choices = match self.table {
+            Listing::Folders => {
+                let mut choices = vec![
+                    format!(
+                        " {arrows} select  {tab}w runs  r release  e lifespan  t terminate  \
+                     s sort:{sort}  f free:{view}  q quit"
+                    ),
+                    format!(
+                        " {arrows} select  {tab}w runs  r release  e lifespan  t term  \
+                     s sort:{sort}  f free:{view}  q quit"
+                    ),
+                    format!(
+                        " {arrows} select  {tab}w runs  r release  e lifespan  t terminate  s sort  \
+                     f free  q quit"
+                    ),
+                    format!(
+                        " {arrows}  {tab}w runs  r release  e lifespan  t term  s sort  f free  q quit"
+                    ),
+                    format!(
+                        " {arrows}  w runs  r release  e lifespan  t term  s sort  f free  q quit"
+                    ),
+                    " w runs  r release  e lifespan  t term  s sort  f free  q quit".into(),
+                    " w runs  r release  e life  t term  s sort  f free  q quit".into(),
+                ];
+                // With one space shown, `tab` matters more than `w`.
+                if self.view == View::Space {
+                    choices.insert(
+                        4,
+                        format!(
+                            " {arrows}  {tab}r release  e lifespan  t term  s sort  f free  q quit"
+                        ),
+                    );
+                }
+                choices
+            }
+            Listing::Runs => {
+                let sort = self.board.sort.label();
+                vec![
+                    format!(" {arrows} select  w folders  r end run  s sort:{sort}  q quit"),
+                    format!(" {arrows} select  w folders  r end run  s sort  q quit"),
+                    format!(" {arrows}  w folders  r end run  s sort  q quit"),
+                    " w folders  r end run  s sort  q quit".into(),
+                ]
+            }
+        };
         let fits = |help: &&String| Line::raw(help.as_str()).width() <= usize::from(area.width);
-        let help = choices.iter().find(fits).unwrap_or(&choices[4]).clone();
+        let last = choices.last().cloned().unwrap_or_default();
+        let help = choices.iter().find(fits).cloned().unwrap_or(last);
         frame.render_widget(
             Paragraph::new(help).style(self.theme.fg(Color::DarkGray)),
             keys,
@@ -1101,6 +1257,10 @@ impl App {
         let mut choices = vec![format!("{leases}  {leased}  {}", free[0])];
         choices.extend(free.iter().map(|free| format!("{leased}  {free}")));
         choices.extend(free.last().cloned());
+        // Cores and memory in use by runs go first when there is not room.
+        if let Some(runs) = self.board.summary(self.theme.unicode) {
+            choices.insert(0, format!("{runs}  {}", choices[0]));
+        }
         let fits = |text: &&String| Line::raw(text.as_str()).width() <= room;
         let last = choices.last().cloned().unwrap_or_default();
         choices.iter().find(fits).cloned().unwrap_or(last)
@@ -1250,6 +1410,51 @@ impl App {
                     Line::raw("Esc cancel"),
                 ],
             ),
+            Dialog::EndRun {
+                ticket,
+                what,
+                ending: Ending::Run,
+            } => (
+                " End run ",
+                vec![
+                    Line::raw(format!("End run {ticket}?")),
+                    Line::raw(what.clone()),
+                    Line::raw("Its command and the processes under it get SIGTERM,"),
+                    Line::raw("and SIGKILL if they still run 10 seconds later."),
+                    Line::raw(""),
+                    Line::raw("y end   n cancel"),
+                ],
+            ),
+            Dialog::EndRun {
+                ticket,
+                what,
+                ending: Ending::Gone,
+            } => (
+                " Take back run ",
+                vec![
+                    Line::raw(format!("Take back run {ticket}?")),
+                    Line::raw(what.clone()),
+                    Line::raw("Its sublet process and command are gone,"),
+                    Line::raw("so nothing gets a signal."),
+                    Line::raw(""),
+                    Line::raw("y take back   n cancel"),
+                ],
+            ),
+            Dialog::EndRun {
+                ticket,
+                what,
+                ending: Ending::Waitlist,
+            } => (
+                " Take off waitlist ",
+                vec![
+                    Line::raw(format!("Take run {ticket} off the waitlist?")),
+                    Line::raw(what.clone()),
+                    Line::raw("Its sublet run exits with 75, and nothing runs."),
+                    Line::raw(""),
+                    Line::raw(""),
+                    Line::raw("y remove   n cancel"),
+                ],
+            ),
             Dialog::Terminate {
                 idle,
                 tally: Some(tally),
@@ -1299,9 +1504,18 @@ fn pool(kind: &str, from: &str) -> String {
 }
 
 /// Runs `work` every few seconds, or when woken, until the dashboard closes.
-fn repeat(wake: &Receiver<()>, mut work: impl FnMut() -> Result<(), Closed>) {
+fn repeat(wake: &Receiver<()>, work: impl FnMut() -> Result<(), Closed>) {
+    repeat_every(wake, REFRESH, work);
+}
+
+/// Runs `work` every `every`, or when woken, until the dashboard closes.
+fn repeat_every(
+    wake: &Receiver<()>,
+    every: Duration,
+    mut work: impl FnMut() -> Result<(), Closed>,
+) {
     while work().is_ok() {
-        match wake.recv_timeout(REFRESH) {
+        match wake.recv_timeout(every) {
             Err(RecvTimeoutError::Disconnected) => return,
             _ => while wake.try_recv().is_ok() {},
         }
@@ -1393,8 +1607,10 @@ const WALK_SPACING: u64 = 30;
 const WALK_MIN: Duration = Duration::from_secs(30);
 /// The most time between walks of one folder that is not in use.
 const WALK_MAX: Duration = Duration::from_secs(15 * 60);
+/// How long a folder never walked is walked before the others get a turn.
+const QUICK_WALK: Duration = Duration::from_secs(2);
 /// The least time between saves of the walks.
-const SAVE_EVERY: Duration = Duration::from_secs(30);
+const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 /// What the dashboard knows about each folder's walks across passes, so that
 /// a large folder is not walked on every pass.
@@ -1478,8 +1694,8 @@ impl Schedule {
         if !self.unsaved || self.saved_at.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
             return;
         }
-        let ids: HashSet<_> = leases.iter().map(|lease| &lease.id).collect();
-        walks.retain(|id, _| ids.contains(id));
+        let ids: HashSet<_> = leases.iter().map(|lease| lease.id.as_str()).collect();
+        walks.retain(|id, _| ids.contains(id.as_str()));
         let saved = walks
             .iter()
             .filter_map(|(id, walk)| {
@@ -1488,7 +1704,7 @@ impl Schedule {
             })
             .collect();
         // Only a head start is lost if this fails.
-        let _ = scans::save(store.root(), saved);
+        let _ = scans::save(store.root(), saved, &ids);
         self.unsaved = false;
         self.saved_at = Some(Instant::now());
     }
@@ -1501,6 +1717,26 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
     let mut error = None;
     let walks = std::sync::Mutex::new(std::mem::take(&mut schedule.walks));
     let walked = AtomicBool::new(false);
+    // Saved walks show at once, before processes are listed, which can
+    // take seconds.
+    if schedule.loaded {
+        let saved = walks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, walk)| {
+                let found = walk.found?;
+                let measure = Measure {
+                    bytes: found.bytes,
+                    newest: found.newest,
+                    busy: None,
+                    at: found.at,
+                };
+                Some((id.clone(), found.folder, measure))
+            })
+            .collect();
+        updates.send(Update::Saved(saved))?;
+    }
     // Processes are listed in each place first, the sublet folder before a
     // disk that may be slow. Each disk is waited for once.
     let mut checked: HashMap<_, Result<Option<procs::InUse>, String>> = HashMap::new();
@@ -1590,8 +1826,11 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                 });
                 return (folder, measure);
             }
+            // A folder never walked gets a short walk first, so that a few
+            // large folders do not hold up the sizes of all the small ones.
+            let quick = last.is_none().then_some(QUICK_WALK);
             let started = Instant::now();
-            let result = store.scan(lease, now).and_then(|scan| {
+            let result = store.scan_within(lease, now, quick).and_then(|scan| {
                 let after = store.folder(lease)?;
                 Ok((scan, after == folder))
             });
@@ -1606,6 +1845,22 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                     .insert(lease.space.clone(), format!("{e:#}"));
             }
             let measure = match result {
+                // It gets a full walk on the next pass, and shows as checking
+                // until then.
+                Err(e) if quick.is_some() && scan::is_too_slow(&e) => {
+                    walks.lock().unwrap().insert(
+                        lease.id.clone(),
+                        Walk {
+                            folder,
+                            found: None,
+                            at: done,
+                            took,
+                            failed: Some(false),
+                            was_busy: busy == Some(true),
+                        },
+                    );
+                    None
+                }
                 // Replaced meanwhile, so it is measured next time.
                 Ok((_, false)) => {
                     walks.lock().unwrap().remove(&lease.id);
@@ -1726,6 +1981,39 @@ pub fn run(store: Store) -> Result<()> {
     result
 }
 
+/// Ends a run from the runs table, as `sublet release --run` does, and says
+/// what happened. A run the user agreed to take off the waitlist is only
+/// taken off it, even if it started since.
+fn end_run(root: &Path, ticket: String, ending: Ending) -> String {
+    let which = match ending {
+        Ending::Waitlist => stop::Which::Waiting(ticket),
+        Ending::Run | Ending::Gone => stop::Which::Ticket(ticket),
+    };
+    match stop::release(root, &which) {
+        Ok(lines) => {
+            let message = lines.join(" ");
+            match message.contains("started in the meantime") {
+                true => format!("{message} Press r again to end it."),
+                false => message,
+            }
+        }
+        // The run left the table between the dialog and `y`, so what the
+        // user asked for is done. The table shows it gone at its next read.
+        Err(e) => match e.downcast_ref::<stop::Missing>() {
+            Some(stop::Missing {
+                ticket,
+                was: Some(State::Running),
+            }) => format!("Took back run {ticket}. Its processes were already gone."),
+            Some(stop::Missing {
+                ticket,
+                was: Some(State::Waiting | State::Kept),
+            }) => format!("Run {ticket} had already left the waitlist."),
+            Some(stop::Missing { ticket, was: None }) => format!("Run {ticket} is already gone."),
+            None => format!("{e:#}"),
+        },
+    }
+}
+
 fn drive(
     mut terminal: ratatui::DefaultTerminal,
     store: Arc<Store>,
@@ -1735,6 +2023,17 @@ fn drive(
     let (wake, woken) = mpsc::channel();
     let (wake_measure, woken_measure) = mpsc::channel();
     let (wake_places, woken_places) = mpsc::channel();
+    let (wake_runs, woken_runs) = mpsc::channel();
+    // Runs change by the second, so they are read more often than folders.
+    // This thread never takes the store's lock.
+    {
+        let (store, updates) = (store.clone(), updates.clone());
+        thread::spawn(move || {
+            repeat_every(&woken_runs, runlist::EVERY, || {
+                Ok(updates.send(Update::Runs(Box::new(runlist::read(store.root()))))?)
+            })
+        });
+    }
     {
         let (store, updates) = (store.clone(), updates.clone());
         thread::spawn(move || repeat(&woken_places, || places(&store, &updates)));
@@ -1792,6 +2091,9 @@ fn drive(
                 let tally = terminate(store, idle, None, &mut GitHub::new());
                 Update::Preview(idle, tally.map_err(|e| format!("{e:#}")))
             }),
+            Action::EndRun(ticket, ending) => {
+                Box::new(move |store| Update::Message(end_run(store.root(), ticket, ending)))
+            }
             Action::Terminate(idle, preview) => Box::new(move |store| {
                 let planned = preview.targets.len();
                 let only = Some(preview.targets);
@@ -1803,7 +2105,12 @@ fn drive(
         };
         app.working();
         let (store, updates) = (store.clone(), updates.clone());
-        let wakes = [wake.clone(), wake_measure.clone(), wake_places.clone()];
+        let wakes = [
+            wake.clone(),
+            wake_measure.clone(),
+            wake_places.clone(),
+            wake_runs.clone(),
+        ];
         let handle = thread::spawn(move || {
             let _ = updates.send(job(&store));
             for wake in wakes {
@@ -2391,6 +2698,57 @@ mod tests {
     }
 
     #[test]
+    fn saved_walks_show_sizes_while_processes_are_listed() {
+        let saved = |bytes| Measure {
+            bytes,
+            newest: 999_000,
+            busy: None,
+            at: 999_000,
+        };
+        // Saved walks can arrive before or after the leases are listed.
+        let mut app = App::new(Theme {
+            unicode: true,
+            color: true,
+        });
+        app.now = 1_000_000;
+        app.update(Update::Saved(vec![("a".into(), FOLDER, saved(7))]));
+        app.update(Update::Leases(
+            vec![shown("a", "/x/a"), shown("b", "/x/b")],
+            0,
+        ));
+        app.update(Update::Saved(vec![
+            ("b".into(), FOLDER, saved(9)),
+            ("c".into(), FOLDER, saved(1)),
+        ]));
+        let item = |app: &App, id: &str| {
+            app.items
+                .iter()
+                .find(|i| i.lease().id == id)
+                .cloned()
+                .unwrap()
+        };
+        for (id, bytes) in [("a", 7), ("b", 9)] {
+            assert_eq!(item(&app, id).bytes(), Some(bytes));
+            // Not "unknown": processes are still being listed.
+            assert_eq!(item(&app, id).status(app.now), Status::Checking);
+        }
+        let walked = Measure {
+            busy: Some(true),
+            ..saved(8)
+        };
+        app.update(Update::Measured("a".into(), FOLDER, Ok(walked)));
+        assert_eq!(item(&app, "a").status(app.now), Status::Active);
+        // A saved walk does not replace a newer one, or fit another folder.
+        app.update(Update::Saved(vec![("a".into(), FOLDER, saved(1))]));
+        assert_eq!(item(&app, "a").bytes(), Some(8));
+        let mut other = shown("d", "/x/d");
+        other.folder = Some((9, 9, 9, 9));
+        app.update(Update::Saved(vec![("d".into(), FOLDER, saved(1))]));
+        app.update(Update::Leases(vec![other], 0));
+        assert_eq!(item(&app, "d").bytes(), None);
+    }
+
+    #[test]
     fn a_folder_never_measured_shows_its_error() {
         let mut app = app(true, true);
         app.update(Update::Leases(vec![shown("c", "/x/c")], 0));
@@ -2914,5 +3272,949 @@ mod tests {
         app.update(Update::Measured("a".into(), other, Ok(measure)));
         let item = app.items.iter().find(|i| i.lease().id == "a").unwrap();
         assert_eq!(item.bytes(), Some(84_200_000_000));
+    }
+
+    use crate::{
+        admit::Host,
+        host::{GB, Machine, Pressure},
+        runs::{Ask, Run, Source, State},
+        runview::{self, Status as RunStatus},
+    };
+
+    /// A 16-core, 64 GB Mac with the default budget: 14 cores, 48 GB and a
+    /// 3.2 GB floor.
+    fn host(pressure: Pressure) -> Host {
+        let machine = Machine {
+            cores: 16,
+            memory: 64 * GB,
+        };
+        Host {
+            budget: crate::host::Settings::default().budget(machine),
+            avail: 12 * GB,
+            pressure,
+        }
+    }
+
+    fn run(ticket: &str, project: &str, name: &str, cpu: u32, memory: u64, now: u64) -> Run {
+        let ask = Ask {
+            project: project.into(),
+            name: name.into(),
+            program: "cargo".into(),
+            args: crate::runs::hash_args(&["cargo", "test"]),
+            agent: Some("claude".into()),
+            cpu,
+            memory,
+            source: Source::BuiltIn,
+        };
+        let mut run = Run::new(ask, 1, now - 1200).unwrap();
+        run.ticket = ticket.into();
+        run
+    }
+
+    /// Two running runs, one of them over its memory for 3 hours, one
+    /// waiting and one kept, on the runs table.
+    fn runs_app(unicode: bool, color: bool, pressure: Pressure) -> App {
+        let mut app = app(unicode, color);
+        app.board.set(runs_list(app.now), Some(host(pressure)));
+        press(&mut app, KeyCode::Char('w'));
+        app
+    }
+
+    /// What a read of the runs found.
+    fn snapshot(runs: Vec<runview::Shown>, pressure: Pressure) -> Update {
+        Update::Runs(Box::new(runlist::Snapshot {
+            runs: Some((runs, 0)),
+            host: Some(host(pressure)),
+            error: None,
+            busy: false,
+        }))
+    }
+
+    /// The runs in `runs_app`.
+    fn runs_list(now: u64) -> Vec<runview::Shown> {
+        let mut first = run("aaaaaaaaaaaaaaaa", "/x/my-app", "cargo", 6, 9 * GB, now);
+        first.state = State::Running;
+        first.granted = Some(4);
+        first.started = Some(now - 600);
+        first.live = Some(3 * GB);
+        let mut over = run("bbbbbbbbbbbbbbbb", "/x/api", "npm", 2, 3 * GB, now);
+        over.state = State::Running;
+        over.granted = Some(2);
+        over.started = Some(now - 3 * 60 * 60);
+        over.live = Some(4 * GB);
+        over.agent = None;
+        let mut waiting = run("cccccccccccccccc", "/x/web", "cargo", 6, 9 * GB, now);
+        waiting.seq = 3;
+        let mut kept = run("dddddddddddddddd", "/x/lint", "lint", 1, GB, now);
+        kept.state = State::Kept;
+        kept.seq = 4;
+        let shown = |run: Run, status| runview::Shown { run, status };
+        vec![
+            shown(first, RunStatus::Running),
+            shown(over, RunStatus::Running),
+            shown(waiting, RunStatus::Waiting(1)),
+            shown(kept, RunStatus::Kept),
+        ]
+    }
+
+    /// The screen's rows.
+    fn rows(text: &str, width: u16) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        chars
+            .chunks(usize::from(width))
+            .map(|row| row.iter().collect())
+            .collect()
+    }
+
+    /// Whether a row of the screen holds every part.
+    fn row_with(text: &str, width: u16, parts: &[&str]) -> bool {
+        rows(text, width)
+            .iter()
+            .any(|row| parts.iter().all(|part| row.contains(part)))
+    }
+
+    /// The text and color of a cell in the runs table: in the row that holds
+    /// `row`, under the header `title`.
+    fn column(
+        text: &str,
+        buffer: &ratatui::buffer::Buffer,
+        row: &str,
+        title: &str,
+    ) -> (String, Color) {
+        let width = buffer.area.width;
+        let rows = rows(text, width);
+        let header = rows.iter().position(|r| r.contains("PROJECT")).unwrap();
+        let x = rows[header].chars().collect::<Vec<_>>();
+        let at = (0..x.len())
+            .find(|at| x[*at..].iter().take(title.len()).collect::<String>() == title)
+            .unwrap();
+        let y = (header + 1..rows.len())
+            .find(|y| rows[*y].contains(row))
+            .unwrap_or_else(|| panic!("{row}: {text}"));
+        let cell: String = rows[y].chars().skip(at).collect();
+        let cell = cell.split("  ").next().unwrap().trim().to_string();
+        let fg = buffer.content[y * usize::from(width) + at].fg;
+        (cell, fg)
+    }
+
+    /// The runs table with only these runs.
+    fn only(runs: Vec<runview::Shown>) -> App {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        app.update(snapshot(runs, Pressure::Normal));
+        press(&mut app, KeyCode::Home);
+        app
+    }
+
+    #[test]
+    fn w_switches_between_folders_and_runs() {
+        let mut app = app(true, true);
+        for (width, height) in [(100, 30), (60, 15)] {
+            let text = draw(&mut app, width, height).0;
+            assert!(text.contains("w runs"), "{width}x{height}: {text}");
+        }
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.table, Listing::Runs);
+        let text = draw(&mut app, 100, 30).0;
+        assert!(
+            text.contains("Loading") && text.contains("w folders"),
+            "{text}"
+        );
+        app.board.set(Vec::new(), Some(host(Pressure::Normal)));
+        let text = draw(&mut app, 100, 30).0;
+        assert!(
+            text.contains("No runs. Put sublet run in front of a build")
+                && text.contains("to lease it CPU and memory."),
+            "{text}"
+        );
+        assert!(
+            text.contains(" runs \u{b7} 0 running, 0 waiting "),
+            "{text}"
+        );
+        // Keys for folders do nothing here.
+        for code in ['e', 't', 'r'] {
+            assert_eq!(press(&mut app, KeyCode::Char(code)), Action::None);
+            assert_eq!(app.dialog, None);
+        }
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.table, Listing::Folders);
+        assert!(draw(&mut app, 100, 30).0.contains("my-app / build"));
+    }
+
+    #[test]
+    fn runs_fit_normal_and_minimum_sizes() {
+        for (width, height) in [(100, 30), (60, 15)] {
+            let mut app = runs_app(true, true, Pressure::Normal);
+            let text = draw(&mut app, width, height).0;
+            for part in [
+                "my-app / cargo",
+                "api / npm",
+                "web / cargo",
+                "lint / lint",
+                "10m",
+                "3h",
+                "w folders",
+                "r end run",
+                "q quit",
+            ] {
+                assert!(text.contains(part), "{part} at {width}x{height}: {text}");
+            }
+            // Each status is in its run's row, not only in the title.
+            for parts in [
+                ["my-app / cargo", "3/9 GB", "running"],
+                ["api / npm", "4/3 GB", "over"],
+                ["web / cargo", "-/9 GB", "waiting #1"],
+                ["lint / lint", "-/1 GB", "kept"],
+            ] {
+                assert!(row_with(&text, width, &parts), "{parts:?}: {text}");
+            }
+            // The agent shows from a width of 76.
+            assert_eq!(text.contains("AGENT"), width >= 76, "{width}");
+        }
+        for width in [75, 76] {
+            let text = draw(&mut runs_app(true, true, Pressure::Normal), width, 20).0;
+            assert_eq!(text.contains("AGENT"), width >= 76, "{width}: {text}");
+        }
+        let (text, buffer) = draw(&mut runs_app(true, true, Pressure::Normal), 100, 30);
+        // A run with no agent shows `-`.
+        assert_eq!(column(&text, &buffer, "api / npm", "AGENT").0, "-");
+        assert_eq!(
+            column(&text, &buffer, "my-app / cargo", "AGENT").0,
+            "claude"
+        );
+        // Cores granted to a running run, and asked by a waiting one.
+        assert_eq!(column(&text, &buffer, "my-app / cargo", "CPU").0, "4");
+        assert_eq!(column(&text, &buffer, "web / cargo", "CPU").0, "6");
+        // The pressure line and the longest note still leave the table and
+        // the keys room at the minimum size.
+        for unicode in [true, false] {
+            let mut app = runs_app(unicode, true, Pressure::Warn);
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Down);
+            assert!(app.note().starts_with("Waiting"), "{}", app.note());
+            let text = draw(&mut app, 60, 15).0;
+            for part in ["Memory pressure is high", "PROJECT", "q quit", "sublet"] {
+                assert!(text.contains(part), "{part}: {text}");
+            }
+            assert!(
+                row_with(&text, 60, &["web / cargo", "waiting #1"]),
+                "{text}"
+            );
+            assert!(row_with(&text, 60, &["my-app / cargo"]), "{text}");
+        }
+        // Too small either way.
+        for (width, height) in [(59, 15), (60, 14), (40, 10)] {
+            let mut app = runs_app(true, true, Pressure::Normal);
+            let text = draw(&mut app, width, height).0;
+            assert!(text.contains("Resize"), "{width}x{height}: {text}");
+        }
+        let mut app = runs_app(true, true, Pressure::Normal);
+        let text = draw(&mut app, 100, 30).0;
+        assert!(
+            text.contains(" runs \u{b7} 2 running, 1 waiting "),
+            "{text}"
+        );
+        assert!(text.contains("s sort:order"), "{text}");
+        // Running runs come first, then the waitlist, then kept places.
+        let at = |part: &str| text.find(part).unwrap();
+        assert!(at("my-app / cargo") < at("api / npm"));
+        assert!(at("api / npm") < at("web / cargo"));
+        assert!(at("web / cargo") < at("lint / lint"));
+    }
+
+    #[test]
+    fn the_header_shows_runs_first_and_drops_them_first() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        let wide = header(&mut app, 120);
+        assert!(
+            wide.contains("cpu 6/14 \u{b7} mem 13/48 GB \u{b7} 1 waiting  2 leases"),
+            "{wide}"
+        );
+        let narrow = header(&mut app, 60);
+        assert!(
+            !narrow.contains("cpu") && narrow.contains("2 leases"),
+            "{narrow}"
+        );
+        // Both tables show it.
+        press(&mut app, KeyCode::Char('w'));
+        assert!(header(&mut app, 120).contains("cpu 6/14"));
+        app.theme.unicode = false;
+        assert!(header(&mut app, 120).contains("cpu 6/14, mem 13/48 GB, 1 waiting"));
+    }
+
+    #[test]
+    fn runs_in_ascii_and_without_color() {
+        let mut app = runs_app(false, true, Pressure::Warn);
+        for code in [KeyCode::Null, KeyCode::Char('r')] {
+            press(&mut app, code);
+            let text = draw(&mut app, 80, 20).0;
+            assert!(text.is_ascii(), "{text}");
+        }
+        app.dialog = None;
+        let text = draw(&mut app, 80, 20).0;
+        assert!(text.contains(" runs, 2 running, 1 waiting "), "{text}");
+        let (_, buffer) = draw(&mut runs_app(true, false, Pressure::Critical), 80, 20);
+        assert!(
+            buffer
+                .content
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+        );
+        // With color, each status has its own, and a run held over 2 hours
+        // shows its time in yellow.
+        let (text, buffer) = draw(&mut runs_app(true, true, Pressure::Normal), 100, 30);
+        assert!(
+            row_with(&text, 100, &["my-app / cargo", "running"]),
+            "{text}"
+        );
+        // The table's rows, below its title, which also says "running".
+        let color_of = |part: &str| {
+            let width = usize::from(buffer.area.width);
+            let symbols: Vec<&str> = buffer.content.iter().map(|c| c.symbol()).collect();
+            let at = (2 * width..symbols.len())
+                .find(|at| {
+                    symbols[*at..]
+                        .iter()
+                        .take(part.len())
+                        .copied()
+                        .collect::<String>()
+                        == part
+                })
+                .unwrap();
+            buffer.content[at].fg
+        };
+        assert_eq!(color_of("running"), Color::Green);
+        assert_eq!(color_of("over"), Color::Red);
+        assert_eq!(color_of("waiting #1"), Color::Yellow);
+        assert_eq!(color_of("kept"), Color::DarkGray);
+        assert_eq!(color_of("3h"), Color::Yellow);
+        assert_eq!(color_of("10m"), Color::Reset);
+    }
+
+    #[test]
+    fn the_note_says_what_a_run_asked_for_and_why_it_waits() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        let pid = std::process::id();
+        assert_eq!(
+            app.note(),
+            format!(
+                "asked 6 cores \u{b7} granted 4 cores, 9 GB \u{b7} 3 GB in use \u{b7} waited \
+                 10m \u{b7} pid {pid} \u{b7} /x/my-app"
+            )
+        );
+        press(&mut app, KeyCode::Down);
+        assert!(
+            app.note().starts_with("Held over 2h. If it is a server"),
+            "{}",
+            app.note()
+        );
+        press(&mut app, KeyCode::Down);
+        // 6 of 14 cores are held, so it may start, but the first run's
+        // growth and the floor leave too little memory.
+        let note = app.note();
+        assert!(
+            note.starts_with("Waiting for memory. It needs about 9 GB"),
+            "{note}"
+        );
+        assert!(
+            note.contains("asked 6 cores, 9 GB \u{b7} waited 20m"),
+            "{note}"
+        );
+        press(&mut app, KeyCode::Down);
+        assert!(
+            app.note()
+                .starts_with("Its sublet process stopped waiting.")
+        );
+        app.theme.unicode = false;
+        assert!(
+            app.note().contains("asked 1 core, 1 GB  waited 20m"),
+            "{}",
+            app.note()
+        );
+        // A line about memory pressure comes first.
+        let text = draw(&mut runs_app(true, true, Pressure::Warn), 100, 30).0;
+        assert!(
+            text.contains("Memory pressure is high. Runs wait for 6.4 GB free, twice the floor."),
+            "{text}"
+        );
+        let mut app = runs_app(true, true, Pressure::Critical);
+        press(&mut app, KeyCode::End);
+        press(&mut app, KeyCode::Up);
+        let text = draw(&mut app, 60, 15).0;
+        assert!(text.contains("Memory pressure is critical."), "{text}");
+        assert!(
+            text.contains("q quit") && text.contains("waiting #1"),
+            "{text}"
+        );
+        assert!(
+            app.note()
+                .starts_with("Waiting, because memory pressure is critical.")
+        );
+    }
+
+    #[test]
+    fn ending_a_run_needs_confirmation() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        press(&mut app, KeyCode::Char('r'));
+        let text = draw(&mut app, 60, 15).0;
+        for part in [
+            " End run ",
+            "End run aaaaaaaaaaaaaaaa?",
+            "my-app / cargo (cargo)",
+            "get SIGTERM,",
+            "10 seconds later",
+            "y end   n cancel",
+        ] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        // Other keys leave it open.
+        assert_eq!(press(&mut app, KeyCode::Enter), Action::None);
+        assert!(app.dialog.is_some());
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::EndRun("aaaaaaaaaaaaaaaa".into(), Ending::Run)
+        );
+        for cancel in [KeyCode::Char('n'), KeyCode::Char('q'), KeyCode::Esc] {
+            press(&mut app, KeyCode::Char('r'));
+            assert_eq!(press(&mut app, cancel), Action::None);
+            assert_eq!(app.dialog, None);
+        }
+        // A run that has not started is taken off the waitlist.
+        press(&mut app, KeyCode::Down);
+        for ticket in ["cccccccccccccccc", "dddddddddddddddd"] {
+            press(&mut app, KeyCode::Down);
+            press(&mut app, KeyCode::Char('r'));
+            let text = draw(&mut app, 60, 15).0;
+            assert!(
+                text.contains(" Take off waitlist ") && text.contains("y remove   n cancel"),
+                "{text}"
+            );
+            assert!(text.contains("exits with 75"), "{text}");
+            assert_eq!(
+                press(&mut app, KeyCode::Char('y')),
+                Action::EndRun(ticket.into(), Ending::Waitlist)
+            );
+            assert_eq!(app.dialog, None);
+        }
+        // The dialog names the chosen run.
+        press(&mut app, KeyCode::Home);
+        press(&mut app, KeyCode::Down);
+        let over = app.board.dialog(true);
+        assert!(
+            matches!(over, Some(Dialog::EndRun { ticket, .. }) if ticket == "bbbbbbbbbbbbbbbb")
+        );
+        // A run whose processes are gone is only taken back.
+        let mut ended = run("eeeeeeeeeeeeeeee", "/x/old", "cargo", 2, GB, app.now);
+        ended.state = State::Running;
+        ended.granted = Some(2);
+        ended.started = Some(app.now - 60);
+        let shown = runview::Shown {
+            run: ended,
+            status: RunStatus::Ended,
+        };
+        app.update(snapshot(vec![shown], Pressure::Normal));
+        press(&mut app, KeyCode::Char('r'));
+        let text = draw(&mut app, 60, 15).0;
+        for part in [" Take back run ", "are gone,", "y take back   n cancel"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+        assert!(!text.contains("SIGTERM"), "{text}");
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::EndRun("eeeeeeeeeeeeeeee".into(), Ending::Gone)
+        );
+    }
+
+    /// An orphaned run that uses more memory than it was granted.
+    fn orphaned(now: u64) -> runview::Shown {
+        let mut run = run("eeeeeeeeeeeeeeee", "/x/svc", "serve", 4, 8 * GB, now);
+        run.state = State::Running;
+        run.granted = Some(4);
+        run.started = Some(now - 600);
+        run.live = Some(12 * GB);
+        run.seq = 5;
+        runview::Shown {
+            run,
+            status: RunStatus::Orphaned,
+        }
+    }
+
+    #[test]
+    fn an_orphaned_run_counts_as_held_and_ends_with_r() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        let mut list = runs_list(app.now);
+        list.insert(2, orphaned(app.now));
+        app.update(snapshot(list, Pressure::Normal));
+        let (text, buffer) = draw(&mut app, 120, 30);
+        assert!(
+            text.contains("cpu 10/14 \u{b7} mem 25/48 GB \u{b7} 1 waiting"),
+            "{text}"
+        );
+        assert!(
+            text.contains(" runs \u{b7} 3 running, 1 waiting "),
+            "{text}"
+        );
+        // It is listed with the running runs. Orphaned wins over `over`.
+        let at = |part: &str| text.find(part).unwrap();
+        assert!(at("api / npm") < at("svc / serve") && at("svc / serve") < at("web / cargo"));
+        assert!(
+            row_with(&text, 120, &["svc / serve", "12/8 GB", "orphaned"]),
+            "{text}"
+        );
+        let width = usize::from(buffer.area.width);
+        let row = rows(&text, 120)
+            .iter()
+            .position(|row| row.contains("svc / serve"))
+            .unwrap();
+        let column = rows(&text, 120)[row].find("orphaned").unwrap();
+        let column = rows(&text, 120)[row][..column].chars().count();
+        assert_eq!(buffer.content[row * width + column].fg, Color::Magenta);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let note = app.note();
+        assert!(
+            note.starts_with("Its sublet process stopped, and its command still runs."),
+            "{note}"
+        );
+        assert!(note.contains("12 GB in use"), "{note}");
+        press(&mut app, KeyCode::Char('r'));
+        let text = draw(&mut app, 60, 15).0;
+        assert!(
+            text.contains(" End run ") && text.contains("y end   n cancel"),
+            "{text}"
+        );
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::EndRun("eeeeeeeeeeeeeeee".into(), Ending::Run)
+        );
+    }
+
+    #[test]
+    fn the_chosen_run_stays_chosen_across_reads() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert!(app.note().ends_with("/x/web"), "{}", app.note());
+        // A run put in front moves it down a row, and it stays chosen.
+        let mut list = runs_list(app.now);
+        list.insert(0, orphaned(app.now));
+        app.update(snapshot(list.clone(), Pressure::Normal));
+        assert!(app.note().ends_with("/x/web"), "{}", app.note());
+        // Once it is gone, the run that took its row is chosen.
+        list.retain(|shown| shown.run.ticket != "cccccccccccccccc");
+        app.update(snapshot(list.clone(), Pressure::Normal));
+        assert!(app.note().ends_with("/x/lint"), "{}", app.note());
+        // A read while the dialog is open changes nothing it asks about.
+        press(&mut app, KeyCode::Char('r'));
+        list.reverse();
+        app.update(snapshot(list, Pressure::Normal));
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y')),
+            Action::EndRun("dddddddddddddddd".into(), Ending::Waitlist)
+        );
+    }
+
+    #[test]
+    fn the_note_shows_messages_and_read_errors_first() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        app.update(Update::Message(
+            "Ended run aaaaaaaaaaaaaaaa (cargo).".into(),
+        ));
+        assert_eq!(app.note(), "Ended run aaaaaaaaaaaaaaaa (cargo).");
+        assert!(
+            draw(&mut app, 60, 15)
+                .0
+                .contains("Ended run aaaaaaaaaaaaaaaa")
+        );
+        app.message.clear();
+        app.update(Update::Runs(Box::new(runlist::Snapshot {
+            runs: Some((runs_list(app.now), 2)),
+            host: Some(host(Pressure::Normal)),
+            error: Some("read runs: broken".into()),
+            busy: false,
+        })));
+        let note = app.note();
+        assert!(
+            note.starts_with("read runs: broken  2 unreadable run records. Run `sublet runs`."),
+            "{note}"
+        );
+        app.update(snapshot(runs_list(app.now), Pressure::Normal));
+        // One busy read keeps the last runs and says nothing. Several in a
+        // row say why the table is not changing.
+        let busy = || {
+            Update::Runs(Box::new(runlist::Snapshot {
+                runs: None,
+                host: None,
+                error: None,
+                busy: true,
+            }))
+        };
+        for _ in 0..2 {
+            app.update(busy());
+            assert!(app.note().starts_with("asked 6 cores"), "{}", app.note());
+        }
+        app.update(busy());
+        let note = app.note();
+        assert!(note.starts_with("runs.lock stayed busy"), "{note}");
+        assert!(note.contains("asked 6 cores"), "{note}");
+        app.update(snapshot(runs_list(app.now), Pressure::Normal));
+        assert!(app.note().starts_with("asked 6 cores"), "{}", app.note());
+    }
+
+    #[test]
+    fn a_waiting_run_is_not_held_up_by_runs_a_pass_skips() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        let alone = app.note();
+        assert!(alone.starts_with("Waiting for memory."), "{alone}");
+        let mut list = runs_list(app.now);
+        // Gone, but not taken back yet, with the whole budget.
+        let mut ended = run("eeeeeeeeeeeeeeee", "/x/old", "cargo", 14, 40 * GB, app.now);
+        ended.state = State::Running;
+        ended.granted = Some(14);
+        ended.started = Some(app.now - 60);
+        list.push(runview::Shown {
+            run: ended,
+            status: RunStatus::Ended,
+        });
+        // Paused, ahead in line.
+        let mut paused = run("ffffffffffffffff", "/x/paused", "cargo", 6, 9 * GB, app.now);
+        paused.seq = 2;
+        list.push(runview::Shown {
+            run: paused,
+            status: RunStatus::Stopped,
+        });
+        // Kept, though its record still says it waits, ahead in line.
+        let mut stale = run("0000000000000000", "/x/stale", "cargo", 6, 9 * GB, app.now);
+        stale.seq = 1;
+        list.push(runview::Shown {
+            run: stale,
+            status: RunStatus::Kept,
+        });
+        app.update(snapshot(list, Pressure::Normal));
+        assert_eq!(app.note(), alone);
+    }
+
+    #[test]
+    fn memory_columns_fit_a_large_mac() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        let mut big = run("eeeeeeeeeeeeeeee", "/x/big", "cargo", 8, 128 * GB, app.now);
+        big.state = State::Running;
+        big.granted = Some(8);
+        big.started = Some(app.now - 60);
+        big.live = Some(GB * 1005 / 10);
+        let mut list = runs_list(app.now);
+        list.insert(
+            0,
+            runview::Shown {
+                run: big,
+                status: RunStatus::Running,
+            },
+        );
+        app.update(snapshot(list, Pressure::Normal));
+        for (width, height) in [(100, 30), (60, 15)] {
+            let text = draw(&mut app, width, height).0;
+            assert!(
+                row_with(&text, width, &["big / cargo", "100.5/128 GB", "running"]),
+                "{width}x{height}: {text}"
+            );
+            assert!(
+                row_with(&text, width, &["web / cargo", "waiting #1"]),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn ending_a_run_from_the_table_ends_it_and_it_leaves() {
+        use crate::{procs::Proc, runs::Runs};
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Runs::open(dir.path()).unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let now = scan::now();
+        let ticket = {
+            let lock = runs.lock().unwrap();
+            // Joining gives it a ticket of its own.
+            let mut run = run("", "/x/my-app", "cargo", 2, GB, now);
+            let holder = runs.join(&lock, &mut run).unwrap();
+            run.state = State::Running;
+            run.granted = Some(2);
+            run.started = Some(now);
+            run.command = Proc::of(child.id() as i32);
+            holder.save(&run).unwrap();
+            // Dropped, as if its sublet was killed.
+            run.ticket
+        };
+        // A process that another test forks can hold a copy of the run's
+        // lock until it starts its program.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while runs.is_held(&runs.lock().unwrap(), &ticket) {
+            assert!(Instant::now() < deadline, "the run's lock is still held");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let listed = |root: &Path| {
+            let (shown, _) = runlist::read(root).runs.unwrap();
+            shown.iter().any(|shown| shown.run.ticket == ticket)
+        };
+        assert!(listed(dir.path()));
+        // Agreeing to take it off the waitlist does not end it.
+        let message = end_run(dir.path(), ticket.clone(), Ending::Waitlist);
+        assert!(
+            message
+                .ends_with("started in the meantime, so it still runs. Press r again to end it."),
+            "{message}"
+        );
+        assert!(listed(dir.path()));
+        let message = end_run(dir.path(), ticket.clone(), Ending::Run);
+        assert_eq!(
+            message,
+            format!("Ended run {ticket} (cargo, pid {}).", child.id())
+        );
+        child.wait().unwrap();
+        assert!(!listed(dir.path()));
+        // Pressing y after the run left says so, not that it does not exist.
+        for ending in [Ending::Run, Ending::Gone, Ending::Waitlist] {
+            let message = end_run(dir.path(), ticket.clone(), ending);
+            assert_eq!(message, format!("Run {ticket} is already gone."));
+        }
+    }
+
+    #[test]
+    fn a_run_whose_processes_are_gone_is_taken_back() {
+        use crate::{procs::Proc, runs::Runs};
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Runs::open(dir.path()).unwrap();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let now = scan::now();
+        let ticket = {
+            let lock = runs.lock().unwrap();
+            let mut run = run("", "/x/my-app", "cargo", 2, GB, now);
+            let holder = runs.join(&lock, &mut run).unwrap();
+            run.state = State::Running;
+            run.granted = Some(2);
+            run.started = Some(now);
+            run.command = Proc::of(child.id() as i32);
+            holder.save(&run).unwrap();
+            run.ticket
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while runs.is_held(&runs.lock().unwrap(), &ticket) {
+            assert!(Instant::now() < deadline, "the run's lock is still held");
+            thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let message = end_run(dir.path(), ticket.clone(), Ending::Gone);
+        assert_eq!(
+            message,
+            format!("Took back run {ticket}. Its processes were already gone.")
+        );
+        assert!(runs.list().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn the_folders_footer_keeps_tab_in_one_space() {
+        let mut app = spaced();
+        app.view = View::Space;
+        let footer = |app: &mut App, width: u16| {
+            let text = draw(app, width, 20).0;
+            rows(&text, width).pop().unwrap()
+        };
+        let wide = footer(&mut app, 100);
+        assert!(
+            wide.contains("tab space") && wide.contains("w runs"),
+            "{wide}"
+        );
+        // Where both do not fit, `tab` matters more, until even it does not.
+        let middle = footer(&mut app, 70);
+        assert!(
+            middle.contains("tab space") && !middle.contains("w runs"),
+            "{middle}"
+        );
+        let narrow = footer(&mut app, 60);
+        assert!(
+            narrow.contains("w runs") && !narrow.contains("tab"),
+            "{narrow}"
+        );
+    }
+
+    #[test]
+    fn s_sorts_runs() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        press(&mut app, KeyCode::Char('s'));
+        let text = draw(&mut app, 100, 30).0;
+        assert!(text.contains("s sort:cpu"), "{text}");
+        // 6 cores asked by the waiting run come before 4 granted.
+        let at = |part: &str| text.find(part).unwrap();
+        assert!(at("web / cargo") < at("my-app / cargo"));
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('s'));
+        let text = draw(&mut app, 100, 30).0;
+        assert!(text.contains("s sort:time"), "{text}");
+        let at = |part: &str| text.find(part).unwrap();
+        assert!(at("api / npm") < at("my-app / cargo"));
+    }
+
+    #[test]
+    fn a_run_waiting_for_cores_says_how_many_are_free() {
+        let now = 1_000_000;
+        let mut big = run("aaaaaaaaaaaaaaaa", "/x/big", "cargo", 12, 2 * GB, now);
+        big.state = State::Running;
+        big.granted = Some(12);
+        big.started = Some(now - 60);
+        let mut waiting = run("bbbbbbbbbbbbbbbb", "/x/web", "cargo", 6, GB, now);
+        waiting.seq = 2;
+        let shown = |run: Run, status| runview::Shown { run, status };
+        let mut app = only(vec![
+            shown(big.clone(), RunStatus::Running),
+            shown(waiting, RunStatus::Waiting(1)),
+        ]);
+        press(&mut app, KeyCode::Down);
+        let note = app.note();
+        assert!(
+            note.starts_with("Waiting for 6 cores and 1 GB.") && note.contains("2 are free"),
+            "{note}"
+        );
+        // One that fits starts at its next check.
+        let mut small = run("cccccccccccccccc", "/x/lint", "lint", 2, GB, now);
+        small.seq = 2;
+        let mut app = only(vec![
+            shown(big, RunStatus::Running),
+            shown(small, RunStatus::Waiting(1)),
+        ]);
+        press(&mut app, KeyCode::Down);
+        assert!(
+            app.note()
+                .starts_with("It has room, and starts at its next check."),
+            "{}",
+            app.note()
+        );
+    }
+
+    #[test]
+    fn memory_and_time_show_only_what_records_hold() {
+        let now = 1_000_000;
+        let running = |ticket: &str, name: &str, live, held: u64| {
+            let mut run = run(ticket, "/x/app", name, 2, 2 * GB, now);
+            run.state = State::Running;
+            run.granted = Some(2);
+            run.started = Some(now - held);
+            run.live = live;
+            runview::Shown {
+                run,
+                status: RunStatus::Running,
+            }
+        };
+        let mut waiting = run("dddddddddddddddd", "/x/app", "wait", 2, GB, now);
+        waiting.joined = now - 3 * 60 * 60;
+        let mut app = only(vec![
+            // No live number is not a measurement of nothing.
+            running("aaaaaaaaaaaaaaaa", "none", None, 60),
+            // At its grant is not over it.
+            running("bbbbbbbbbbbbbbbb", "full", Some(2 * GB), runview::LONG),
+            running("cccccccccccccccc", "long", Some(GB), runview::LONG + 60),
+            runview::Shown {
+                run: waiting,
+                status: RunStatus::Waiting(1),
+            },
+        ]);
+        let (text, buffer) = draw(&mut app, 100, 30);
+        assert!(row_with(&text, 100, &["app / none", "-/2 GB", "running"]));
+        assert!(row_with(&text, 100, &["app / full", "2/2 GB", "running"]));
+        assert!(!text.contains("over"), "{text}");
+        // Only time held turns yellow, after more than 2 hours.
+        assert_eq!(column(&text, &buffer, "app / full", "TIME").1, Color::Reset);
+        assert_eq!(
+            column(&text, &buffer, "app / long", "TIME").1,
+            Color::Yellow
+        );
+        assert_eq!(column(&text, &buffer, "app / wait", "TIME").1, Color::Reset);
+    }
+
+    #[test]
+    fn the_pressure_line_comes_before_the_note_in_the_runs_table() {
+        for (pressure, color) in [
+            (Pressure::Warn, Color::Yellow),
+            (Pressure::Critical, Color::Red),
+        ] {
+            let mut app = runs_app(true, true, pressure);
+            let (text, buffer) = draw(&mut app, 100, 30);
+            let rows = rows(&text, 100);
+            let line = rows.iter().position(|r| r.contains("Memory pressure"));
+            let note = rows.iter().position(|r| r.contains("asked 6 cores"));
+            let (line, note) = (line.unwrap(), note.unwrap());
+            assert!(line < note, "{text}");
+            let x = rows[line].find("Memory").unwrap();
+            assert_eq!(buffer.content[line * 100 + x].fg, color);
+            press(&mut app, KeyCode::Char('w'));
+            assert!(!draw(&mut app, 100, 30).0.contains("Memory pressure"));
+        }
+        let text = draw(&mut runs_app(true, true, Pressure::Normal), 100, 30).0;
+        assert!(!text.contains("Memory pressure"), "{text}");
+    }
+
+    #[test]
+    fn each_table_keeps_its_own_selection_and_dialogs_keep_the_table() {
+        let mut app = runs_app(true, true, Pressure::Normal);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('w'));
+        assert_eq!(app.selected.as_deref(), Some("a"));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.note().starts_with("Waiting"), "{}", app.note());
+        // `w` goes to an open dialog, so `y` ends the run the user sees.
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('w'));
+        assert!(app.dialog.is_some());
+        assert_eq!(app.table, Listing::Runs);
+        // The waitlist dialog fits the minimum size in ASCII.
+        app.dialog = None;
+        app.theme.unicode = false;
+        press(&mut app, KeyCode::Char('r'));
+        let text = draw(&mut app, 60, 15).0;
+        assert!(text.is_ascii(), "{text}");
+        assert!(
+            text.contains(" Take off waitlist ") && text.contains("y remove   n cancel"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn run_names_from_elsewhere_print_as_ascii() {
+        let mut app = runs_app(false, true, Pressure::Normal);
+        let mut odd = run(
+            "ffffffffffffffff",
+            "/x/caf\u{e9}",
+            "b\u{fc}ild",
+            2,
+            GB,
+            app.now,
+        );
+        odd.agent = Some("\u{e4}gent".into());
+        odd.seq = 5;
+        let mut list = runs_list(app.now);
+        list.push(runview::Shown {
+            run: odd,
+            status: RunStatus::Kept,
+        });
+        app.update(snapshot(list, Pressure::Normal));
+        press(&mut app, KeyCode::End);
+        // The note is cleaned as it is drawn.
+        assert!(app.note().contains("/x/caf\u{e9}"));
+        let text = draw(&mut app, 100, 30).0;
+        assert!(text.is_ascii() && text.contains("/x/caf"), "{text}");
+        press(&mut app, KeyCode::Char('r'));
+        let text = draw(&mut app, 100, 30).0;
+        assert!(
+            text.is_ascii() && text.contains("Take off waitlist"),
+            "{text}"
+        );
     }
 }

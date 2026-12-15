@@ -1,16 +1,27 @@
 //! The last walk of each leased folder, saved so that the dashboard can show
 //! sizes as soon as it opens and does not walk every folder on every pass.
 //!
-//! Only the dashboard reads and writes this file. Cleanup never reads it:
-//! it walks a folder itself before it decides to delete it, so an old or
-//! wrong entry here cannot cause a deletion.
+//! Only the dashboard reads this file. Scheduled cleanup adds walks of
+//! folders the dashboard has not walked, but never reads it: it walks a
+//! folder itself before it decides to delete it, so an old or wrong entry
+//! here cannot cause a deletion.
 
-use crate::store::{Folder, write_atomic};
+use crate::store::{Folder, Store, write_atomic};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 const FILE: &str = "scans.json";
+/// Held while the file is read and replaced, so that two writers keep each
+/// other's walks.
+const LOCK: &str = "scans.lock";
 const VERSION: u32 = 1;
 
 /// One finished walk.
@@ -28,7 +39,7 @@ pub struct Saved {
 }
 
 #[derive(Default, Serialize, Deserialize)]
-struct File {
+struct SavedFile {
     version: u32,
     #[serde(default)]
     leases: BTreeMap<String, Saved>,
@@ -39,24 +50,120 @@ struct File {
 pub fn load(root: &Path) -> BTreeMap<String, Saved> {
     fs::read(root.join(FILE))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<File>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<SavedFile>(&bytes).ok())
         .filter(|file| file.version == VERSION)
         .map(|file| file.leases)
         .unwrap_or_default()
 }
 
-/// Replaces the saved walks.
-pub fn save(root: &Path, leases: BTreeMap<String, Saved>) -> Result<()> {
-    let file = File {
+/// Adds `walks` to the saved walks, keeping the later walk of each lease,
+/// and forgets leases that are not in `live`.
+pub fn save(root: &Path, walks: BTreeMap<String, Saved>, live: &HashSet<&str>) -> Result<()> {
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .open(root.join(LOCK))?;
+    lock.lock()?;
+    let mut leases = load(root);
+    for (id, walk) in walks {
+        match leases.get(&id) {
+            Some(saved) if saved.at > walk.at => {}
+            _ => {
+                leases.insert(id, walk);
+            }
+        }
+    }
+    leases.retain(|id, _| live.contains(id.as_str()));
+    let file = SavedFile {
         version: VERSION,
         leases,
     };
     write_atomic(&root.join(FILE), &serde_json::to_vec(&file)?, 0o600)
 }
 
+/// Walks the folders that have no saved walk, for up to `budget`, so that
+/// the dashboard opens with their sizes. Scheduled cleanup calls this after
+/// its pass. Each folder gets `quick` first, so that a few large folders do
+/// not hold up the small ones, and then what is left of the budget.
+pub fn warm(store: &Store, budget: Duration, quick: Duration) -> Result<usize> {
+    let deadline = Instant::now() + budget;
+    let (leases, _) = store.list()?;
+    let saved = load(store.root());
+    // A disk that does not answer would make each of its folders wait.
+    let away: HashSet<_> = store
+        .spaces()?
+        .into_iter()
+        .filter(|space| space.check().is_err())
+        .map(|space| space.id)
+        .collect();
+    let mut missing: Vec<_> = leases
+        .iter()
+        .filter(|lease| lease.space.as_ref().is_none_or(|id| !away.contains(id)))
+        .filter(|lease| {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            let folder = store.folder(lease).ok().flatten();
+            folder.is_some() && saved.get(&lease.id).is_none_or(|s| s.folder != folder)
+        })
+        .collect();
+    let found = Mutex::new(BTreeMap::new());
+    for limit in [Some(quick), None] {
+        let slow = Mutex::new(Vec::new());
+        crate::run::each(
+            &missing,
+            crate::run::MEASURERS,
+            |lease| {
+                if Instant::now() >= deadline {
+                    return;
+                }
+                let Ok(folder) = store.folder(lease) else {
+                    return;
+                };
+                let started = Instant::now();
+                let now = crate::scan::now();
+                // A full walk stops when the budget runs out.
+                let limit = limit.unwrap_or_else(|| deadline.saturating_duration_since(started));
+                let scan = match store.scan_within(lease, now, Some(limit)) {
+                    Ok(scan) => scan,
+                    Err(e) if crate::scan::is_too_slow(&e) => {
+                        slow.lock().unwrap().push(*lease);
+                        return;
+                    }
+                    Err(_) => return,
+                };
+                // A folder replaced meanwhile is walked next time.
+                if store.folder(lease).ok() != Some(folder) {
+                    return;
+                }
+                let walk = Saved {
+                    folder,
+                    bytes: scan.bytes,
+                    newest: scan.newest,
+                    at: crate::scan::now(),
+                    took_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                };
+                found.lock().unwrap().insert(lease.id.clone(), walk);
+            },
+            |_, ()| Instant::now() < deadline,
+        );
+        missing = slow.into_inner().unwrap();
+    }
+    let found = found.into_inner().unwrap();
+    let count = found.len();
+    if count > 0 {
+        let live = leases.iter().map(|lease| lease.id.as_str()).collect();
+        save(store.root(), found, &live)?;
+    }
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::MetadataExt;
 
     #[test]
     fn saves_and_loads_and_ignores_a_bad_file() {
@@ -69,11 +176,83 @@ mod tests {
             at: 7,
             took_ms: 8,
         };
-        save(dir.path(), BTreeMap::from([("a".to_string(), saved)])).unwrap();
+        let live = HashSet::from(["a"]);
+        save(
+            dir.path(),
+            BTreeMap::from([("a".to_string(), saved)]),
+            &live,
+        )
+        .unwrap();
         assert_eq!(load(dir.path())["a"], saved);
+        // Private, as the other files in the store are.
+        for file in [FILE, LOCK] {
+            let mode = fs::metadata(dir.path().join(file)).unwrap().mode();
+            assert_eq!(mode & 0o777, 0o600, "{file}");
+        }
         fs::write(dir.path().join(FILE), r#"{"version":99,"leases":{}}"#).unwrap();
         assert!(load(dir.path()).is_empty());
         fs::write(dir.path().join(FILE), "not json").unwrap();
         assert!(load(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn writers_keep_each_others_walks_and_the_later_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let walk = |at| Saved {
+            folder: Some((1, 2, 3, 4)),
+            bytes: at,
+            newest: 0,
+            at,
+            took_ms: 1,
+        };
+        let live = HashSet::from(["a", "b", "c"]);
+        let one = BTreeMap::from([("a".to_string(), walk(10)), ("b".to_string(), walk(20))]);
+        save(dir.path(), one, &live).unwrap();
+        // A dashboard that loaded earlier saves an older walk of b, and a.
+        let two = BTreeMap::from([("b".to_string(), walk(5)), ("c".to_string(), walk(30))]);
+        save(dir.path(), two, &live).unwrap();
+        let saved = load(dir.path());
+        assert_eq!(saved["a"], walk(10));
+        assert_eq!(saved["b"], walk(20));
+        assert_eq!(saved["c"], walk(30));
+        // Leases that are gone are forgotten.
+        save(dir.path(), BTreeMap::new(), &HashSet::from(["c"])).unwrap();
+        assert_eq!(load(dir.path()).keys().collect::<Vec<_>>(), ["c"]);
+    }
+
+    #[test]
+    fn warm_walks_only_folders_without_a_saved_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::create_dir_all(base.join("app")).unwrap();
+        fs::write(base.join("app").join(".git"), "gitdir: x").unwrap();
+        let store = Store::at(&base.join("home")).unwrap();
+        let (a, path_a) = store
+            .lease(&base.join("app"), Some("a"), None, None)
+            .unwrap();
+        let (b, path_b) = store
+            .lease(&base.join("app"), Some("b"), None, None)
+            .unwrap();
+        fs::write(path_a.join("x"), vec![0; 10_000]).unwrap();
+        fs::write(path_b.join("y"), "y").unwrap();
+        let (budget, quick) = (Duration::from_secs(30), Duration::from_secs(5));
+        assert_eq!(warm(&store, budget, quick).unwrap(), 2);
+        let saved = load(store.root());
+        assert!(saved[&a.id].bytes >= 10_000);
+        assert_eq!(saved[&a.id].folder, store.folder(&a).unwrap());
+        // Walks already saved are left alone.
+        assert_eq!(warm(&store, budget, quick).unwrap(), 0);
+        // An older walk of the folder the lease had before does not count.
+        let old = Saved {
+            folder: Some((0, 0, 0, 0)),
+            at: 1,
+            ..saved[&b.id]
+        };
+        fs::remove_file(store.root().join(FILE)).unwrap();
+        let live = HashSet::from([a.id.as_str(), b.id.as_str()]);
+        let walks = BTreeMap::from([(a.id.clone(), saved[&a.id]), (b.id.clone(), old)]);
+        save(store.root(), walks, &live).unwrap();
+        assert_eq!(warm(&store, budget, quick).unwrap(), 1);
+        assert_eq!(load(store.root())[&b.id].folder, store.folder(&b).unwrap());
     }
 }

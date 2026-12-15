@@ -28,9 +28,9 @@ This group ships on its own. Sizes come from flags, `--size`, built-in sizes or 
 
 ## 3. Dashboard and notices
 
-- [ ] 3.1 Add the runs thread and the `w` table to `sublet top`, tested at normal, minimum and small sizes, ASCII and `NO_COLOR`
-- [ ] 3.2 Add the header part, the note line, the pressure line and the long-run warning
-- [ ] 3.3 Add `r` on a run, with confirmation
+- [x] 3.1 Add the runs thread and the `w` table to `sublet top`, tested at normal, minimum and small sizes, ASCII and `NO_COLOR`
+- [x] 3.2 Add the header part, the note line, the pressure line and the long-run warning
+- [x] 3.3 Add `r` on a run, with confirmation
 - [ ] 3.4 Add the runs line to `sublet service status`
 - [ ] 3.5 Add the waiting notification, with the 6-hour limit and names rule
 - [ ] 3.6 Add `sublet run --nice N` and the host `nice` setting
