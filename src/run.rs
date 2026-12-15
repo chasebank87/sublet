@@ -10,7 +10,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -100,19 +100,52 @@ fn kill(mut child: Child) {
 
 pub const STALLED: &str = "a disk did not respond";
 
+/// The error of `limited` when its limit passed. The work goes on in the
+/// thread that was left behind, and this can still tell when it ends.
+#[derive(Debug)]
+pub struct Stalled(Arc<(Mutex<bool>, Condvar)>);
+
+impl Stalled {
+    /// Whether the work left behind ends within `limit`. A slow disk ends
+    /// it soon after; an access that macOS holds for a prompt does not.
+    pub fn ends_within(&self, limit: Duration) -> bool {
+        let (done, changed) = &*self.0;
+        let done = done.lock().unwrap_or_else(|e| e.into_inner());
+        let (done, _) = changed
+            .wait_timeout_while(done, limit, |done| !*done)
+            .unwrap_or_else(|e| e.into_inner());
+        *done
+    }
+}
+
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(STALLED)
+    }
+}
+
+impl std::error::Error for Stalled {}
+
 /// Runs `work` on a thread, because a dead network folder can block any file
-/// lookup without end. After the limit, the thread is left behind.
+/// lookup without end. After the limit, the thread is left behind, and the
+/// error is a `Stalled`.
 pub fn limited<T: Send + 'static>(
     limit: Duration,
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
     let (send, receive) = mpsc::channel();
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let ended = Arc::clone(&done);
     thread::spawn(move || {
-        let _ = send.send(work());
+        let result = work();
+        let (done, changed) = &*ended;
+        *done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        changed.notify_all();
+        let _ = send.send(result);
     });
     match receive.recv_timeout(limit) {
         Ok(result) => result,
-        Err(_) => bail!(STALLED),
+        Err(_) => Err(Stalled(done).into()),
     }
 }
 
@@ -396,6 +429,32 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
         command
+    }
+
+    #[test]
+    fn a_stall_tells_when_the_work_ends() {
+        let error = limited(Duration::from_millis(10), || {
+            thread::sleep(Duration::from_millis(100));
+            Ok(())
+        })
+        .unwrap_err()
+        .context("storage space a is not available");
+        assert!(format!("{error:#}").ends_with(STALLED));
+        let stalled = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Stalled>())
+            .unwrap();
+        assert!(stalled.ends_within(Duration::from_secs(10)));
+        let (send, receive) = mpsc::channel::<()>();
+        let error = limited(Duration::from_millis(10), move || {
+            let _ = receive.recv();
+            Ok(())
+        })
+        .unwrap_err();
+        let stalled = error.downcast_ref::<Stalled>().unwrap();
+        assert!(!stalled.ends_within(Duration::from_millis(50)));
+        drop(send);
+        assert!(stalled.ends_within(Duration::from_secs(10)));
     }
 
     #[test]

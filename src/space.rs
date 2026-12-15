@@ -4,7 +4,7 @@
 //! trash, and is used only while its own ID can be read there.
 
 use crate::{
-    access, run, scan,
+    access, pending, run, scan,
     store::{self, Store, make_dir, write_atomic},
     text,
 };
@@ -150,14 +150,40 @@ impl Space {
         format!("{}\n", self.id)
     }
 
-    /// Fails unless this space's own disk is there.
+    /// Fails unless this space's own disk is there. A scheduled run does
+    /// not touch a space that macOS may be holding, as `pending` says.
     pub fn check(&self) -> Result<()> {
         let space = self.clone();
-        run::limited(LIMIT, move || space.check_now())
-            .with_context(|| format!("storage space {} is not available", self.name))
+        // A wait has its own report, which names the space.
+        self.guard(|| {
+            run::limited(check_limit(), move || space.check_now())
+                .with_context(|| format!("storage space {} is not available", self.name))
+        })
+    }
+
+    /// Runs `work`, an access to this space, as `pending::guard` does.
+    pub fn guard<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        pending::guard(&self.id, work)
+    }
+
+    /// Runs `work`, which reads only a path's details or the free space of
+    /// this space's disk, as `pending::guard_light` does.
+    pub fn guard_light<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        pending::guard_light(&self.id, work)
     }
 
     fn check_now(&self) -> Result<()> {
+        #[cfg(test)]
+        {
+            touch(&self.path);
+            while HANGING
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&self.path)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
         let marker = self.path.join(MARKER);
         if let Ok(meta) = fs::symlink_metadata(&marker) {
             ensure!(meta.is_file(), "its ID is not a file");
@@ -199,20 +225,22 @@ impl Space {
         self.check()?;
         let dirs = [self.leases(), self.trash()];
         let probe = self.leases().join(store::unique(PROBE));
-        run::limited(LIMIT, move || {
-            for dir in dirs {
-                rustix::fs::access(&dir, rustix::fs::Access::WRITE_OK)?;
-            }
-            // A sandbox can refuse what the permissions allow.
-            fs::create_dir(&probe)?;
-            fs::remove_dir(&probe)?;
-            Ok(())
+        self.guard(|| {
+            run::limited(LIMIT, move || {
+                for dir in dirs {
+                    rustix::fs::access(&dir, rustix::fs::Access::WRITE_OK)?;
+                }
+                // A sandbox can refuse what the permissions allow.
+                fs::create_dir(&probe)?;
+                fs::remove_dir(&probe)?;
+                Ok(())
+            })
+            .with_context(|| format!("storage space {} cannot be written", self.name))
         })
-        .with_context(|| format!("storage space {} cannot be written", self.name))
     }
 
     pub fn free(&self) -> Result<u64> {
-        free(&self.path)
+        self.guard_light(|| free(&self.path))
     }
 
     /// The free space to keep on its disk, with `reserve` as the default.
@@ -234,8 +262,64 @@ impl Space {
     }
 }
 
+/// Paths that were read, in tests, so that a test can tell that a space
+/// was left alone.
+#[cfg(test)]
+pub static TOUCHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Spaces whose check does not end, as when macOS holds it, in tests.
+#[cfg(test)]
+static HANGING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+thread_local! {
+    /// Replaces `LIMIT` for checks that this thread starts, in tests.
+    pub static TEST_LIMIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes the check of the space at `path` hang or end, in tests.
+#[cfg(test)]
+pub fn hang(path: &Path, hangs: bool) {
+    let mut hanging = HANGING.lock().unwrap_or_else(|e| e.into_inner());
+    hanging.retain(|other| other != path);
+    if hangs {
+        hanging.push(path.to_path_buf());
+    }
+}
+
+fn check_limit() -> Duration {
+    #[cfg(test)]
+    if let Some(limit) = TEST_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    LIMIT
+}
+
+/// Notes a read of `path`, in tests.
+#[cfg(test)]
+pub fn touch(path: &Path) {
+    let mut touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    touched.push(path.to_path_buf());
+}
+
+/// How many reads were noted, in tests.
+#[cfg(test)]
+pub fn touches() -> usize {
+    TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).len()
+}
+
+/// Whether anything under `dir` was read after the first `since` reads, in
+/// tests.
+#[cfg(test)]
+pub fn was_touched(dir: &Path, since: usize) -> bool {
+    let touched = TOUCHED.lock().unwrap_or_else(|e| e.into_inner());
+    touched.iter().skip(since).any(|path| path.starts_with(dir))
+}
+
 /// Free bytes on the disk that has `path`.
 pub fn free(path: &Path) -> Result<u64> {
+    #[cfg(test)]
+    touch(path);
     let path = path.to_path_buf();
     run::limited(LIMIT, move || {
         // `statvfs` cannot count the blocks of a large disk.
@@ -246,6 +330,8 @@ pub fn free(path: &Path) -> Result<u64> {
 
 /// Bytes in use on the whole disk that has `path`.
 pub fn disk_used(path: &Path) -> Result<u64> {
+    #[cfg(test)]
+    touch(path);
     let path = path.to_path_buf();
     run::limited(LIMIT, move || {
         let stat = rustix::fs::statfs(&path)?;
@@ -256,6 +342,8 @@ pub fn disk_used(path: &Path) -> Result<u64> {
 
 /// Whether `path` and `other` are on the same disk.
 pub fn same_disk(path: &Path, other: &Path) -> Result<bool> {
+    #[cfg(test)]
+    touch(path);
     let (path, other) = (path.to_path_buf(), other.to_path_buf());
     run::limited(LIMIT, move || {
         Ok(fs::metadata(&path)?.dev() == fs::metadata(&other)?.dev())
@@ -264,6 +352,8 @@ pub fn same_disk(path: &Path, other: &Path) -> Result<bool> {
 
 /// The size of the disk that has `path`.
 pub fn disk_size(path: &Path) -> Result<u64> {
+    #[cfg(test)]
+    touch(path);
     let path = path.to_path_buf();
     run::limited(LIMIT, move || {
         let stat = rustix::fs::statfs(&path)?;
@@ -701,6 +791,10 @@ pub fn remove(store: &Store, name: &str, forget: bool) -> Result<usize> {
     let count = store.forget_space(&space.id, forget)?;
     // The records go first, because they need the space's path.
     save(store.root(), &config)?;
+    // Scheduled cleanup no longer waits for it.
+    if let Err(e) = pending::clear(store.root(), &space.id) {
+        warn!("sublet: {e:#}");
+    }
     if space.check().is_ok() {
         let _ = fs::remove_file(space.path.join(MARKER));
     }

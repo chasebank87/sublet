@@ -22,6 +22,8 @@ static LSOF: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// maps once, and matches them against the leases folder. A listing that cannot
 /// be trusted is an error, so that callers keep the folders.
 pub fn in_use(leases: &Path) -> Result<InUse> {
+    #[cfg(test)]
+    crate::space::touch(leases);
     // lsof must list this open folder under its exact path. If it spells the
     // path differently, nothing else would match either.
     let control = leases.to_path_buf();
@@ -30,7 +32,10 @@ pub fn in_use(leases: &Path) -> Result<InUse> {
     let turn = LSOF.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let output = run::output(
         Command::new("/usr/sbin/lsof")
-            .args(["-n", "-P", "-w", "-F", "pcfatDin", "-u"])
+            // -b avoids kernel calls that can block, such as a stat of a
+            // disk that does not answer. Paths, devices and inodes still come
+            // from each process's own file table.
+            .args(["-b", "-n", "-P", "-w", "-F", "pcfatDin", "-u"])
             .arg(rustix::process::getuid().as_raw().to_string())
             .env("LC_ALL", "en_US.UTF-8"),
         &[],
