@@ -21,6 +21,11 @@ use std::{
 const FILE: &str = "usage.json";
 /// Held while the file is read and written again, so that no change is lost.
 const LOCK: &str = "usage.lock";
+/// When cleanup last ran out of its longer time measuring a place, by key,
+/// until a total of it is saved. Apart from `FILE`, because an older sublet
+/// that still runs would not read that file with a new field, and would
+/// save it empty.
+const SLOW_FILE: &str = "slow-places.json";
 const VERSION: u32 = 1;
 /// The most deletions kept per list. Older ones only raise `dropped`.
 const KEPT: usize = 256;
@@ -163,6 +168,47 @@ pub fn place_age(root: &Path, key: &str, now: u64) -> Option<u64> {
     Some(now.saturating_sub(size.at))
 }
 
+/// How long ago cleanup last ran out of its longer time measuring a place.
+pub fn slow_age(root: &Path, key: &str, now: u64) -> Option<u64> {
+    let at = read_slow(root).get(key).copied()?;
+    Some(now.saturating_sub(at))
+}
+
+/// Notes that cleanup ran out of its longer time measuring a place.
+pub fn record_slow(root: &Path, key: &str, now: u64) {
+    change_slow(root, |slow| {
+        slow.insert(key.into(), now);
+    });
+}
+
+fn read_slow(root: &Path) -> BTreeMap<String, u64> {
+    fs::read(root.join(SLOW_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Changes the slow places under the same lock as `FILE`.
+fn change_slow(root: &Path, edit: impl FnOnce(&mut BTreeMap<String, u64>)) {
+    let result = lock(root).and_then(|_lock| {
+        let mut slow = read_slow(root);
+        let before = slow.clone();
+        edit(&mut slow);
+        if slow == before {
+            return Ok(());
+        }
+        write_atomic(
+            &root.join(SLOW_FILE),
+            &serde_json::to_vec_pretty(&slow)?,
+            0o600,
+        )
+        .with_context(|| format!("write {SLOW_FILE}"))
+    });
+    if let Err(e) = result {
+        warn!("sublet: could not save sizes: {e:#}");
+    }
+}
+
 /// The size of a lease, if it was measured less than `FRESH` ago.
 pub fn lease(root: &Path, id: &str, now: u64) -> Option<u64> {
     let size = read(root).leases.get(id).copied()?;
@@ -247,6 +293,13 @@ pub fn record(
             .retain(|_, size| now.saturating_sub(size.at) < LEASE_STALE);
         true
     });
+    if !places.is_empty() {
+        change_slow(root, |slow| {
+            for (key, _) in places {
+                slow.remove(key);
+            }
+        });
+    }
 }
 
 impl File {
@@ -305,6 +358,20 @@ fn save(root: &Path, file: &File) -> Result<()> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    /// An older sublet that still runs must keep reading `FILE`.
+    #[test]
+    fn slow_places_leave_the_totals_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        record(root, mark(root), &[("a".into(), 5)], &[], 100);
+        let before = fs::read(root.join(FILE)).unwrap();
+        record_slow(root, "a", 200);
+        assert_eq!(fs::read(root.join(FILE)).unwrap(), before);
+        assert_eq!(slow_age(root, "a", 250), Some(50));
+        record(root, mark(root), &[("a".into(), 6)], &[], 300);
+        assert_eq!(slow_age(root, "a", 350), None);
+    }
 
     #[test]
     fn totals_are_kept() {

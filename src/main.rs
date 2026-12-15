@@ -442,7 +442,8 @@ fn run(command: Commands) -> Result<()> {
                 Ok(())
             }
         },
-        Commands::Reap { .. } => reap(&Store::open()?),
+        // Nobody waits for scheduled cleanup, so it may measure longer.
+        Commands::Reap { .. } => reap(&Store::open()?.for_reap(service::is_scheduled_run())),
         Commands::Terminate { idle, dry_run } => match Store::open_existing()? {
             Some(store) if dry_run => preview(&store.cap_idle(idle), false),
             Some(store) => reap(&store.cap_idle(idle)),
@@ -841,6 +842,19 @@ fn reap(store: &Store) -> Result<()> {
         log(&format!("{} {line}", clock::format(scan::now())));
     });
     notify::deleted(store, &gone);
+    // A scheduled run can last longer than the 15 minutes until the next one,
+    // which then leaves the work and the record of the last run to it.
+    if scheduled
+        && result
+            .as_ref()
+            .is_err_and(|e| e.to_string() == store::REAP_BUSY)
+    {
+        log(&format!(
+            "{} skipped: the last run has not finished",
+            clock::format(scan::now())
+        ));
+        return Ok(());
+    }
     if scheduled {
         // Failed merge checks do not fail the run, but they are a problem
         // for `sublet service status` to show.

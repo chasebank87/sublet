@@ -256,19 +256,76 @@ fn last_signal(text: &str) -> Option<&str> {
         .filter(|signal| !signal.starts_with('0'))
 }
 
+/// Why launchd could not start the job, such as after an upgrade replaced
+/// the program that it had checked.
+fn spawn_failure(text: &str) -> Option<String> {
+    let value = |key: &str| {
+        text.lines()
+            .find_map(|line| line.trim().strip_prefix(key))
+            .map(str::trim)
+    };
+    // A reason alone may be left from a failure that a later start fixed.
+    if value("job state = ") != Some("spawn failed") {
+        return None;
+    }
+    Some(match value("last exit reason = ") {
+        Some(reason) => format!("launchd could not start it: {reason}"),
+        None => "launchd could not start it".into(),
+    })
+}
+
+/// Whether the last run had problems. A space that stalled, rather than one
+/// whose disk was away, is one.
+fn had_problems(run: &LastRun) -> bool {
+    !run.ok || run.unavailable.iter().any(|why| why.contains(run::STALLED))
+}
+
+/// The first line of `status` and the problems that launchd shows, from
+/// what `launchctl print` printed.
+fn job_summary(
+    installed: bool,
+    loaded: bool,
+    text: &str,
+    unicode: bool,
+) -> (&'static str, Vec<String>) {
+    let mut problems = Vec::new();
+    let failure = spawn_failure(text).filter(|_| loaded);
+    let headline = match (installed, loaded) {
+        (true, true) if failure.is_some() => "Installed, but it cannot start.",
+        (true, true) => "Installed. It runs every 15 minutes.",
+        (true, false) => "Installed but not loaded. Run `sublet service install` again.",
+        (false, true) => "Loaded, but its file is missing. Run `sublet service install` again.",
+        (false, false) => "Not installed.",
+    };
+    match failure {
+        // The exit code that launchd sets then is not from a run.
+        Some(failure) => problems.push(format!(
+            "{}. Run `sublet service install` again.",
+            text::clean(&failure, unicode)
+        )),
+        None if loaded => {
+            if let Some(code) = last_exit(text).filter(|code| *code != 0) {
+                problems.push(format!("the last run ended with code {code}."));
+            }
+            if let Some(signal) = last_signal(text) {
+                problems.push(format!(
+                    "the last run was stopped by {}.",
+                    text::clean(signal, unicode)
+                ));
+            }
+        }
+        None => {}
+    }
+    (headline, problems)
+}
+
 pub fn status() -> Result<()> {
     let printed = launchctl(&["print", &format!("{}/{LABEL}", domain())])?;
     let loaded = printed.status.success();
-    say!(
-        "{}",
-        match (is_installed(), loaded) {
-            (true, true) => "Installed. It runs every 15 minutes.",
-            (true, false) => "Installed but not loaded. Run `sublet service install` again.",
-            (false, true) => "Loaded, but its file is missing. Run `sublet service install` again.",
-            (false, false) => "Not installed.",
-        }
-    );
+    let text = String::from_utf8_lossy(&printed.stdout);
     let unicode = text::unicode();
+    let (headline, problems) = job_summary(is_installed(), loaded, &text, unicode);
+    say!("{headline}");
     if is_installed() {
         match installed_program(&plist_path()?) {
             Some(program) if !run::is_program(&program) => say!(
@@ -280,17 +337,8 @@ pub fn status() -> Result<()> {
         }
     }
     let root = store::home()?.join(".sublet");
-    if loaded {
-        let text = String::from_utf8_lossy(&printed.stdout);
-        if let Some(code) = last_exit(&text).filter(|code| *code != 0) {
-            say!("Problem: the last run ended with code {code}.");
-        }
-        if let Some(signal) = last_signal(&text) {
-            say!(
-                "Problem: the last run was stopped by {}.",
-                text::clean(signal, unicode)
-            );
-        }
+    for problem in problems {
+        say!("Problem: {problem}");
     }
     let last = fs::read(root.join(LAST_RUN))
         .ok()
@@ -300,10 +348,10 @@ pub fn status() -> Result<()> {
             "Last finished run: {} ({} ago), {}, {} deleted.",
             clock::format(run.finished),
             duration::format(scan::now().saturating_sub(run.finished)),
-            if run.ok {
-                "no problems"
-            } else {
+            if had_problems(&run) {
                 "with problems"
+            } else {
+                "no problems"
             },
             run.deleted
         );
@@ -390,6 +438,72 @@ mod tests {
         let text = "\tlast terminating signal = Killed: 9\n";
         assert_eq!(last_signal(text), Some("Killed: 9"));
         assert_eq!(last_signal("\tlast exit code = 0\n"), None);
+    }
+
+    #[test]
+    fn reads_a_failed_start() {
+        let failed = "io.github.chasebank87.sublet = {\n\tactive count = 0\n\tstate = not running\n\
+            \tlast exit code = 78: EX_CONFIG\n\tlast exit reason = OS_REASON_CODESIGNING\n\
+            \tendpoints = {\n\t\t\"x\" = {\n\t\t\tstate = active\n\t\t}\n\t}\n\
+            \tjob state = spawn failed\n}\n";
+        assert_eq!(
+            spawn_failure(failed).as_deref(),
+            Some("launchd could not start it: OS_REASON_CODESIGNING")
+        );
+        let no_reason = "\tjob state = spawn failed\n";
+        assert_eq!(
+            spawn_failure(no_reason).as_deref(),
+            Some("launchd could not start it")
+        );
+        let fine = "\tlast exit code = 0\n\tlast exit reason = OS_REASON_CODESIGNING\n\
+            \tjob state = exited\n";
+        assert_eq!(spawn_failure(fine), None);
+        assert_eq!(spawn_failure(""), None);
+    }
+
+    #[test]
+    fn status_says_a_job_that_cannot_start() {
+        let failed = "\tlast exit code = 78: EX_CONFIG\n\
+            \tlast exit reason = OS_REASON_CODESIGNING\n\tjob state = spawn failed\n";
+        let (headline, problems) = job_summary(true, true, failed, false);
+        assert_eq!(headline, "Installed, but it cannot start.");
+        // The exit code is launchd's, not one from a run.
+        assert_eq!(
+            problems,
+            [
+                "launchd could not start it: OS_REASON_CODESIGNING. Run `sublet service install` \
+              again."
+            ]
+        );
+        // A job that is not loaded shows nothing from launchd.
+        let (headline, problems) = job_summary(true, false, failed, false);
+        assert_eq!(
+            headline,
+            "Installed but not loaded. Run `sublet service install` again."
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+        let ran = "\tlast exit code = 1\n\tjob state = exited\n";
+        let (headline, problems) = job_summary(true, true, ran, false);
+        assert_eq!(headline, "Installed. It runs every 15 minutes.");
+        assert_eq!(problems, ["the last run ended with code 1."]);
+    }
+
+    #[test]
+    fn a_stalled_space_is_a_problem() {
+        let last = |ok, unavailable: &str| LastRun {
+            finished: 1,
+            ok,
+            deleted: 0,
+            unchecked: None,
+            unavailable: vec![unavailable.to_string()],
+            kept: Vec::new(),
+            low_space: Vec::new(),
+        };
+        let away = "storage space a is not available: it is not connected";
+        assert!(!had_problems(&last(true, away)));
+        assert!(had_problems(&last(false, away)));
+        let stalled = format!("storage space a is not available: {}", run::STALLED);
+        assert!(had_problems(&last(true, &stalled)));
     }
 
     #[test]
