@@ -512,7 +512,10 @@ impl Waiting {
                     ));
                 }
                 let (holder, run) = (&holder, run.clone());
-                scope.spawn(move || keep_sampling(holder, run, &stopped, SAMPLE));
+                // Without a thread, the run only goes unmeasured.
+                let _ = thread::Builder::new().spawn_scoped(scope, move || {
+                    keep_sampling(holder, run, &stopped, SAMPLE, SAVE_SAMPLE);
+                });
             });
             drop::<mpsc::Sender<()>>(stop);
             result
@@ -694,40 +697,39 @@ fn keep_sampling(
     mut run: Run,
     stopped: &mpsc::Receiver<()>,
     every: Duration,
+    save_every: Duration,
 ) {
     let Some(command) = run.command else {
         return;
     };
+    // A server that the command leaves behind moves to a group of its own. It
+    // must not keep the run of a killed `sublet`, nor be ended with it.
+    let mut group = command.group();
     let mut roots = vec![command];
     let mut last = Sample::of(&roots);
+    let mut on_disk = run.clone();
     let mut saved: Option<Instant> = None;
     while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+        // `timeout` moves to a group of its own after it started.
+        group = command.group().or(group);
         let now = Sample::of(&roots);
-        let idle_since = match now.is_idle_since(&last) {
+        run.idle_since = match now.is_idle_since(&last) {
             true => run.idle_since.or(Some(scan::now())),
             false => None,
         };
+        run.live = Some(now.memory);
+        let ours = |proc: &&Proc| **proc != command && group.is_some() && proc.group() == group;
+        run.sampled = now.procs.iter().filter(ours).copied().collect();
         // A process whose parent ended is no longer under the command, so
         // those seen before stay.
-        roots.clone_from(&now.procs);
-        if !roots.contains(&command) {
-            roots.insert(0, command);
-        }
-        let woke = run.idle_since.is_some() && idle_since.is_none();
-        let sampled: Vec<Proc> = now
-            .procs
-            .iter()
-            .copied()
-            .filter(|p| *p != command)
-            .collect();
-        let changed =
-            run.idle_since != idle_since || run.live != Some(now.memory) || run.sampled != sampled;
-        run.idle_since = idle_since;
-        run.live = Some(now.memory);
-        run.sampled = sampled;
-        let due = saved.is_none_or(|saved| saved.elapsed() >= SAVE_SAMPLE);
-        // The next sample tries again after an error.
-        if changed && (woke || due) && holder.save(&run).is_ok() {
+        roots = vec![command];
+        roots.extend(&run.sampled);
+        // Compared with what others can read, so that a change which came too
+        // soon after a save, or whose save failed, is written later.
+        let woke = on_disk.idle_since.is_some() && run.idle_since.is_none();
+        let due = saved.is_none_or(|saved| saved.elapsed() >= save_every);
+        if on_disk != run && (woke || due) && holder.save(&run).is_ok() {
+            on_disk.clone_from(&run);
             saved = Some(Instant::now());
         }
         last = now;
@@ -818,6 +820,7 @@ mod tests {
             budget: settings.budget(machine),
             avail: 40 * GB,
             pressure: Pressure::Normal,
+            spare: 16,
         }
     }
 
@@ -1217,12 +1220,14 @@ mod tests {
             ("QUIT", rustix::process::Signal::QUIT),
             ("TERM", rustix::process::Signal::TERM),
         ] {
+            // Perl, because /bin/sh now and then loses a SIGINT that comes
+            // while it starts or waits for another program.
             let trap = format!(
-                "trap 'echo got {name} >&2; exit 3' {name}; echo ready; \
-                 while :; do sleep 0.05; done"
+                "$| = 1; $SIG{{{name}}} = sub {{ print STDERR qq(got {name}\\n); exit 3 }}; \
+                 print qq(ready\\n); sleep 1 while 1"
             );
             let mut child = place
-                .command(&["--", "/bin/sh", "-c", &trap])
+                .command(&["--", "/usr/bin/perl", "-e", &trap])
                 .process_group(0)
                 .spawn()
                 .unwrap();
@@ -1249,8 +1254,9 @@ mod tests {
         assert!(place.mine().is_empty());
     }
 
-    /// Samples are saved while the command runs, with the processes whose
-    /// parent ended, and none is written once the run ended.
+    /// Samples are saved while the command runs, without the processes that
+    /// moved to a group of their own. A change that comes too soon after a
+    /// save is written later, so a run that hangs is seen as idle.
     #[test]
     fn samples_show_what_a_run_uses() {
         let dir = tempfile::tempdir().unwrap();
@@ -1267,8 +1273,11 @@ mod tests {
         };
         let mut run = Run::new(ask, 1, scan::now()).unwrap();
         let holder = runs.join(&runs.lock().unwrap(), &mut run).unwrap();
-        let mut child = Command::new("/bin/sh")
-            .args(["-c", "/bin/sleep 30 & wait"])
+        // Busy for about 2 seconds, then it hangs.
+        let script = "set -m; /bin/sleep 60 & set +m; /bin/sleep 60 & \
+                      end=$((SECONDS + 2)); while [ $SECONDS -lt $end ]; do :; done; wait";
+        let mut child = Command::new("/bin/bash")
+            .args(["-c", script])
             .spawn()
             .unwrap();
         run.state = State::Running;
@@ -1277,32 +1286,86 @@ mod tests {
         run.command = Proc::of(child.id() as i32);
         holder.save(&run).unwrap();
         let (stop, stopped) = mpsc::channel::<()>();
-        let saved = thread::scope(|scope| {
+        let (first, last) = thread::scope(|scope| {
             let (holder, run) = (&holder, run.clone());
             scope.spawn(move || {
-                keep_sampling(holder, run, &stopped, Duration::from_millis(200));
+                let (every, save) = (Duration::from_millis(200), Duration::from_secs(4));
+                keep_sampling(holder, run, &stopped, every, save);
             });
-            let deadline = Instant::now() + Duration::from_secs(30);
-            let saved = loop {
-                let saved = runs.list().unwrap().0.remove(0);
-                if saved.live.is_some() || Instant::now() >= deadline {
-                    break saved;
+            let wait_for = |found: fn(&Run) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(30);
+                loop {
+                    let saved = runs.list().unwrap().0.remove(0);
+                    if found(&saved) || Instant::now() >= deadline {
+                        return saved;
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
-                thread::sleep(Duration::from_millis(20));
             };
+            let first = wait_for(|run| run.live.is_some());
+            let last = wait_for(|run| run.idle_since.is_some());
             drop(stop);
-            saved
+            (first, last)
         });
-        assert!(saved.live.is_some_and(|live| live > 0));
-        assert_eq!(saved.sampled.len(), 1, "{saved:?}");
-        assert!(saved.is_orphaned(scan::now() + 1000));
-        for proc in crate::procs::tree(&[run.command.unwrap()]) {
+        let tree = crate::procs::tree(&[run.command.unwrap()]);
+        for proc in &tree {
             let pid = rustix::process::Pid::from_raw(proc.pid).unwrap();
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
         }
         child.wait().unwrap();
+        assert!(first.live.is_some_and(|live| live > 0) && first.idle_since.is_none());
+        assert!(last.idle_since.is_some(), "{last:?}");
+        assert_eq!((tree.len(), last.sampled.len()), (3, 1), "{last:?}");
         holder.end(&runs.lock().unwrap()).unwrap();
         assert!(runs.list().unwrap().0.is_empty());
+    }
+
+    /// The command gets a signal to the whole group once, and one to sublet
+    /// alone too.
+    #[test]
+    fn a_signal_reaches_the_command_once() {
+        use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+        let place = Place::new();
+        let trap = "$| = 1; $n = 0; $SIG{INT} = sub { $n++ }; \
+                    $SIG{TERM} = sub { print qq(got $n\\n); exit 0 }; \
+                    print qq(ready\\n); sleep 1 while 1";
+        let mut child = place
+            .command(&["--", "/usr/bin/perl", "-e", trap])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        read_until(&mut stdout, "ready");
+        let pid = Pid::from_child(&child);
+        let pause = || thread::sleep(Duration::from_millis(700));
+        kill_process_group(pid, Signal::INT).unwrap();
+        pause();
+        kill_process(pid, Signal::INT).unwrap();
+        pause();
+        kill_process_group(pid, Signal::INT).unwrap();
+        pause();
+        kill_process(pid, Signal::TERM).unwrap();
+        read_until(&mut stdout, "got 3");
+        assert_eq!(ended(child).0, 0);
+    }
+
+    /// Such as `timeout`, which a signal to sublet's group does not reach.
+    #[test]
+    fn a_group_signal_is_passed_to_a_command_in_its_own_group() {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        let place = Place::new();
+        let script = "setpgrp(0, 0); $| = 1; $SIG{TERM} = sub { print qq(got it\\n); exit 0 }; \
+                      print qq(ready\\n); sleep 1 while 1";
+        let mut child = place
+            .command(&["--", "/usr/bin/perl", "-e", script])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        read_until(&mut stdout, "ready");
+        kill_process_group(Pid::from_child(&child), Signal::TERM).unwrap();
+        read_until(&mut stdout, "got it");
+        assert_eq!(ended(child).0, 0);
     }
 
     #[test]

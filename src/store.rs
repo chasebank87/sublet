@@ -29,7 +29,7 @@ const VERSION: u32 = 1;
 /// How long a folder stays unused after its branch was merged.
 const QUIET: u64 = 3600;
 /// Measuring one folder on another disk, which may stop responding.
-const SCAN_LIMIT: Duration = Duration::from_secs(60);
+pub const SCAN_LIMIT: Duration = Duration::from_secs(60);
 /// Measuring all folders of one place.
 const USED_LIMIT: Duration = Duration::from_secs(60);
 /// Measuring one folder in scheduled cleanup, where nobody waits. A folder
@@ -594,6 +594,8 @@ impl Store {
             let _ = Command::new("/usr/bin/tmutil")
                 .arg("addexclusion")
                 .arg(&root)
+                // It must not keep the disk of the current folder busy.
+                .current_dir("/")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1724,7 +1726,7 @@ impl Store {
         ensure!(is_id(id), "{id:?} is not a lease ID");
         let path = self.records().join(format!("{id}.json"));
         let text = fs::read(&path).with_context(|| format!("no lease {id}"))?;
-        Self::parse(id, &text)
+        Self::parse(id, &text).with_context(|| start_over(&path))
     }
 
     /// Reads the record of a folder that was left on a space, or in the sublet
@@ -1737,7 +1739,7 @@ impl Store {
         );
         let path = self.left_record(space, id);
         let text = fs::read(&path).with_context(|| format!("no folder {id} was left"))?;
-        let mut lease = Self::parse(id, &text)?;
+        let mut lease = Self::parse(id, &text).with_context(|| start_over(&path))?;
         ensure!(
             lease.space.as_deref() == space && lease.merge.is_none(),
             "the record for {id} is not valid"
@@ -1762,12 +1764,8 @@ impl Store {
     }
 
     fn parse(id: &str, text: &[u8]) -> Result<Lease> {
-        let lease: Lease = serde_json::from_slice(text).with_context(|| {
-            format!(
-                "unreadable record for {id}; to start over, move {id}.json out of the \
-                     records folder in ~/.sublet"
-            )
-        })?;
+        let lease: Lease =
+            serde_json::from_slice(text).with_context(|| format!("unreadable record for {id}"))?;
         ensure!(
             lease.version == VERSION
                 && lease.id == id
@@ -1930,10 +1928,10 @@ impl Store {
             // quickly, or that has a subfolder nobody may read, still goes,
             // and its last size stands in.
             let bytes = match self.scan_limited(&lease, self.now(), Some(LOCKED_LIMIT)) {
-                Ok(scan) => scan.bytes,
-                Err(_) => scans::load(&self.root)
-                    .get(id)
-                    .map_or(0, |saved| saved.bytes),
+                Ok(scan) => Some(scan.bytes),
+                Err(e) if scan::is_too_slow(&e) || is_denied(&e) => None,
+                // Such as another disk that is mounted in it.
+                Err(e) => return Err(e),
             };
             if let Some(process) = procs::in_use(&self.leases_of(&lease)?)?.get(id) {
                 bail!("{id} is in use by {process}");
@@ -1945,8 +1943,11 @@ impl Store {
             Some(trashed) => match remove_on(space.as_ref(), &trashed) {
                 Ok(()) => {
                     let key = space.as_ref().map_or(usage::LOCAL_KEY, |space| &space.id);
-                    usage::forget(&self.root, key, Some(id), bytes);
-                    Released::Deleted(bytes)
+                    usage::forget(&self.root, key, Some(id), bytes, self.now());
+                    Released::Deleted(bytes.unwrap_or_else(|| {
+                        let saved = scans::load(&self.root);
+                        saved.get(id).map_or(0, |saved| saved.bytes)
+                    }))
                 }
                 Err(e) => Released::Trashed(format!("{e:#}")),
             },
@@ -2821,6 +2822,11 @@ impl Store {
         if let Some(max) = self.max_of(&lease).ok()?
             && now.saturating_sub(last_used) >= OVERSIZE_QUIET
         {
+            // A walk that ran out of time did not get its size. One that had
+            // all the time cleanup gives would only run out again.
+            if saved.partial && u128::from(saved.took_ms) < CLEANUP_SCAN_LIMIT.as_millis() {
+                return None;
+            }
             let often = match saved.bytes > max / 2 {
                 true => LARGE_AGE,
                 false => SIZE_AGE,
@@ -2860,7 +2866,16 @@ impl Store {
             took_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
             partial,
         };
-        self.walked.lock().unwrap().insert(lease.id.clone(), walk);
+        let mut walked = self.walked.lock().unwrap();
+        match walked.get_mut(&lease.id) {
+            // The short walk under the lock does not replace a whole one.
+            Some(whole) if partial && !whole.partial && whole.folder == folder => {
+                whole.newest = whole.newest.max(newest);
+            }
+            _ => {
+                walked.insert(lease.id.clone(), walk);
+            }
+        }
     }
 
     /// Whether the lease is due, with the folder's scan, which has `walk` as
@@ -3046,7 +3061,12 @@ impl Store {
                     Err(e) => match scan::seen_before_stop(&e) {
                         // Something wrote there since the first walk.
                         Some(seen) if seen > first.newest => return Ok(None),
-                        Some(_) => first,
+                        // A process may have started there since the first
+                        // check, and this walk was too short to show it.
+                        Some(_) => match self.in_use(&lease)? {
+                            Some(reason) => return Ok(Some(busy(&lease, reason))),
+                            None => first,
+                        },
                         None => return Err(e),
                     },
                 };
@@ -3094,7 +3114,7 @@ impl Store {
                     // A left folder can have the ID of a lease that is in
                     // use somewhere else.
                     let id = (!checked.left).then_some(checked.id.as_str());
-                    usage::forget(&self.root, key, id, found.bytes);
+                    usage::forget(&self.root, key, id, Some(found.bytes), self.now());
                     Outcome::Deleted(deleted(lease))
                 }
                 Err(e) => Outcome::Trashed {
@@ -3139,6 +3159,13 @@ impl Store {
                     "{} was replaced meanwhile; look again",
                     lease.id
                 );
+                let target = path.clone();
+                match lease.space {
+                    Some(ref id) => pending::guard_light(id, || {
+                        run::limited(space::LIMIT, move || check_mounts(&target))
+                    })?,
+                    None => check_mounts(&target)?,
+                }
                 // No longer than the ID, so paths inside do not grow too long.
                 let mut number = unique_number();
                 let dir = trash.clone();
@@ -3387,6 +3414,40 @@ fn kept(what: impl ToString, reason: &anyhow::Error) -> Outcome {
         None => reason,
     };
     Outcome::Kept { what, reason }
+}
+
+fn is_denied(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .filter_map(|e| e.downcast_ref::<io::Error>())
+        .any(|e| e.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// What to do about a record that cannot be read.
+fn start_over(path: &Path) -> String {
+    format!(
+        "to start over, move its record {} and its leased folder away",
+        path.display()
+    )
+}
+
+/// Fails if another disk, such as a disk image, is mounted in a folder.
+/// Moving the folder would take the mount along, and it could then not be
+/// ejected any more. This asks no disk but the folder's own.
+fn check_mounts(path: &Path) -> Result<()> {
+    let real = path.canonicalize()?;
+    for mount in space::mounts()? {
+        // The data volume is also shown at its own mount point.
+        let mount = mount
+            .strip_prefix("/System/Volumes/Data")
+            .map_or(mount.clone(), |rest| Path::new("/").join(rest));
+        ensure!(
+            mount == real || !mount.starts_with(&real),
+            "another disk is mounted in it at {}; eject that first",
+            mount.display()
+        );
+    }
+    Ok(())
 }
 
 fn is_missing(error: &anyhow::Error) -> bool {
@@ -3707,6 +3768,8 @@ fn remove_until(path: &Path, until: Option<Instant>) -> Result<()> {
         && meta.is_dir()
         && meta.dev() == device
     {
+        // Nothing goes while a disk is mounted in it.
+        check_mounts(path)?;
         clear(path, device, until)?;
     }
     // Another disk can be mounted on or in the folder too.
@@ -7575,6 +7638,52 @@ mod tests {
         fs::set_permissions(&inner, Permissions::from_mode(0o000)).unwrap();
         assert_eq!(f.store.release(&closed.id).unwrap(), Released::Deleted(0));
         assert!(!slow_path.exists() && !closed_path.exists());
+    }
+
+    /// `/System/Volumes` holds the mount points of macOS itself.
+    #[test]
+    fn a_folder_with_a_disk_mounted_in_it_is_seen() {
+        let error = check_mounts(Path::new("/System/Volumes")).unwrap_err();
+        assert!(error.to_string().contains("another disk is mounted in it"));
+        let dir = tempfile::tempdir().unwrap();
+        check_mounts(dir.path()).unwrap();
+        // The folder may be the mount point of its own disk.
+        check_mounts(Path::new("/System/Volumes/VM")).unwrap();
+    }
+
+    /// Its size is not known, so cleanup has to measure it.
+    #[test]
+    fn a_partial_walk_does_not_hide_a_folder_over_its_max() {
+        let f = fixture();
+        let (lease, _) = filled(&f, "one", 10);
+        skip(&f, OVERSIZE_QUIET + 100);
+        f.reap();
+        let walk = saved_walk(&f, &lease);
+        let partial = Saved {
+            bytes: 0,
+            partial: true,
+            ..walk
+        };
+        assert!(f.store.not_due(&lease, &walk).is_some());
+        assert!(f.store.not_due(&lease, &partial).is_none());
+        // One that took all the time there is waits for hours.
+        let full = Saved {
+            took_ms: 600_000,
+            ..partial
+        };
+        assert!(f.store.not_due(&lease, &full).is_some());
+        skip(&f, SIZE_AGE);
+        assert!(f.store.not_due(&lease, &full).is_none());
+    }
+
+    #[test]
+    fn a_bad_record_says_which_file_it_is() {
+        let f = fixture();
+        let (lease, _) = f.lease("one");
+        let path = f.store.record(&lease);
+        fs::write(&path, "{bad").unwrap();
+        let error = format!("{:#}", f.store.load(&lease.id).unwrap_err());
+        assert!(error.contains(&path.display().to_string()), "{error}");
     }
 
     #[test]

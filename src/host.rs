@@ -394,6 +394,24 @@ pub fn set(root: &Path, change: Change) -> Result<()> {
     save(root, &settings)
 }
 
+/// The cores that nothing used in the last minute, from the number of threads
+/// that ran or were ready to. None are spare when it cannot be read.
+#[cfg(target_os = "macos")]
+pub fn spare_cores(machine: Machine) -> u32 {
+    let mut load = [0f64; 1];
+    // SAFETY: the call writes at most as many numbers as it is told.
+    let read = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
+    match read {
+        1 => machine.cores.saturating_sub(load[0].ceil() as u32),
+        _ => 0,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn spare_cores(_machine: Machine) -> u32 {
+    0
+}
+
 /// Warnings for settings above what the Mac has. They are still saved, as
 /// someone may want more runs at once than there are cores.
 pub fn too_big(change: &Change, machine: Machine) -> Vec<String> {

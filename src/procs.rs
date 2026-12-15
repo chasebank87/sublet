@@ -91,6 +91,12 @@ impl Proc {
         Self::of(self.pid) == Some(*self)
     }
 
+    /// Its process group, if it still runs.
+    pub fn group(&self) -> Option<u32> {
+        let info = bsd_info(self.pid)?;
+        (info.start == self.start).then_some(info.group)
+    }
+
     /// Whether the same process is stopped, such as by Ctrl-Z or SIGSTOP.
     pub fn is_stopped(&self) -> bool {
         bsd_info(self.pid).is_some_and(|info| info.start == self.start && info.stopped)
@@ -256,6 +262,7 @@ fn all_pids() -> Vec<i32> {
 /// What macOS says about one of the user's processes.
 struct Info {
     ppid: i32,
+    group: u32,
     /// Microseconds since 1970.
     start: u64,
     stopped: bool,
@@ -283,6 +290,7 @@ fn bsd_info(pid: i32) -> Option<Info> {
     let ended = info.pbi_status == libc::SZOMB;
     (written == size && own && !ended && info.pbi_pid == pid as u32).then(|| Info {
         ppid: info.pbi_ppid as i32,
+        group: info.pbi_pgid,
         start: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
         stopped: info.pbi_status == libc::SSTOP,
     })

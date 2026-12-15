@@ -616,6 +616,8 @@ fn prepare(space: &Space) -> Result<()> {
     let _ = Command::new("/usr/bin/tmutil")
         .arg("addexclusion")
         .arg(root)
+        // It must not keep the disk of the current folder busy.
+        .current_dir("/")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -799,6 +801,34 @@ pub fn remove(store: &Store, name: &str, forget: bool) -> Result<usize> {
         let _ = fs::remove_file(space.path.join(MARKER));
     }
     Ok(count)
+}
+
+/// Where each disk is mounted, as macOS knows it now, without asking a disk.
+#[cfg(target_os = "macos")]
+pub fn mounts() -> Result<Vec<PathBuf>> {
+    use std::os::unix::ffi::OsStringExt;
+    // SAFETY: without a buffer, the call only returns the number of disks.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let count = usize::try_from(count).map_err(|_| std::io::Error::last_os_error())?;
+    // SAFETY: the struct is plain data, for which all zeros is valid.
+    // A disk can be mounted between the calls, so there is room to spare.
+    let mut stats: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; count + 16];
+    let size = i32::try_from(std::mem::size_of_val(stats.as_slice()))?;
+    // SAFETY: the call writes at most `size` bytes, the buffer's own size.
+    let count = unsafe { libc::getfsstat(stats.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+    stats.truncate(usize::try_from(count).map_err(|_| std::io::Error::last_os_error())?);
+    let path = |stat: &libc::statfs| {
+        let name = stat.f_mntonname.iter().take_while(|c| **c != 0);
+        PathBuf::from(std::ffi::OsString::from_vec(
+            name.map(|c| *c as u8).collect(),
+        ))
+    };
+    Ok(stats.iter().map(path).collect())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn mounts() -> Result<Vec<PathBuf>> {
+    Ok(Vec::new())
 }
 
 /// How `list` shows a space's floor.

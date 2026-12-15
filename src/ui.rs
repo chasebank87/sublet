@@ -11,7 +11,8 @@ use crate::{
     space::{self, LOCAL},
     stop,
     store::{
-        Folder, Lease, OVERSIZE_QUIET, Outcome, REAP_BUSY, Shown, Store, Target, is_same_folder,
+        Folder, Lease, OVERSIZE_QUIET, Outcome, REAP_BUSY, SCAN_LIMIT, Shown, Store, Target,
+        is_same_folder,
     },
     text,
 };
@@ -179,25 +180,22 @@ impl Item {
             .is_some_and(|(bytes, max)| bytes > max)
     }
 
-    /// The time left, or how long cleanup is late, after a minus.
-    fn expires(&self, now: u64) -> Option<String> {
+    /// When cleanup may delete it, for its age or its size.
+    fn due_at(&self, now: u64) -> Option<u64> {
         let used = self.last_used(now)?;
-        let mut due = self.shown.due_at(used);
-        if self.is_over() {
-            due = due.min(used.saturating_add(OVERSIZE_QUIET));
-        }
-        Some(match now.saturating_sub(due) {
-            late if late >= 60 => format!("-{}", duration::format(late)),
-            _ => duration::format(due.saturating_sub(now)),
+        let due = self.shown.due_at(used);
+        Some(match self.is_over() {
+            true => due.min(used.saturating_add(OVERSIZE_QUIET)),
+            false => due,
         })
     }
 
-    fn left(&self, now: u64) -> Option<u64> {
-        let used = self.last_used(now)?;
-        let left = self.shown.due_at(used).saturating_sub(now);
-        Some(match self.is_over() {
-            true => left.min(OVERSIZE_QUIET.saturating_sub(now.saturating_sub(used))),
-            false => left,
+    /// The time left, or how long cleanup is late, after a minus.
+    fn expires(&self, now: u64) -> Option<String> {
+        let due = self.due_at(now)?;
+        Some(match now.saturating_sub(due) {
+            late if late >= 60 => format!("-{}", duration::format(late)),
+            _ => duration::format(due.saturating_sub(now)),
         })
     }
 
@@ -784,7 +782,7 @@ impl App {
         match self.sort {
             Sort::Due => self
                 .items
-                .sort_by_cached_key(|i| (i.left(now).unwrap_or(u64::MAX), place(i))),
+                .sort_by_cached_key(|i| (i.due_at(now).unwrap_or(u64::MAX), place(i))),
             Sort::Size => self
                 .items
                 .sort_by_cached_key(|i| (std::cmp::Reverse(i.bytes()), place(i))),
@@ -1712,7 +1710,10 @@ impl Walk {
             found: (!saved.partial).then_some(saved),
             at: saved.at,
             took: Duration::from_millis(saved.took_ms),
-            failed: saved.partial.then_some(true),
+            // One that had less time than the dashboard gives is tried again.
+            failed: saved
+                .partial
+                .then_some(saved.took_ms >= SCAN_LIMIT.as_millis() as u64),
             was_busy: false,
             stopped: saved.partial.then_some(saved),
         }
@@ -2189,14 +2190,19 @@ fn drive(
                     let tally = match store.is_reaping() {
                         true => Err(CLEANING.into()),
                         false => terminate(
-                            &store.capped(idle).stopped_by(stop),
+                            &store.capped(idle).stopped_by(stop.clone()),
                             idle,
                             None,
                             &mut GitHub::new(),
                         )
                         .map_err(|e| format!("{e:#}")),
                     };
-                    Update::Preview(idle, tally)
+                    // Another count may have started since this one was
+                    // canceled, and its dialog must not get this answer.
+                    match stop.load(Ordering::Relaxed) {
+                        true => Update::Message("Terminate was canceled".into()),
+                        false => Update::Preview(idle, tally),
+                    }
                 }
             }),
             Action::EndRun(ticket, ending) => {
@@ -2314,7 +2320,7 @@ mod tests {
             app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
             let item = &app.items[app.index().unwrap()];
             assert_eq!(item.status(app.now), status);
-            assert!(item.left(app.now).unwrap() <= OVERSIZE_QUIET);
+            assert_eq!(item.due_at(app.now), Some(newest + OVERSIZE_QUIET));
             assert!(
                 app.note().starts_with("over max 1.0 KB  "),
                 "{}",
@@ -2340,7 +2346,7 @@ mod tests {
             app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
             let item = &app.items[app.index().unwrap()];
             assert_eq!(item.status(app.now), status);
-            assert!(item.left(app.now).unwrap() <= 3000);
+            assert_eq!(item.due_at(app.now), Some(newest + 3600));
         }
     }
 
@@ -2600,6 +2606,12 @@ mod tests {
         assert!(walk.found.is_none());
         assert!(!walk.is_due(FOLDER, Some(false), 1_000 + 7_199));
         assert!(walk.is_due(FOLDER, Some(false), 1_000 + 7_200));
+        // Cleanup's walk under its lock has only 5 seconds.
+        let short = scans::Saved {
+            took_ms: 5_000,
+            ..saved
+        };
+        assert!(Walk::from_saved(short).is_due(FOLDER, Some(false), 1_001));
     }
 
     #[test]
@@ -3463,6 +3475,7 @@ mod tests {
             budget: crate::host::Settings::default().budget(machine),
             avail: 12 * GB,
             pressure,
+            spare: 16,
         }
     }
 
