@@ -10,7 +10,7 @@ use crate::{
     scan, scans,
     space::{self, LOCAL},
     stop,
-    store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store, Target},
+    store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store, Target, is_same_folder},
     text,
 };
 use anyhow::{Result, ensure};
@@ -1655,7 +1655,7 @@ impl Walk {
 
     /// Whether the folder should be walked now, given whether it is in use.
     fn is_due(&self, folder: Folder, busy: Option<bool>, now: u64) -> bool {
-        if self.folder != folder || self.failed == Some(false) {
+        if !is_same_folder(self.folder, folder) || self.failed == Some(false) {
             return true;
         }
         // It stopped being used, so its last use and size have moved on.
@@ -1686,6 +1686,7 @@ impl Schedule {
         let mut schedule = Self::new();
         schedule.walks = scans::load(store.root())
             .into_iter()
+            .filter(|(_, saved)| !saved.partial)
             .map(|(id, saved)| (id, Walk::from_saved(saved)))
             .collect();
         schedule.loaded = true;
@@ -1878,6 +1879,7 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                         newest: scan.newest,
                         at: done,
                         took_ms: took.as_millis().try_into().unwrap_or(u64::MAX),
+                        partial: false,
                     };
                     let walk = Walk {
                         was_busy: busy == Some(true),
@@ -2964,6 +2966,7 @@ mod tests {
             newest: 1,
             at: 1_000,
             took_ms: 1_000,
+            partial: false,
         };
         let walk = Walk::from_saved(saved);
         // 30 times one second.

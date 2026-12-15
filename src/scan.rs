@@ -195,8 +195,12 @@ impl Scan {
 
 /// A walk that ran out of time. The disk was still answering, so this does
 /// not mean that the disk is away.
-#[derive(Debug)]
-pub struct TooSlow;
+#[derive(Debug, Default)]
+pub struct TooSlow {
+    /// The latest time that the walk saw before it stopped. The folder was
+    /// used then or later.
+    pub newest: u64,
+}
 
 impl std::fmt::Display for TooSlow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -208,7 +212,14 @@ impl std::error::Error for TooSlow {}
 
 /// Whether `error` comes from a walk that ran out of time.
 pub fn is_too_slow(error: &anyhow::Error) -> bool {
-    error.chain().any(|e| e.is::<TooSlow>())
+    seen_before_stop(error).is_some()
+}
+
+/// The latest time that a walk saw before it ran out of time, if `error`
+/// comes from one.
+pub fn seen_before_stop(error: &anyhow::Error) -> Option<u64> {
+    let slow = error.chain().find_map(|e| e.downcast_ref::<TooSlow>())?;
+    Some(slow.newest)
 }
 
 pub fn now() -> u64 {
@@ -462,7 +473,7 @@ mod bulk {
                 if let Some(deadline) = self.deadline
                     && Instant::now() >= deadline
                 {
-                    state.error = Some(super::TooSlow.into());
+                    state.error = Some(super::TooSlow::default().into());
                     self.ready.notify_all();
                     return None;
                 }
@@ -517,9 +528,11 @@ mod bulk {
         };
         let mut buf = vec![0; size];
         let mut dirs = Vec::new();
-        read(
+        if let Err(e) = read(
             root, true, dev, now, deadline, &mut buf, &mut tally, &mut dirs,
-        )?;
+        ) {
+            return Err(with_newest(e, tally.scan.newest));
+        }
         if dirs.is_empty() {
             return Ok(tally.finish());
         }
@@ -554,7 +567,8 @@ mod bulk {
             workers.into_iter().map(|w| w.join().unwrap()).collect()
         });
         if let Some(e) = queue.state.into_inner().unwrap().error {
-            return Err(e);
+            let seen = tallies.iter().map(|tally| tally.scan.newest).max();
+            return Err(with_newest(e, tally.scan.newest.max(seen.unwrap_or(0))));
         }
         for other in tallies {
             tally.scan.newest = tally.scan.newest.max(other.scan.newest);
@@ -565,6 +579,14 @@ mod bulk {
             }
         }
         Ok(tally.finish())
+    }
+
+    /// Adds what the walk saw to the error of one that ran out of time.
+    fn with_newest(error: anyhow::Error, newest: u64) -> anyhow::Error {
+        match super::is_too_slow(&error) {
+            true => super::TooSlow { newest }.into(),
+            false => error,
+        }
     }
 
     /// Reads one folder's entries into `tally` and lists its subfolders in
@@ -620,7 +642,7 @@ mod bulk {
                 return Ok(());
             }
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                return Err(super::TooSlow.into());
+                return Err(super::TooSlow::default().into());
             }
             let mut at = 0;
             for _ in 0..count {

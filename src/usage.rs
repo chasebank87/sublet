@@ -162,6 +162,12 @@ pub fn place(root: &Path, key: &str, now: u64) -> Option<u64> {
     (now.saturating_sub(size.at) < FRESH).then_some(size.bytes)
 }
 
+/// The last total of a place, however old, and when it was measured.
+pub fn last_place(root: &Path, key: &str) -> Option<(u64, u64)> {
+    let size = read(root).places.get(key).copied()?;
+    Some((size.bytes, size.at))
+}
+
 /// How long ago a place was measured.
 pub fn place_age(root: &Path, key: &str, now: u64) -> Option<u64> {
     let size = read(root).places.get(key).copied()?;
