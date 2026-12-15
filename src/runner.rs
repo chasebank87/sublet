@@ -52,9 +52,11 @@ const NOT_FOUND: u8 = 127;
 
 /// The variables that tell tools how many jobs to start. A variable the
 /// caller already set is kept, because that is the caller's choice.
-const JOB_VARIABLES: [&str; 4] = [
+const JOB_VARIABLES: [&str; 5] = [
     "CARGO_BUILD_JOBS",
     "NEXTEST_TEST_THREADS",
+    // `cargo test` runs one test per core unless this says otherwise.
+    "RUST_TEST_THREADS",
     "CMAKE_BUILD_PARALLEL_LEVEL",
     "MAKEFLAGS",
 ];
@@ -720,12 +722,13 @@ mod tests {
 
     /// Variables that a test's own caller may have set, such as a
     /// `sublet run` around `cargo test`.
-    const OUTSIDE: [&str; 7] = [
+    const OUTSIDE: [&str; 8] = [
         "SUBLET_RUN",
         "SUBLET_CPU",
         "SUBLET_MEMORY",
         "CARGO_BUILD_JOBS",
         "NEXTEST_TEST_THREADS",
+        "RUST_TEST_THREADS",
         "CMAKE_BUILD_PARALLEL_LEVEL",
         "MAKEFLAGS",
     ];
@@ -1099,16 +1102,24 @@ mod tests {
     fn the_grant_reaches_the_tools() {
         let place = Place::new();
         let show = "echo $SUBLET_CPU $CARGO_BUILD_JOBS $NEXTEST_TEST_THREADS \
-                    $CMAKE_BUILD_PARALLEL_LEVEL $MAKEFLAGS $SUBLET_MEMORY ${#SUBLET_RUN}";
+                    $CMAKE_BUILD_PARALLEL_LEVEL $MAKEFLAGS $SUBLET_MEMORY ${#SUBLET_RUN} \
+                    $RUST_TEST_THREADS";
         let (code, stdout, stderr) =
             place.run(&["--cpu", "6", "--memory", "2gb", "--", "/bin/sh", "-c", show]);
         assert_eq!(code, 0, "{stderr}");
-        assert_eq!(stdout.lines().last().unwrap(), "6 6 6 6 -j6 2048 16");
+        assert_eq!(stdout.lines().last().unwrap(), "6 6 6 6 -j6 2048 16 6");
         // The caller's choice is kept.
         let mut command = place.command(&["--cpu", "6", "--", "/bin/sh", "-c", show]);
-        let (code, stdout, _) = ended(command.env("CARGO_BUILD_JOBS", "2").spawn().unwrap());
+        let command = command
+            .env("CARGO_BUILD_JOBS", "2")
+            .env("RUST_TEST_THREADS", "3");
+        let (code, stdout, _) = ended(command.spawn().unwrap());
         assert_eq!(code, 0);
-        assert!(stdout.lines().last().unwrap().starts_with("6 2 6 6 -j6 "));
+        let last = stdout.lines().last().unwrap().to_string();
+        assert!(
+            last.starts_with("6 2 6 6 -j6 ") && last.ends_with(" 3"),
+            "{last}"
+        );
         // A run that asks for 6 cores with 4 free gets 4.
         let _held = place.hold(4);
         let (code, stdout, _) = place.run(&["--cpu", "6", "--", "/bin/sh", "-c", show]);

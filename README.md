@@ -35,6 +35,10 @@ After an upgrade, run `sublet setup --update`. It updates the rules and skills t
 
 An upgrade that replaces the program can stop launchd from starting scheduled cleanup, with "spawn failed" in `launchctl print`. `sublet service status` says so. Run `sublet service install` again to load it anew.
 
+If you use storage spaces on external disks, give the new sublet file Full Disk Access after each upgrade. See [Scheduled cleanup and macOS privacy](#scheduled-cleanup-and-macos-privacy).
+
+Cleanup and the dashboard read folders at low disk priority, so they yield to your work. `sublet lease` and `sublet list` read at normal priority, because an agent waits for them. So does the check that cleanup makes while `sublet lease` waits for it. For that reason the scheduled job itself is not marked as a low-priority background job: macOS would then slow every read it makes.
+
 ## Commands
 
 | Command | What it does |
@@ -67,7 +71,7 @@ sublet run --name cargo -- cargo test
 
 `sublet run` waits until the Mac has room for the command, then runs it with your input and output, and passes its exit code through. A run leases cores and memory while its command runs, and gives them back when it exits. It never writes to stdout.
 
-- The command gets its share of cores in `SUBLET_CPU`, `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL` and `MAKEFLAGS=-jN`, and its memory in MB in `SUBLET_MEMORY`. A variable you already set is kept. xcodebuild reads none of them, so pass it `-jobs "$SUBLET_CPU"`.
+- The command gets its share of cores in `SUBLET_CPU`, `CARGO_BUILD_JOBS`, `NEXTEST_TEST_THREADS`, `RUST_TEST_THREADS`, `CMAKE_BUILD_PARALLEL_LEVEL` and `MAKEFLAGS=-jN`, and its memory in MB in `SUBLET_MEMORY`. A variable you already set is kept. xcodebuild reads none of them, so pass it `-jobs "$SUBLET_CPU"`.
 - Sizes come from `--cpu` and `--memory`, or `--size small` (1 core, 1 GB), `medium` (4 cores, 4 GB) or `large` (8 cores, 12 GB). Without them, cargo, rustc and swift get half the cores and 8 GB, xcodebuild 8 cores and 12 GB, go and the JavaScript tools 4 cores and 4 GB, pytest 2 cores and 2 GB, and anything else the host default of 4 cores and 4 GB.
 - A run starts when its memory fits the budget beside the running runs, when free memory less what running runs may still grow into stays above a floor, and when at least half the cores it asked for are free. It gets the cores that are free, up to what it asked for. At warn memory pressure the floor doubles, and at critical nothing starts. When nothing else runs, the first run in line starts even if free memory looks short, and says so.
 - The waitlist is first come, first served. A small run (1 core and 1 GB at most) can go ahead while the first run in line has waited under 10 minutes. Runs with the same project and name start one at a time, because they usually share a folder.
@@ -138,7 +142,7 @@ sublet space set ssd --limit 500gb --min-free 50gb
 - macOS decides which apps may read an external disk. It asks about the app that runs sublet, such as your terminal or an agent's app, not about sublet itself. Errors name that app and the setting to turn on, as described [below](#let-the-agents-app-read-external-spaces).
 - When a space is blocked, `sublet lease` uses the next one and tells the agent to pass the fix on to you. Sublet also records it, so `sublet top`, `sublet space list` and `sublet service status` show it until a lease from that app gets through. With notifications on, you get a message about it once a day.
 - When `sublet space add` or `sublet space list` runs in a terminal and the disk is blocked, sublet offers to have macOS ask again, and opens the setting if that doesn't work.
-- Scheduled cleanup runs on its own, so macOS asks about sublet there, and asks again after an upgrade moves the program. `sublet service status` shows spaces that it skipped, and `reap.log` notes when a space is first skipped. A space that stopped answering, rather than one that was disconnected, counts as a problem of the run.
+- Scheduled cleanup runs on its own, so macOS asks about sublet there, and asks again after an upgrade moves the program. `sublet service status` shows spaces that it skipped, and `reap.log` notes when a space is first skipped. A space that stopped answering, rather than one that was disconnected, counts as a problem of the run. A space that times out in scheduled cleanup counts as a permission problem, as described [below](#scheduled-cleanup-and-macos-privacy).
 - Many external disks ignore ownership, so other users of the Mac can read folders there.
 - In `sublet top`, `f` switches the free space at the top between the total of every connected disk, each space side by side, and one space at a time. With one space, only its leases are listed, and `tab` goes to the next space.
 - `sublet space remove NAME` needs an empty space. `--forget` stops using a lost disk and leaves its folders there.
@@ -149,6 +153,29 @@ sublet space set ssd --limit 500gb --min-free 50gb
 2. Quit and reopen the app.
 
 Check again after the app updates, because an update can drop the grant. An app that was updated while it was running often loses access until it is reopened, and sublet says so first. `sublet space list` run from that app shows whether it is blocked.
+
+### Scheduled cleanup and macOS privacy
+
+The first time scheduled cleanup reads an external disk, macOS may hold the read until someone allows sublet in a prompt. Nobody may see that prompt, such as when cleanup runs at night. Each held read takes one of a few system threads that approve sandbox access. If enough pile up, apps cannot start and macOS can log you out.
+
+So scheduled cleanup does this:
+
+- When a read on a space times out, it stops reading that space for the rest of the run. One run makes at most one held read per space, even when it reads from several threads.
+- This applies only where macOS can ask: an external disk, or your Desktop, Documents or Downloads folder. A disk that is slow to wake up answers soon after the timeout. Cleanup waits up to 10 more seconds to see that, and then treats it as a slow disk, not as a wait.
+- It saves a note in `~/.sublet/pending-access.json`, and later runs leave that space alone. They do not check it, measure it, list its processes or empty its trash. The wait starts at 1 hour and doubles after each timeout in a row, up to 24 hours.
+- A read that works ends the wait. A new sublet file, such as after `brew upgrade`, starts over at 1 hour, because macOS asks about each file anew.
+- If sublet cannot save the note, the run says so, and `sublet service status` shows it as a problem.
+- `sublet service status` shows the space as a problem. It names the sublet file to allow, and says when cleanup tries again. After an upgrade, it names the new file, and says that cleanup tries at its next run. `reap.log` notes the space once, and again each time the wait changes.
+- Removing a space with `sublet space remove` ends its wait.
+- `sublet lease`, `list`, `space list`, `top` and a `sublet reap` that you start run under your terminal's or agent's own permission. They do not wait, and they do not end a wait, even when they read the space. That permission says nothing about the scheduled job. Agents also lease often, so ending the wait there would let the job get stuck again every 15 minutes.
+
+To fix it, give the sublet file Full Disk Access:
+
+1. Run `sublet service status` and copy the path it shows, such as `/opt/homebrew/Cellar/sublet/0.6.0/bin/sublet`.
+2. Open System Settings > Privacy & Security > Full Disk Access, click +, press Command-Shift-G, paste the path, and turn it on.
+3. Run `sublet service install`. This ends every wait, and cleanup tries the space again at once.
+
+Do this again after each upgrade, because the path and the file change.
 
 ## The internal disk
 

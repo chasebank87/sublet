@@ -25,6 +25,7 @@ mod fallback;
 mod host;
 mod merge;
 mod notify;
+mod pending;
 mod procs;
 mod run;
 mod runner;
@@ -324,6 +325,14 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Commands) -> Result<()> {
+    // Cleanup and the dashboard walk in the background, so that their reads
+    // yield the disk to other programs.
+    if matches!(
+        command,
+        Commands::Reap { .. } | Commands::Terminate { .. } | Commands::Top
+    ) {
+        scan::walk_in_background();
+    }
     match command {
         Commands::Lease {
             idle,

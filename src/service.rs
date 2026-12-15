@@ -1,13 +1,15 @@
 //! The LaunchAgent that reaps every 15 minutes.
 
 use crate::{
-    clock, duration, run, scan,
+    access, clock, duration, pending, run, scan,
+    space::Space,
     store::{self, write_atomic},
     text,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
@@ -31,6 +33,14 @@ fn escape(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// The job's file. It sets no `ProcessType` of Background and no
+/// `LowPriorityIO`. Background puts the whole job in the background band,
+/// which slows its CPU and its disk reads on every thread, and no setting of
+/// a thread can undo that. `LowPriorityIO` throttles the disk reads of every
+/// thread; a thread could undo that with its own policy, but each quick
+/// check would have to. The job holds the lock that `sublet lease` waits
+/// for, so a slower job makes leases wait longer. Background walks throttle
+/// their own threads instead, as `scan` says.
 fn plist(program: &str, log: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -106,19 +116,40 @@ pub fn install(store_root: &Path) -> Result<()> {
     fs::create_dir_all(path.parent().context("no parent folder")?)?;
     unload()?;
     let log = log.to_str().context("the log path is not valid UTF-8")?;
-    write_atomic(&path, plist(program, log).as_bytes(), 0o644)?;
-    let target = path
-        .to_str()
-        .context("the service path is not valid UTF-8")?;
-    let output = launchctl(&["bootstrap", &domain(), target])?;
-    if !output.status.success() {
-        let _ = fs::remove_file(&path);
-        bail!(
+    put(store_root, &path, &plist(program, log), |target| {
+        let target = target
+            .to_str()
+            .context("the service path is not valid UTF-8")?;
+        let output = launchctl(&["bootstrap", &domain(), target])?;
+        ensure!(
+            output.status.success(),
             "launchctl: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
-    }
+        Ok(())
+    })?;
     say!("Installed. Sublet cleans up every 15 minutes with {program}.");
+    Ok(())
+}
+
+/// Writes the job's file to `path` and has `load` start it. Once it runs,
+/// the waits are forgotten: the person has just acted, such as by giving
+/// sublet Full Disk Access, so spaces that macOS may have been holding are
+/// tried at the next run.
+fn put(
+    store_root: &Path,
+    path: &Path,
+    plist: &str,
+    load: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    write_atomic(path, plist.as_bytes(), 0o644)?;
+    if let Err(e) = load(path) {
+        let _ = fs::remove_file(path);
+        return Err(e);
+    }
+    if let Err(e) = pending::clear_all(store_root) {
+        warn!("sublet: {e:#}");
+    }
     Ok(())
 }
 
@@ -274,10 +305,120 @@ fn spawn_failure(text: &str) -> Option<String> {
     })
 }
 
-/// Whether the last run had problems. A space that stalled, rather than one
-/// whose disk was away, is one.
+/// Whether the last run had problems. A space that stalled, or that macOS
+/// may be holding, rather than one whose disk was away, is one.
 fn had_problems(run: &LastRun) -> bool {
-    !run.ok || run.unavailable.iter().any(|why| why.contains(run::STALLED))
+    !run.ok
+        || run
+            .unavailable
+            .iter()
+            .any(|why| why.contains(run::STALLED) || why.contains(pending::WAITING))
+}
+
+/// A problem line for each space that scheduled cleanup leaves alone because
+/// macOS may be waiting for an answer, with when it tries again. `job` is
+/// the program that the job runs now. A marker of a space that is gone is
+/// left out.
+fn pending_problems(
+    markers: &BTreeMap<String, pending::Pending>,
+    spaces: &[Space],
+    job: Option<&pending::Program>,
+    now: u64,
+    unicode: bool,
+) -> Vec<(String, String)> {
+    markers
+        .values()
+        .filter_map(|marker| {
+            let space = spaces.iter().find(|space| space.id == marker.space)?;
+            let line = match job {
+                // macOS asks about a new sublet file anew, so the next run
+                // tries it. This names the file to allow now.
+                Some(job) if !marker.is_for(Some(job)) => format!(
+                    "storage space {}: {}. It timed out with an earlier sublet file, so \
+                     scheduled cleanup tries it again at its next run",
+                    space.name,
+                    access::waiting(&space.path, &job.path)
+                ),
+                _ => {
+                    let until = marker.until();
+                    let again = match now < until {
+                        true => format!(
+                            "It tries again at {} (in {}), or at once after `sublet service \
+                             install`",
+                            clock::format(until),
+                            duration::format(until - now)
+                        ),
+                        false => "It tries again at its next run".into(),
+                    };
+                    let line = pending::describe(&space.name, &space.path, marker);
+                    format!("{line}. {again}")
+                }
+            };
+            Some((
+                space.name.clone(),
+                text::clean(&format!("{line}."), unicode),
+            ))
+        })
+        .collect()
+}
+
+/// What `status` prints about waits and the last run, after launchd's own
+/// problems. `waits` comes from `pending_problems`. The last run's lines
+/// about those same spaces are left out, because the wait says more.
+fn run_lines(
+    waits: Vec<(String, String)>,
+    last: Option<LastRun>,
+    loaded: bool,
+    now: u64,
+    unicode: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let shown: Vec<String> = waits
+        .iter()
+        .map(|(name, _)| format!("storage space {name}: {}", pending::WAITING))
+        .collect();
+    for (_, problem) in waits {
+        lines.push(format!("Problem: {problem}"));
+    }
+    let Some(run) = last else {
+        if loaded {
+            lines.push("No finished run is recorded yet.".into());
+        }
+        return lines;
+    };
+    lines.push(format!(
+        "Last finished run: {} ({} ago), {}, {} deleted.",
+        clock::format(run.finished),
+        duration::format(now.saturating_sub(run.finished)),
+        if had_problems(&run) {
+            "with problems"
+        } else {
+            "no problems"
+        },
+        run.deleted
+    ));
+    if let Some(why) = &run.unchecked {
+        lines.push(format!(
+            "It could not check for merges: {}",
+            text::clean(why, unicode)
+        ));
+    }
+    // A space that macOS may be holding has its own problem line.
+    for why in &run.unavailable {
+        if !shown.iter().any(|start| why.starts_with(start)) {
+            lines.push(format!("It skipped folders: {}", text::clean(why, unicode)));
+        }
+    }
+    for why in &run.kept {
+        lines.push(format!("It kept {}", text::clean(why, unicode)));
+    }
+    for why in &run.low_space {
+        lines.push(format!(
+            "It was low on space: {}",
+            text::clean(why, unicode)
+        ));
+    }
+    lines
 }
 
 /// The first line of `status` and the problems that launchd shows, from
@@ -326,13 +467,14 @@ pub fn status() -> Result<()> {
     let unicode = text::unicode();
     let (headline, problems) = job_summary(is_installed(), loaded, &text, unicode);
     say!("{headline}");
+    let mut job = None;
     if is_installed() {
         match installed_program(&plist_path()?) {
             Some(program) if !run::is_program(&program) => say!(
                 "Problem: {} cannot be run. Run `sublet service install` again.",
                 text::clean(&program.display().to_string(), unicode)
             ),
-            Some(_) => {}
+            Some(program) => job = Some(program),
             None => say!("Problem: its file cannot be read. Run `sublet service install` again."),
         }
     }
@@ -340,41 +482,18 @@ pub fn status() -> Result<()> {
     for problem in problems {
         say!("Problem: {problem}");
     }
+    let now = scan::now();
+    let spaces = crate::space::load(&root).unwrap_or_default();
+    let job = job
+        .and_then(|program| program.canonicalize().ok())
+        .and_then(|program| pending::Program::at(&program));
+    let waits = pending_problems(&pending::load(&root), &spaces, job.as_ref(), now, unicode);
     let last = fs::read(root.join(LAST_RUN))
         .ok()
         .and_then(|text| serde_json::from_slice::<LastRun>(&text).ok());
-    if let Some(run) = last {
-        say!(
-            "Last finished run: {} ({} ago), {}, {} deleted.",
-            clock::format(run.finished),
-            duration::format(scan::now().saturating_sub(run.finished)),
-            if had_problems(&run) {
-                "with problems"
-            } else {
-                "no problems"
-            },
-            run.deleted
-        );
-        if let Some(why) = run.unchecked {
-            say!(
-                "It could not check for merges: {}",
-                text::clean(&why, unicode)
-            );
-        }
-        for why in run.unavailable {
-            say!("It skipped folders: {}", text::clean(&why, unicode));
-        }
-        for why in run.kept {
-            say!("It kept {}", text::clean(&why, unicode));
-        }
-        for why in run.low_space {
-            say!("It was low on space: {}", text::clean(&why, unicode));
-        }
-    } else if loaded {
-        say!("No finished run is recorded yet.");
+    for line in run_lines(waits, last, loaded, now, unicode) {
+        say!("{line}");
     }
-    let now = scan::now();
-    let spaces = crate::space::load(&root).unwrap_or_default();
     for block in crate::blocked::load_at(&root, now) {
         let name = spaces
             .iter()
@@ -414,6 +533,182 @@ mod tests {
             String::from_utf8_lossy(&program.stdout).trim(),
             "/a & b/<sublet>"
         );
+        // Nothing throttles the whole job, so that what `lease` waits for
+        // is not throttled.
+        for key in ["ProcessType", "LowPriorityIO"] {
+            assert!(!run(&["-extract", key, "raw", "-o", "-"]).status.success());
+        }
+    }
+
+    #[test]
+    fn installing_forgets_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = pending::Program {
+            path: "/x/sublet".into(),
+            dev: 1,
+            ino: 2,
+            mtime: 3,
+        };
+        let root = dir.path();
+        let path = root.join("job.plist");
+        pending::record_timeout(root, "a", program, 100).unwrap();
+        // A job that does not start keeps the waits, and leaves no file.
+        let error = put(root, &path, "plist", |_| bail!("no")).unwrap_err();
+        assert_eq!(error.to_string(), "no");
+        assert!(!path.exists());
+        assert_eq!(pending::load(root).len(), 1);
+        // The waits end only once the job runs.
+        put(root, &path, "plist", |target| {
+            assert_eq!(fs::read_to_string(target)?, "plist");
+            assert_eq!(pending::load(root).len(), 1);
+            Ok(())
+        })
+        .unwrap();
+        assert!(pending::load(root).is_empty());
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn status_says_what_macos_may_be_waiting_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = pending::Program {
+            path: "/opt/homebrew/Cellar/sublet/1.0.0/bin/sublet".into(),
+            dev: 1,
+            ino: 2,
+            mtime: 3,
+        };
+        let at = 1_000_000;
+        pending::record_timeout(dir.path(), "0123456789abcdef", program.clone(), at).unwrap();
+        let marker =
+            pending::record_timeout(dir.path(), "0123456789abcdef", program.clone(), at).unwrap();
+        let spaces = [Space {
+            id: "0123456789abcdef".into(),
+            name: "dev-boy".into(),
+            path: "/Volumes/Dev Boy/sublet".into(),
+            limit: None,
+            max: None,
+            min_free: None,
+        }];
+        let markers = pending::load(dir.path());
+        let job = Some(&program);
+        let lines = pending_problems(&markers, &spaces, job, at + 600, false);
+        assert_eq!(lines.len(), 1);
+        let (name, line) = &lines[0];
+        assert_eq!(name, "dev-boy");
+        assert!(
+            line.starts_with(
+                "storage space dev-boy: macOS may be waiting for you to allow sublet to use \
+                 removable volumes. Give sublet Full Disk Access"
+            ),
+            "{line}"
+        );
+        assert!(
+            line.contains("add /opt/homebrew/Cellar/sublet/1.0.0/bin/sublet with +"),
+            "{line}"
+        );
+        assert!(line.contains("leaves it alone for 2h"), "{line}");
+        let again = format!(
+            "It tries again at {} (in 1h 50m), or at once after `sublet service install`.",
+            clock::format(marker.until())
+        );
+        assert!(line.ends_with(&again), "{line}");
+        let later = pending_problems(&markers, &spaces, job, marker.until(), false);
+        assert!(
+            later[0].1.ends_with("It tries again at its next run."),
+            "{}",
+            later[0].1
+        );
+        // Without the job's program, the marker's own is named.
+        let unknown = pending_problems(&markers, &spaces, None, at + 600, false);
+        assert_eq!(unknown, lines);
+        // After an upgrade, the new file is named, and is tried at once.
+        let upgraded = pending::Program {
+            path: "/opt/homebrew/Cellar/sublet/1.1.0/bin/sublet".into(),
+            ino: 9,
+            ..program.clone()
+        };
+        let after = pending_problems(&markers, &spaces, Some(&upgraded), at + 600, false);
+        let (_, after) = &after[0];
+        assert!(after.contains("add /opt/homebrew/Cellar/sublet/1.1.0/bin/sublet with +"));
+        assert!(!after.contains("1.0.0"), "{after}");
+        assert!(
+            after.ends_with(
+                "It timed out with an earlier sublet file, so scheduled cleanup tries it again \
+                 at its next run."
+            ),
+            "{after}"
+        );
+        // A space that is gone has no line.
+        assert!(pending_problems(&markers, &[], job, at + 600, false).is_empty());
+        // The last run reads as having problems.
+        let run = LastRun {
+            finished: at,
+            ok: true,
+            deleted: 0,
+            unchecked: None,
+            unavailable: vec![line.clone()],
+            kept: Vec::new(),
+            low_space: Vec::new(),
+        };
+        assert!(had_problems(&run));
+    }
+
+    #[test]
+    fn status_shows_each_wait_once() {
+        let program = pending::Program {
+            path: "/x/sublet".into(),
+            dev: 1,
+            ino: 2,
+            mtime: 3,
+        };
+        let pending = pending::Pending {
+            space: "x".into(),
+            at: 1_000,
+            times: 1,
+            program,
+        };
+        let waiting = |name: &str| pending::describe(name, Path::new("/Volumes/d"), &pending);
+        let run = || LastRun {
+            finished: 1_000,
+            ok: true,
+            deleted: 2,
+            unchecked: None,
+            unavailable: vec![
+                waiting("held"),
+                waiting("other"),
+                "storage space away: it is not connected".into(),
+            ],
+            kept: vec!["one".into()],
+            low_space: Vec::new(),
+        };
+        // `held` has a wait of its own, so the run's line about it is left
+        // out. `other` has none anymore, so its line stays.
+        let waits = vec![("held".to_string(), "Problem text.".to_string())];
+        let lines = run_lines(waits, Some(run()), true, 1_060, false);
+        assert_eq!(lines[0], "Problem: Problem text.");
+        assert!(lines[1].starts_with("Last finished run: "), "{lines:?}");
+        assert!(
+            lines[1].ends_with("(1m ago), with problems, 2 deleted."),
+            "{lines:?}"
+        );
+        let skipped: Vec<_> = lines
+            .iter()
+            .filter(|line| line.starts_with("It skipped folders: "))
+            .collect();
+        assert_eq!(skipped.len(), 2, "{lines:?}");
+        assert!(skipped[0].contains("storage space other: macOS may be waiting"));
+        assert!(skipped[1].ends_with("it is not connected"));
+        assert_eq!(lines.last().unwrap(), "It kept one");
+        // With no wait, every line shows.
+        let lines = run_lines(Vec::new(), Some(run()), true, 1_060, false);
+        let skipped = lines
+            .iter()
+            .filter(|line| line.starts_with("It skipped folders: "));
+        assert_eq!(skipped.count(), 3, "{lines:?}");
+        // With no run yet.
+        let lines = run_lines(Vec::new(), None, true, 1_060, false);
+        assert_eq!(lines, ["No finished run is recorded yet."]);
+        assert!(run_lines(Vec::new(), None, false, 1_060, false).is_empty());
     }
 
     #[test]

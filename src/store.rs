@@ -3,7 +3,7 @@
 use crate::{
     access, agent, duration,
     merge::{self, Answer, Binding, Ended, GitHub},
-    procs, run,
+    pending, procs, run,
     runs::{self, Runs, Taken},
     scan::{self, FUTURE_SLACK, Scan},
     space::{self, Space},
@@ -655,10 +655,18 @@ impl Store {
     }
 
     /// The store for `sublet reap`: a scheduled run gets cleanup's longer
-    /// limits, and one that someone started keeps the usual ones.
+    /// limits, and one that someone started keeps the usual ones. A
+    /// scheduled run also leaves alone the spaces that macOS may be holding,
+    /// as `pending` says.
     pub fn for_reap(self, scheduled: bool) -> Self {
         match scheduled {
-            true => self.with_limits(Limits::scheduled()),
+            true => {
+                // Without the spaces, no space is used at all.
+                if let Ok(spaces) = self.spaces() {
+                    pending::watch(&self.root, &spaces, self.now());
+                }
+                self.with_limits(Limits::scheduled())
+            }
             false => self,
         }
     }
@@ -812,7 +820,7 @@ impl Store {
 
     #[cfg(not(test))]
     fn on_internal_disk(&self, space: &Space) -> Result<bool> {
-        space::same_disk(&space.path, &self.root)
+        space.guard_light(|| space::same_disk(&space.path, &self.root))
     }
 
     #[cfg(test)]
@@ -961,7 +969,11 @@ impl Store {
         run::each(
             &paths,
             run::MEASURERS,
-            |(path, may_be_missing)| measure(path, *may_be_missing, now, deadline, on_space),
+            |(path, may_be_missing)| {
+                on(place, || {
+                    measure(path, *may_be_missing, now, deadline, on_space)
+                })
+            },
             |_, result| match result {
                 Ok(size) => {
                     bytes = bytes.saturating_add(size);
@@ -999,7 +1011,10 @@ impl Store {
             return Ok(());
         };
         // Its folders cannot use more than the whole disk does.
-        if space::disk_used(&space.path).is_ok_and(|used| used < limit) {
+        if space
+            .guard_light(|| space::disk_used(&space.path))
+            .is_ok_and(|used| used < limit)
+        {
             return Ok(());
         }
         let over = || {
@@ -1502,7 +1517,9 @@ impl Store {
     pub fn folder(&self, lease: &Lease) -> Result<Folder> {
         let path = self.path(lease)?;
         let meta = match lease.space {
-            Some(_) => run::limited(space::LIMIT, move || Ok(fs::symlink_metadata(path)))?,
+            Some(ref id) => pending::guard_light(id, || {
+                run::limited(space::LIMIT, move || Ok(fs::symlink_metadata(path)))
+            })?,
             None => fs::symlink_metadata(path),
         };
         match meta {
@@ -1731,7 +1748,9 @@ impl Store {
                     // The walk's own deadline comes first, so that a slow walk
                     // is told apart from a disk that stopped answering.
                     let limit = walk + space::LIMIT;
-                    run::limited(limit, move || scan::scan_until(&path, now, deadline))
+                    on(lease.space.as_ref(), || {
+                        run::limited(limit, move || scan::scan_until(&path, now, deadline))
+                    })
                 }
                 .with_context(|| format!("measure {}", lease.id))
             }
@@ -2069,7 +2088,9 @@ impl Store {
         let used0 = match limit {
             None => None,
             // Its folders cannot use more than the whole disk does.
-            Some(limit) if space::disk_used(disk).is_ok_and(|used| used < limit) => None,
+            Some(limit) if on(place, || space::disk_used(disk)).is_ok_and(|used| used < limit) => {
+                None
+            }
             Some(limit) => {
                 let saved = usage::place(&self.root, key, now).map(|u| u.saturating_sub(pending));
                 // A total saved in the last hour is used as it is, so that a
@@ -2154,7 +2175,7 @@ impl Store {
             }
         }
         quiet.sort_by_key(|(lease, last_used, _)| (!lease.left, *last_used));
-        let busy = match procs::in_use(&dir) {
+        let busy = match on(place, || procs::in_use(&dir)) {
             Ok(busy) => busy,
             Err(e) => {
                 report(kept(dir.display(), &e));
@@ -2401,7 +2422,9 @@ impl Store {
                 continue;
             }
             if !checked.contains_key(&lease.space) {
-                let busy = self.leases_of(&lease).and_then(|dir| procs::in_use(&dir));
+                let busy = self
+                    .leases_of(&lease)
+                    .and_then(|dir| on(lease.space.as_ref(), || procs::in_use(&dir)));
                 let busy = match busy {
                     // Other disks may still be fine.
                     Err(e) => {
@@ -2563,7 +2586,8 @@ impl Store {
         };
         // Only a folder that is there before and after the records are read is
         // unknown, so the lock need not be held while a disk is read.
-        let found = run::limited(space::LIMIT, list.clone())?;
+        let id = space.map(|space| &space.id);
+        let found = on(id, || run::limited(space::LIMIT, list.clone()))?;
         let lock = self.lock()?;
         let mut names = Vec::new();
         for name in found {
@@ -2581,7 +2605,8 @@ impl Store {
         }
         drop(lock);
         if !names.is_empty() {
-            let after: HashSet<_> = run::limited(space::LIMIT, list)?.into_iter().collect();
+            let after = on(id, || run::limited(space::LIMIT, list))?;
+            let after: HashSet<_> = after.into_iter().collect();
             names.retain(|name| after.contains(name));
         }
         let full = |name| dir.join(name).display().to_string();
@@ -2747,7 +2772,8 @@ impl Store {
         }
         let lease = checked.clone();
         let locked = self.limits.and_then(|limits| limits.locked);
-        let confirmed = match self.confirm(&lease, force, locked) {
+        // `lease` waits for this walk, so it is never throttled.
+        let confirmed = match scan::urgent(|| self.confirm(&lease, force, locked)) {
             Err(e) if walk.is_some() && scan::is_too_slow(&e) => {
                 return Err(e.context(LOCKED_SLOW));
             }
@@ -2832,7 +2858,8 @@ impl Store {
 
     /// Why a lease's folder is in use, if it is.
     fn in_use(&self, lease: &Lease) -> Result<Option<String>> {
-        let busy = procs::in_use(&self.leases_of(lease)?)?;
+        let dir = self.leases_of(lease)?;
+        let busy = on(lease.space.as_ref(), || procs::in_use(&dir))?;
         Ok(busy
             .get(&lease.id)
             .map(|process| format!("in use by {process}")))
@@ -2845,7 +2872,9 @@ impl Store {
         let trash = self.trash_of(lease)?;
         let target = path.clone();
         let found = match lease.space {
-            Some(_) => run::limited(space::LIMIT, move || Ok(fs::symlink_metadata(target)))?,
+            Some(ref id) => pending::guard_light(id, || {
+                run::limited(space::LIMIT, move || Ok(fs::symlink_metadata(target)))
+            })?,
             None => fs::symlink_metadata(target),
         };
         let trashed = match found {
@@ -2869,7 +2898,7 @@ impl Store {
                     number = number.wrapping_add(1);
                 };
                 let target = match lease.space {
-                    Some(_) => run::limited(space::LIMIT, free)?,
+                    Some(ref id) => pending::guard_light(id, || run::limited(space::LIMIT, free))?,
                     None => free()?,
                 };
                 // Process checks take a while, and the disk may be another now.
@@ -2888,10 +2917,12 @@ impl Store {
                 if lease.space.is_some() {
                     // A disk that is pulled out must not bring the folder back
                     // after its record is gone.
-                    run::limited(SCAN_LIMIT, move || {
-                        Ok(rustix::fs::fcntl_fullfsync(File::open(&trash)?)?)
-                    })
-                    .context("flush the disk")?;
+                    on(lease.space.as_ref(), || {
+                        run::limited(SCAN_LIMIT, move || {
+                            Ok(rustix::fs::fcntl_fullfsync(File::open(&trash)?)?)
+                        })
+                        .context("flush the disk")
+                    })?;
                 }
                 Some(target)
             }
@@ -2951,7 +2982,7 @@ fn empty(space: Option<&Space>, trash: &Path, report: &mut impl FnMut(Outcome)) 
     let paths = match space {
         Some(space) => {
             space.check()?;
-            run::limited(space::LIMIT, list)?
+            space.guard(|| run::limited(space::LIMIT, list))?
         }
         None => list()?,
     };
@@ -3230,8 +3261,19 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
     result.with_context(|| format!("write {}", path.display()))
 }
 
+/// Whether a disk stopped answering, or a scheduled run leaves it alone
+/// because macOS may be waiting for an answer.
 fn is_stalled(error: &anyhow::Error) -> bool {
-    format!("{error:#}").contains(run::STALLED)
+    format!("{error:#}").contains(run::STALLED) || pending::is_waiting(error)
+}
+
+/// Runs `work`, an access to the space with this ID, as `pending::guard`
+/// does, or to the sublet folder when there is none.
+fn on<T>(space: Option<&String>, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    match space {
+        Some(id) => pending::guard(id, work),
+        None => work(),
+    }
 }
 
 /// Fails unless a space can take new files. A check that stalls is tried
@@ -3299,7 +3341,7 @@ fn remove_on(space: Option<&Space>, path: &Path) -> Result<()> {
     };
     space.check()?;
     let path = path.to_path_buf();
-    run::limited(REMOVE_LIMIT, move || remove(&path))?;
+    space.guard(|| run::limited(REMOVE_LIMIT, move || remove(&path)))?;
     space.check()
 }
 
@@ -7469,5 +7511,179 @@ mod tests {
         );
         assert!(!x_path.exists());
         assert!(leases.iter().all(|(_, path)| path.exists()));
+    }
+
+    /// Makes every access to `space` that `pending::guard` runs stall, and
+    /// counts them.
+    fn stall(space: &Space) {
+        let mut stalls = pending::STALLS.lock().unwrap();
+        stalls
+            .get_or_insert_with(HashMap::new)
+            .insert(space.id.clone(), 0);
+    }
+
+    /// How many accesses to `space` stalled, and stops stalling them.
+    fn stalls(space: &Space, stop: bool) -> usize {
+        let mut stalls = pending::STALLS.lock().unwrap();
+        let stalls = stalls.get_or_insert_with(HashMap::new);
+        match stop {
+            true => stalls.remove(&space.id).unwrap_or(0),
+            false => stalls.get(&space.id).copied().unwrap_or(0),
+        }
+    }
+
+    fn waits(outcomes: &[Outcome]) -> Vec<String> {
+        outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                Outcome::Unavailable(why) if why.contains(pending::WAITING) => Some(why.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_scheduled_run_asks_a_stalled_space_only_once() {
+        asks_a_stalled_space_only_once(None);
+    }
+
+    #[test]
+    fn a_scheduled_run_asks_a_stalled_space_with_a_limit_only_once() {
+        // A limit adds the disk's usage and the folders' sizes.
+        asks_a_stalled_space_only_once(Some(1_000_000_000_000_000));
+    }
+
+    fn asks_a_stalled_space_only_once(limit: Option<u64>) {
+        let f = fixture();
+        let a = space(&f, "a", limit);
+        let (_, one) = f.lease("one");
+        let (_, two) = f.lease("two");
+        assert_eq!(one.parent().unwrap(), a.leases());
+        assert_eq!(two.parent().unwrap(), a.leases());
+        stall(&a);
+        let since = space::touches();
+        let store = Store::at(f.store.root()).unwrap().for_reap(true);
+        let outcomes = reap_on(&store, &mut GitHub::with(None));
+        let first = waits(&outcomes);
+        assert_eq!(first.len(), 1, "{outcomes:?}");
+        assert!(first[0].starts_with("storage space a: macOS may be waiting"));
+        assert!(first[0].contains("leaves it alone for 1h"), "{}", first[0]);
+        // Nothing else in the run touches it: not the dashboard's sizes, and
+        // not another reap.
+        crate::scans::warm(&store, Duration::from_secs(5), Duration::from_secs(1)).unwrap();
+        let again = reap_on(&store, &mut GitHub::with(None));
+        assert_eq!(waits(&again), first, "the same text is logged only once");
+        assert_eq!(stalls(&a, false), 1);
+        let marker = pending::load(f.store.root()).remove(&a.id).unwrap();
+        assert_eq!(marker.times, 1);
+        // A later run within the wait does not touch it either.
+        let later = Store::at(f.store.root()).unwrap().for_reap(true);
+        let outcomes = reap_on(&later, &mut GitHub::with(None));
+        assert_eq!(waits(&outcomes), first);
+        assert_eq!(stalls(&a, false), 1);
+        // Every access went through the guard, which stalled it.
+        assert!(!space::was_touched(&a.path, since));
+        // A run after the wait tries again. Another timeout doubles the wait,
+        // which is logged again because its text changed.
+        let earlier = pending::Pending {
+            at: marker.at - pending::FIRST_WAIT,
+            ..marker.clone()
+        };
+        save_marker(f.store.root(), &earlier);
+        let retry = Store::at(f.store.root()).unwrap().for_reap(true);
+        let outcomes = reap_on(&retry, &mut GitHub::with(None));
+        let second = waits(&outcomes);
+        assert_eq!(second.len(), 1, "{outcomes:?}");
+        assert!(
+            second[0].contains("leaves it alone for 2h"),
+            "{}",
+            second[0]
+        );
+        assert_ne!(second, first);
+        assert_eq!(stalls(&a, true), 2);
+        // A run after that wait, with a disk that answers, clears the marker.
+        let marker = pending::load(f.store.root()).remove(&a.id).unwrap();
+        let earlier = pending::Pending {
+            at: marker.at - marker.wait(),
+            ..marker
+        };
+        save_marker(f.store.root(), &earlier);
+        let answers = Store::at(f.store.root()).unwrap().for_reap(true);
+        let outcomes = reap_on(&answers, &mut GitHub::with(None));
+        assert!(waits(&outcomes).is_empty(), "{outcomes:?}");
+        assert!(pending::load(f.store.root()).is_empty());
+        pending::stop_watching(&a.id);
+    }
+
+    #[test]
+    fn a_scheduled_run_holds_a_space_whose_check_never_ends() {
+        // No test hook: the check really times out and stays behind.
+        let f = fixture();
+        let a = space(&f, "a", None);
+        f.lease("one");
+        space::hang(&a.path, true);
+        space::TEST_LIMIT.with(|limit| limit.set(Some(Duration::from_millis(50))));
+        pending::TEST_GRACE.with(|grace| grace.set(Some(Duration::from_millis(50))));
+        let store = Store::at(f.store.root()).unwrap().for_reap(true);
+        let outcomes = reap_on(&store, &mut GitHub::with(None));
+        space::TEST_LIMIT.with(|limit| limit.set(None));
+        pending::TEST_GRACE.with(|grace| grace.set(None));
+        space::hang(&a.path, false);
+        let held = waits(&outcomes);
+        assert_eq!(held.len(), 1, "{outcomes:?}");
+        assert!(held[0].starts_with("storage space a: macOS may be waiting"));
+        let marker = pending::load(f.store.root()).remove(&a.id).unwrap();
+        assert_eq!(marker.times, 1);
+        pending::stop_watching(&a.id);
+    }
+
+    /// Replaces a space's marker.
+    fn save_marker(root: &Path, marker: &pending::Pending) {
+        pending::clear(root, &marker.space).unwrap();
+        for _ in 0..marker.times {
+            pending::record_timeout(root, &marker.space, marker.program.clone(), marker.at)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_held_space_is_not_touched() {
+        held_space_is_not_touched(None);
+    }
+
+    #[test]
+    fn a_held_space_with_a_limit_is_not_touched() {
+        held_space_is_not_touched(Some(1_000_000_000_000_000));
+    }
+
+    fn held_space_is_not_touched(limit: Option<u64>) {
+        let f = fixture();
+        let a = space(&f, "a", limit);
+        let (lease, _) = f.lease("one");
+        let program = pending::Program::current().unwrap();
+        pending::record_timeout(f.store.root(), &a.id, program, scan::now()).unwrap();
+        // Any access would find the disk away instead.
+        unplug(&a);
+        stall(&a);
+        let since = space::touches();
+        let store = Store::at(f.store.root()).unwrap().for_reap(true);
+        let outcomes = reap_on(&store, &mut GitHub::with(None));
+        let held = waits(&outcomes);
+        assert_eq!(held.len(), 1, "{outcomes:?}");
+        assert!(!held[0].contains("not connected"), "{}", held[0]);
+        crate::scans::warm(&store, Duration::from_secs(5), Duration::from_secs(1)).unwrap();
+        assert!(store.verify(&lease).is_err());
+        assert_eq!(stalls(&a, true), 0);
+        assert!(!space::was_touched(&a.path, since));
+        // A command that someone runs is not held, and failing keeps the
+        // marker. Working keeps it too, on purpose: it says nothing about
+        // what macOS lets the scheduled job do, as `pending` explains.
+        pending::stop_watching(&a.id);
+        let error = f.store.verify(&lease).unwrap_err();
+        assert!(format!("{error:#}").contains("not connected"), "{error:#}");
+        assert_eq!(pending::load(f.store.root()).len(), 1);
+        plug(&a);
+        f.store.verify(&lease).unwrap();
+        assert_eq!(pending::load(f.store.root()).len(), 1);
     }
 }

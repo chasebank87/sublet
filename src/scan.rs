@@ -3,8 +3,170 @@
 use anyhow::Result;
 use std::{
     path::Path,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// Whether this process walks in the background, as cleanup and the
+/// dashboard do. Their walks then yield the disk to other programs.
+static BACKGROUND: AtomicBool = AtomicBool::new(false);
+/// Walks that someone waits for now, such as one under the lock that
+/// `lease` waits for. Those are never throttled.
+static URGENT: AtomicUsize = AtomicUsize::new(0);
+
+/// Makes this process's walks yield the disk to other programs. `lease` and
+/// `list` never call this: they wait for their walks, and throttled reads can
+/// wait seconds behind a build that reads and writes a lot.
+pub fn walk_in_background() {
+    BACKGROUND.store(true, Ordering::Relaxed);
+}
+
+/// Runs `work`, whose walks are not throttled, because someone waits for
+/// them.
+pub fn urgent<T>(work: impl FnOnce() -> T) -> T {
+    struct Done;
+    impl Drop for Done {
+        fn drop(&mut self) {
+            URGENT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    URGENT.fetch_add(1, Ordering::Relaxed);
+    let _done = Done;
+    work()
+}
+
+fn throttles() -> bool {
+    BACKGROUND.load(Ordering::Relaxed) && URGENT.load(Ordering::Relaxed) == 0
+}
+
+/// The disk priority of the current thread, as `setiopolicy_np(3)` sets it.
+#[cfg(target_os = "macos")]
+mod priority {
+    use std::ffi::c_int;
+
+    // Missing from the `libc` crate. From `<sys/resource.h>`.
+    unsafe extern "C" {
+        fn getiopolicy_np(iotype: c_int, scope: c_int) -> c_int;
+        fn setiopolicy_np(iotype: c_int, scope: c_int, policy: c_int) -> c_int;
+    }
+    const IOPOL_TYPE_DISK: c_int = 0;
+    const IOPOL_SCOPE_THREAD: c_int = 1;
+    const IOPOL_THROTTLE: c_int = 3;
+
+    /// Keeps the thread throttled, and restores its policy when dropped.
+    pub struct Throttled(Option<c_int>);
+
+    impl Throttled {
+        /// Throttles the thread's disk reads while a background walk runs.
+        pub fn begin() -> Self {
+            if !super::throttles() {
+                return Self(None);
+            }
+            // SAFETY: both calls only read or set the calling thread's policy.
+            let old = unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD) };
+            if old < 0 {
+                return Self(None);
+            }
+            // SAFETY: as above.
+            let set =
+                unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_THROTTLE) };
+            #[cfg(test)]
+            if set == 0 {
+                tests::BEGUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Self((set == 0).then_some(old))
+        }
+
+        #[cfg(test)]
+        pub fn current() -> c_int {
+            // SAFETY: it only reads the calling thread's policy.
+            unsafe { getiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD) }
+        }
+    }
+
+    impl Drop for Throttled {
+        fn drop(&mut self) {
+            if let Some(old) = self.0 {
+                // SAFETY: it only sets the calling thread's policy.
+                unsafe { setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, old) };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) mod tests {
+        use super::*;
+        use std::{
+            env,
+            process::Command,
+            sync::atomic::{AtomicUsize, Ordering},
+            thread,
+        };
+
+        /// How many times `begin` throttled a thread.
+        pub static BEGUN: AtomicUsize = AtomicUsize::new(0);
+
+        /// Runs `throttling_in_its_own_process`, which changes flags that
+        /// the whole process shares.
+        #[test]
+        fn a_background_walk_is_throttled_and_restored() {
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "scan::priority::tests::throttling_in_its_own_process",
+                ])
+                .env("SUBLET_TEST_PRIORITY", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success(), "{text}");
+            assert!(text.contains("1 passed"), "{text}");
+        }
+
+        #[test]
+        #[ignore = "run by a_background_walk_is_throttled_and_restored"]
+        fn throttling_in_its_own_process() {
+            assert!(env::var_os("SUBLET_TEST_PRIORITY").is_some());
+            // A thread of its own, because the setting is per thread.
+            thread::spawn(|| {
+                let before = Throttled::current();
+                assert!(before >= 0);
+                assert_ne!(before, IOPOL_THROTTLE);
+                // Not in the background, as for `lease`: nothing changes.
+                let walk = Throttled::begin();
+                assert_eq!(Throttled::current(), before);
+                drop(walk);
+                super::super::walk_in_background();
+                // In the background, a walk is throttled, and the old
+                // policy comes back after it.
+                let walk = Throttled::begin();
+                assert_eq!(Throttled::current(), IOPOL_THROTTLE);
+                drop(walk);
+                assert_eq!(Throttled::current(), before);
+                // A walk that someone waits for is not.
+                super::super::urgent(|| {
+                    let walk = Throttled::begin();
+                    assert_eq!(Throttled::current(), before);
+                    drop(walk);
+                });
+                // The walk itself throttles its threads, unless urgent.
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("a"), "a").unwrap();
+                let begun = BEGUN.load(Ordering::Relaxed);
+                super::super::scan(dir.path(), 0).unwrap();
+                assert!(BEGUN.load(Ordering::Relaxed) > begun);
+                assert_eq!(Throttled::current(), before);
+                let begun = BEGUN.load(Ordering::Relaxed);
+                super::super::urgent(|| super::super::scan(dir.path(), 0)).unwrap();
+                assert_eq!(BEGUN.load(Ordering::Relaxed), begun);
+            })
+            .join()
+            .unwrap();
+        }
+    }
+}
 
 /// Timestamps further ahead than this are ignored.
 pub const FUTURE_SLACK: u64 = 300;
@@ -337,6 +499,9 @@ mod bulk {
     }
 
     pub fn scan(root: &Path, now: u64, deadline: Option<Instant>) -> Result<Scan> {
+        #[cfg(test)]
+        crate::space::touch(root);
+        let _throttled = super::priority::Throttled::begin();
         let top = fs::symlink_metadata(root).with_context(|| format!("read {}", root.display()))?;
         if !top.is_dir() {
             bail!("{} is not a folder", root.display());
@@ -372,6 +537,7 @@ mod bulk {
             let workers: Vec<_> = (0..threads)
                 .map(|_| {
                     s.spawn(|| {
+                        let _throttled = super::priority::Throttled::begin();
                         let mut tally = Tally::default();
                         let mut buf = vec![0; size];
                         while let Some(dir) = queue.take() {

@@ -138,7 +138,6 @@ impl Setting {
     }
 
     fn steps(self, who: &str) -> String {
-        const PLACE: &str = "In System Settings > Privacy & Security";
         match self {
             Self::Folder(shown, _) => format!(
                 "{PLACE} > Files & Folders, turn on {shown} for {who}, then quit and reopen it"
@@ -156,6 +155,37 @@ impl Setting {
             ),
         }
     }
+}
+
+const PLACE: &str = "In System Settings > Privacy & Security";
+
+/// What to tell the person when scheduled cleanup's access to `path` timed
+/// out: macOS may be showing a privacy prompt for the job, which nobody can
+/// answer. `program` is the sublet file that the job runs. A program outside
+/// an app is listed under Removable Volumes only after macOS asked about it,
+/// so Full Disk Access is the setting that always works.
+pub fn waiting(path: &Path, program: &Path) -> String {
+    let setting = Setting::of(path);
+    let what = match setting {
+        Setting::Removable => "removable volumes".to_string(),
+        Setting::Folder(shown, _) => format!("your {shown}"),
+        Setting::AllFiles => path.display().to_string(),
+    };
+    // Elsewhere, such as on a network disk, the disk itself may not answer.
+    let otherwise = match setting.can_prompt() {
+        true => String::new(),
+        false => format!(
+            ". If sublet has Full Disk Access already, the disk that has {} may not be answering",
+            path.display()
+        ),
+    };
+    format!(
+        "macOS may be waiting for you to allow sublet to use {what}. Give sublet Full Disk \
+         Access: {PLACE} > Full Disk Access, add {} with + and turn it on. Do this again after \
+         each upgrade of sublet, such as with brew upgrade, because macOS treats the new file as \
+         a new program{otherwise}",
+        program.display()
+    )
 }
 
 /// What to do, starting with a restart when the program changed on disk.
@@ -369,6 +399,26 @@ mod tests {
         assert_eq!(of("/Users/b/Desktop/x"), Setting::AllFiles);
         let relative = Setting::within(Path::new("Desktop/x"), Some(Path::new("")));
         assert_eq!(relative, Setting::AllFiles);
+    }
+
+    #[test]
+    fn a_wait_says_what_to_allow() {
+        let program = Path::new("/opt/homebrew/Cellar/sublet/1.0.0/bin/sublet");
+        let text = waiting(Path::new("/Volumes/SSD/sublet"), program);
+        assert!(text.starts_with(crate::pending::WAITING), "{text}");
+        assert!(text.contains("to use removable volumes."), "{text}");
+        assert!(
+            text.contains("Full Disk Access, add /opt/homebrew/Cellar/sublet/1.0.0/bin/sublet"),
+            "{text}"
+        );
+        let text = waiting(Path::new("/srv/sublet"), program);
+        assert!(text.contains("to use /srv/sublet."), "{text}");
+        assert!(
+            text.contains("the disk that has /srv/sublet may not be"),
+            "{text}"
+        );
+        let text = waiting(Path::new("/Volumes/SSD/sublet"), program);
+        assert!(!text.contains("may not be answering"), "{text}");
     }
 
     #[test]
