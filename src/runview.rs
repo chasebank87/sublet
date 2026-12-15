@@ -42,15 +42,34 @@ pub struct Shown {
 /// Every run, in the order they are shown, with records that cannot be read
 /// listed apart. Looking creates nothing.
 pub fn read(root: &Path) -> Result<(Vec<Shown>, BadRecords)> {
-    if !root.join(runs::DIR).is_dir() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let runs = Runs::open(root)?;
     // A process stopped while it holds the lock must not hold up `sublet
     // list`, which shows folders first.
-    let lock = runs
-        .try_lock(std::time::Duration::from_secs(5))?
-        .ok_or_else(runs::busy)?;
+    read_with(root, |runs| {
+        runs.try_lock(std::time::Duration::from_secs(5))
+    })?
+    .map(|(shown, bad, _)| (shown, bad))
+    .ok_or_else(runs::busy)
+}
+
+/// Like `read`, but only if `runs.lock` is free now. None means it is busy.
+/// The dashboard reads runs this way, so drawing never waits on the lock.
+/// The count is of the unreadable records a live `sublet` still holds,
+/// which an admission pass counts at the default size.
+pub fn read_now(root: &Path) -> Result<Option<(Vec<Shown>, BadRecords, usize)>> {
+    read_with(root, Runs::lock_now)
+}
+
+fn read_with(
+    root: &Path,
+    lock: impl FnOnce(&Runs) -> Result<Option<runs::Guard>>,
+) -> Result<Option<(Vec<Shown>, BadRecords, usize)>> {
+    if !root.join(runs::DIR).is_dir() {
+        return Ok(Some((Vec::new(), Vec::new(), 0)));
+    }
+    let runs = Runs::open(root)?;
+    let Some(lock) = lock(&runs)? else {
+        return Ok(None);
+    };
     let (all, bad) = runs.list()?;
     let now = crate::scan::now();
     let mut shown = Vec::new();
@@ -68,6 +87,7 @@ pub fn read(root: &Path) -> Result<(Vec<Shown>, BadRecords)> {
         };
         shown.push(Shown { run, status });
     }
+    let held_bad = runs.count_held(&lock, &bad);
     drop(lock);
     shown.sort_by_key(|shown| {
         let rank = match shown.status {
@@ -84,7 +104,7 @@ pub fn read(root: &Path) -> Result<(Vec<Shown>, BadRecords)> {
             *at = place;
         }
     }
-    Ok((shown, bad))
+    Ok(Some((shown, bad, held_bad)))
 }
 
 /// Writes one block per run.
@@ -150,7 +170,7 @@ pub fn print(out: &mut impl io::Write, shown: &[Shown], now: u64, unicode: bool)
 }
 
 /// Such as `40s`, `12m` or `3h 4m`.
-fn ago(seconds: u64) -> String {
+pub fn ago(seconds: u64) -> String {
     match seconds {
         s if s < 60 => format!("{s}s"),
         s => duration::format(s),
@@ -183,6 +203,17 @@ mod tests {
     use super::*;
     use crate::{host::GB, procs::Proc, runs::Ask, scan};
     use std::{fs, process::Command};
+
+    #[test]
+    fn an_unreadable_record_with_no_sublet_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        Runs::open(dir.path()).unwrap();
+        let record = dir.path().join(runs::DIR).join("0123456789abcdef.json");
+        fs::write(record, "not json").unwrap();
+        let (shown, bad, held) = read_now(dir.path()).unwrap().unwrap();
+        assert!(shown.is_empty());
+        assert_eq!((bad.len(), held), (1, 0));
+    }
 
     fn ask(project: &str, name: &str, cpu: u32) -> Ask {
         Ask {

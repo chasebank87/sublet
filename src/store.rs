@@ -1519,6 +1519,12 @@ impl Store {
 
     /// Scans a lease's folder. A missing folder is empty.
     pub fn scan(&self, lease: &Lease, now: u64) -> Result<Scan> {
+        self.scan_within(lease, now, None)
+    }
+
+    /// Like `scan`, but a walk that takes longer than `quick` fails with an
+    /// error that `scan::is_too_slow` knows, even on the sublet folder.
+    pub fn scan_within(&self, lease: &Lease, now: u64, quick: Option<Duration>) -> Result<Scan> {
         let path = self.path(lease)?;
         match self.folder(lease) {
             Ok(None) => Ok(Scan::default()),
@@ -1526,15 +1532,20 @@ impl Store {
             _ if lease.space.is_some() => {
                 self.verify(lease)?;
                 {
-                    let deadline = Instant::now() + SCAN_LIMIT;
+                    let walk = quick.unwrap_or(SCAN_LIMIT).min(SCAN_LIMIT);
+                    let deadline = Instant::now() + walk;
                     // The walk's own deadline comes first, so that a slow walk
                     // is told apart from a disk that stopped answering.
-                    let limit = SCAN_LIMIT + space::LIMIT;
+                    let limit = walk + space::LIMIT;
                     run::limited(limit, move || scan::scan_until(&path, now, deadline))
                 }
                 .with_context(|| format!("measure {}", lease.id))
             }
-            _ => scan::scan(&path, now),
+            _ => match quick {
+                Some(quick) => scan::scan_until(&path, now, Instant::now() + quick)
+                    .with_context(|| format!("measure {}", lease.id)),
+                None => scan::scan(&path, now),
+            },
         }
     }
 

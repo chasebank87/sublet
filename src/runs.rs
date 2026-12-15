@@ -300,13 +300,7 @@ impl Runs {
     /// given up, the thread's send fails and dropping the file releases the
     /// lock it took too late.
     pub fn lock_unless(&self, limit: Duration, stop: impl Fn() -> bool) -> Result<Option<Guard>> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&self.lock)
-            .with_context(|| format!("open {LOCK}"))?;
+        let file = self.open_lock()?;
         match file.try_lock() {
             Ok(()) => return Ok(Some(Guard { _file: file })),
             Err(TryLockError::WouldBlock) => {}
@@ -335,6 +329,31 @@ impl Runs {
                 }
             }
         }
+    }
+
+    /// Takes `runs.lock` only if it is free now, and starts no thread to wait
+    /// for it. The dashboard reads runs this way, so that a process stopped
+    /// while it holds the lock never holds up drawing or leaves threads
+    /// behind.
+    pub fn lock_now(&self) -> Result<Option<Guard>> {
+        let file = self.open_lock()?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Guard { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => {
+                Err(anyhow::Error::from(e).context(format!("lock {LOCK}")))
+            }
+        }
+    }
+
+    fn open_lock(&self) -> Result<File> {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&self.lock)
+            .with_context(|| format!("open {LOCK}"))
     }
 
     fn record(&self, ticket: &str) -> PathBuf {
@@ -786,6 +805,18 @@ mod tests {
         for worker in workers {
             worker.join().unwrap();
         }
+    }
+
+    #[test]
+    fn lock_now_never_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Runs::open(dir.path()).unwrap();
+        let held = runs.lock().unwrap();
+        let start = Instant::now();
+        assert!(runs.lock_now().unwrap().is_none());
+        assert!(start.elapsed() < Duration::from_secs(3));
+        drop(held);
+        assert!(runs.lock_now().unwrap().is_some());
     }
 
     #[test]

@@ -39,7 +39,7 @@ After an upgrade, run `sublet setup --update`. It updates the rules and skills t
 |---|---|
 | `sublet lease [--name NAME] [--idle 1d] [--until merge\|idle] [--max SIZE]` | Lease a folder and print its path |
 | `sublet list` | Show every lease |
-| `sublet top` | Open the dashboard: `r` releases the selected folder, `e` changes its lifespan, `t` terminates folders unused for a time you enter |
+| `sublet top` | Open the dashboard: `r` releases the selected folder, `e` changes its lifespan, `t` terminates folders unused for a time you enter, `w` switches to runs |
 | `sublet release ID` or `--name NAME` | Delete a folder now |
 | `sublet run [--name NAME] [--cpu N] [--memory SIZE] [--size small\|medium\|large] [--wait 9m \| --no-wait] -- COMMAND` | Run a command once the Mac has room for it |
 | `sublet runs` | Show running and waiting runs. `sublet list` shows them too, after the folders |
@@ -73,6 +73,7 @@ sublet run --name cargo -- cargo test
 - Inside a run, `sublet run` joins the outer run's share instead of waiting for it.
 - The command stays in your process group, so a tool that kills the group stops it too. While it runs, Sublet ignores Ctrl-C and SIGQUIT, which reach the command through the group, and passes SIGTERM and SIGHUP on to it.
 - When `sublet` is killed but its command goes on, the run is orphaned and counts until the command's processes end. The next `sublet run` or cleanup takes it back then, and `reap.log` says so. `sublet release --run` ends it.
+- In `sublet top`, `w` switches the table between folders and runs. The top line shows the cores and memory that runs hold and how many wait. A run held over 2 hours shows its time in yellow, because it may be a server. `r` asks, then ends the selected run or takes it off the waitlist, as `sublet release --run` does.
 
 Exit codes follow `env` and `timeout`. Whenever Sublet picks the code, its last line on stderr says why.
 

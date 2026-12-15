@@ -14,6 +14,7 @@ use crate::{
 use anyhow::{Result, bail};
 use rustix::process::{Pid, Signal, kill_process};
 use std::{
+    fmt,
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -28,9 +29,34 @@ const STARTING: Duration = Duration::from_secs(5);
 pub enum Which {
     /// The ticket that `sublet runs` shows.
     Ticket(String),
+    /// This ticket, only while it waits or is kept. `sublet top` asks this
+    /// way once the user agreed to take a run off the waitlist, so a run that
+    /// started in the meantime is not ended without asking.
+    Waiting(String),
     /// Every run with this project and name.
     Name { project: PathBuf, name: String },
 }
+
+/// No run has the ticket asked for. `was` is the state it had when the
+/// call first read the records, if tidying took it back during the call,
+/// such as a run whose processes were already gone.
+#[derive(Debug)]
+pub struct Missing {
+    pub ticket: String,
+    pub was: Option<State>,
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "no run has the ticket {}. `sublet runs` lists them",
+            self.ticket
+        )
+    }
+}
+
+impl std::error::Error for Missing {}
 
 /// Ends the runs, returning a line for each.
 pub fn release(root: &Path, which: &Which) -> Result<Vec<String>> {
@@ -44,20 +70,26 @@ fn release_with(root: &Path, which: &Which, grace: Duration) -> Result<Vec<Strin
     {
         let lock = runs.lock()?;
         let now = scan::now();
+        let (before, _) = runs.list()?;
         let taken = runs.tidy(&lock, now, false)?;
         runs.log_taken(&taken, now);
         let (all, _) = runs.list()?;
         let chosen: Vec<Run> = all
             .into_iter()
             .filter(|run| match which {
-                Which::Ticket(ticket) => run.ticket == *ticket,
+                Which::Ticket(ticket) | Which::Waiting(ticket) => run.ticket == *ticket,
                 Which::Name { project, name } => run.project == *project && run.name == *name,
             })
             .collect();
         if chosen.is_empty() {
             match which {
-                Which::Ticket(ticket) => {
-                    bail!("no run has the ticket {ticket}. `sublet runs` lists them")
+                Which::Ticket(ticket) | Which::Waiting(ticket) => {
+                    let was = before.iter().find(|run| run.ticket == *ticket);
+                    return Err(Missing {
+                        ticket: ticket.clone(),
+                        was: was.map(|run| run.state),
+                    }
+                    .into());
                 }
                 Which::Name { name, .. } => {
                     bail!("no run in this project is named {name}. `sublet runs` lists them")
@@ -74,6 +106,11 @@ fn release_with(root: &Path, which: &Which, grace: Duration) -> Result<Vec<Strin
                         run.ticket, run.program
                     ));
                 }
+                // The user agreed only to take it off the waitlist.
+                State::Running if matches!(which, Which::Waiting(_)) => lines.push(format!(
+                    "Run {} ({}) started in the meantime, so it still runs.",
+                    run.ticket, run.program
+                )),
                 State::Running => ending.push(run),
             }
         }
@@ -313,6 +350,59 @@ mod tests {
             )]
         );
         child.wait().unwrap();
+        assert!(runs.list().unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_run_that_started_is_not_ended_as_a_waiting_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Runs::open(dir.path()).unwrap();
+        let (run, mut child) = orphan(&runs, "cargo", Command::new("/bin/sleep").arg("30"));
+        let which = Which::Waiting(run.ticket.clone());
+        let lines = release_with(dir.path(), &which, GRACE).unwrap();
+        assert_eq!(
+            lines,
+            [format!(
+                "Run {} (sh) started in the meantime, so it still runs.",
+                run.ticket
+            )]
+        );
+        assert!(Proc::of(child.id() as i32).is_some_and(|p| p.is_alive()));
+        assert_eq!(runs.list().unwrap().0.len(), 1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        // Once its processes are gone, tidying takes it back, and the call
+        // fails as before for `sublet release --run`, saying what it was.
+        let missing = |which: &Which| {
+            let error = release_with(dir.path(), which, GRACE).unwrap_err();
+            assert!(
+                format!("{error}").contains("no run has the ticket"),
+                "{error}"
+            );
+            error.downcast::<Missing>().unwrap().was
+        };
+        assert_eq!(
+            missing(&Which::Ticket(run.ticket.clone())),
+            Some(State::Running)
+        );
+        assert!(runs.list().unwrap().0.is_empty());
+        assert_eq!(missing(&which), None);
+    }
+
+    #[test]
+    fn a_kept_place_whose_time_ran_out_is_missing_as_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Runs::open(dir.path()).unwrap();
+        let lock = runs.lock().unwrap();
+        let mut run = Run::new(ask("lint"), 1, scan::now()).unwrap();
+        let holder = runs.join(&lock, &mut run).unwrap();
+        holder.keep(&lock, &mut run, 1).unwrap();
+        drop((holder, lock));
+        wait_unheld(&runs, &run.ticket);
+        let which = Which::Ticket(run.ticket.clone());
+        let error = release_with(dir.path(), &which, GRACE).unwrap_err();
+        let missing = error.downcast::<Missing>().unwrap();
+        assert_eq!(missing.was, Some(State::Kept));
         assert!(runs.list().unwrap().0.is_empty());
     }
 

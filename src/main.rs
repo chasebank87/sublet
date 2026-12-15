@@ -51,6 +51,7 @@ use std::{
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
+    time::Duration,
 };
 use store::{Deleted, Lease, Outcome, Store, Until};
 
@@ -764,6 +765,9 @@ fn preview(store: &Store, explain: bool) -> Result<()> {
     Ok(())
 }
 
+/// How long scheduled cleanup spends walking new folders for the dashboard.
+const WARM_BUDGET: Duration = Duration::from_secs(120);
+
 fn reap(store: &Store) -> Result<()> {
     let scheduled = service::is_scheduled_run();
     if scheduled {
@@ -849,6 +853,9 @@ fn reap(store: &Store) -> Result<()> {
             low_space,
         };
         service::record_run(store.root(), run);
+        // New folders get a size for the dashboard to show when it opens.
+        // Only a head start is lost if this fails.
+        let _ = scans::warm(store, WARM_BUDGET, Duration::from_secs(2));
     }
     result?;
     ensure!(!problems, "some folders could not be checked");
