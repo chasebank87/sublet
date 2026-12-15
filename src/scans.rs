@@ -1,12 +1,12 @@
 //! The last walk of each leased folder, saved so that the dashboard can show
 //! sizes as soon as it opens and does not walk every folder on every pass.
 //!
-//! Only the dashboard reads this file. Scheduled cleanup adds walks of
-//! folders the dashboard has not walked, but never reads it: it walks a
-//! folder itself before it decides to delete it, so an old or wrong entry
-//! here cannot cause a deletion.
+//! Cleanup saves its walks here too, and reads them only to keep a folder: one
+//! that was used too recently at its last walk cannot be due now, so it is not
+//! walked again. Cleanup walks a folder itself before it decides to delete
+//! it, so an old or wrong entry here cannot cause a deletion.
 
-use crate::store::{Folder, Store, write_atomic};
+use crate::store::{Folder, Store, is_same_folder, write_atomic};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -38,7 +38,15 @@ pub struct Saved {
     pub at: u64,
     /// How long the walk took.
     pub took_ms: u64,
+    /// The walk ran out of time, so `newest` is only a lower bound and
+    /// `bytes` is unknown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
+
+/// How long the size of a whole walk is worth more than a later walk that
+/// ran out of time.
+const WHOLE_AGE: u64 = 86_400;
 
 #[derive(Default, Serialize, Deserialize)]
 struct SavedFile {
@@ -90,6 +98,16 @@ pub fn save(
     for (id, walk) in walks {
         match leases.get(&id) {
             Some(saved) if saved.at > walk.at => {}
+            // Keeps the size, which the later walk did not get.
+            Some(saved)
+                if walk.partial
+                    && !saved.partial
+                    && is_same_folder(saved.folder, walk.folder)
+                    && walk.at - saved.at < WHOLE_AGE =>
+            {
+                let newest = saved.newest.max(walk.newest);
+                leases.insert(id, Saved { newest, ..*saved });
+            }
             _ => {
                 leases.insert(id, walk);
             }
@@ -127,7 +145,10 @@ pub fn warm(store: &Store, budget: Duration, quick: Duration) -> Result<usize> {
                 return false;
             }
             let folder = store.folder(lease).ok().flatten();
-            folder.is_some() && saved.get(&lease.id).is_none_or(|s| s.folder != folder)
+            folder.is_some()
+                && saved
+                    .get(&lease.id)
+                    .is_none_or(|s| !is_same_folder(s.folder, folder))
         })
         .collect();
     let found = Mutex::new(BTreeMap::new());
@@ -165,6 +186,7 @@ pub fn warm(store: &Store, budget: Duration, quick: Duration) -> Result<usize> {
                     newest: scan.newest,
                     at: crate::scan::now(),
                     took_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+                    partial: false,
                 };
                 found.lock().unwrap().insert(lease.id.clone(), walk);
             },
@@ -196,6 +218,7 @@ mod tests {
             newest: 6,
             at: 7,
             took_ms: 8,
+            partial: false,
         };
         let live = HashSet::from(["a"]);
         save(
@@ -226,6 +249,7 @@ mod tests {
             newest: 0,
             at,
             took_ms: 1,
+            partial: false,
         };
         let live = HashSet::from(["a", "b", "c"]);
         let one = BTreeMap::from([("a".to_string(), walk(10)), ("b".to_string(), walk(20))]);
@@ -246,6 +270,45 @@ mod tests {
         save(dir.path(), d, &HashSet::from(["c", "d"]), 120).unwrap();
         save(dir.path(), BTreeMap::new(), &HashSet::from(["c"]), 120).unwrap();
         assert_eq!(load(dir.path()).keys().collect::<Vec<_>>(), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_walk_that_ran_out_of_time_keeps_the_size_of_a_recent_whole_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = HashSet::from(["a"]);
+        let put = |walk| {
+            let walks = BTreeMap::from([("a".to_string(), walk)]);
+            save(dir.path(), walks, &live, 100).unwrap();
+            load(dir.path())["a"]
+        };
+        let whole = Saved {
+            folder: Some((1, 2, 3, 4)),
+            bytes: 50,
+            newest: 5,
+            at: 10,
+            took_ms: 1,
+            partial: false,
+        };
+        put(whole);
+        let partial = Saved {
+            bytes: 0,
+            newest: 15,
+            at: 20,
+            partial: true,
+            ..whole
+        };
+        assert_eq!(
+            put(partial),
+            Saved {
+                newest: 15,
+                ..whole
+            }
+        );
+        let late = Saved {
+            at: 10 + WHOLE_AGE,
+            ..partial
+        };
+        assert_eq!(put(late), late);
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::{
     pending, procs, run,
     runs::{self, Runs, Taken},
     scan::{self, FUTURE_SLACK, Scan},
+    scans::{self, Saved},
     space::{self, Space},
     text, usage,
 };
@@ -13,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     fs::{self, DirBuilder, File, Metadata, OpenOptions, Permissions, TryLockError},
     io::{self, Write},
@@ -61,9 +62,19 @@ pub const REAP_BUSY: &str = "another reap is running";
 const SLOW_PLACE: &str = "its folders could not all be measured in time";
 /// Why scheduled cleanup did not check the rest of the folders on spaces.
 const OUT_OF_TIME: &str = "cleanup ran out of time; the next run checks the rest";
-/// Why a folder that was measured without the lock stayed.
-const LOCKED_SLOW: &str =
-    "it could not be measured again in time under the lock that `sublet lease` waits for";
+/// Walking a folder again under the lock that `lease` waits for, right after
+/// a walk without it. Most folders take milliseconds then.
+const LOCKED_LIMIT: Duration = Duration::from_secs(5);
+/// How long cleanup trusts a saved walk for the size of a folder with a max.
+/// A folder that is over half its max is measured more often.
+const SIZE_AGE: u64 = 6 * 3600;
+const LARGE_AGE: u64 = 3600;
+/// How old a total may be for a `lease` call when a place cannot be measured
+/// in time.
+const OLD_TOTAL: u64 = 86_400;
+/// A `lease` call that took longer than this to measure a place saves the
+/// total, so that the next calls do not wait too.
+const SLOW_TOTAL: Duration = Duration::from_secs(1);
 /// Names the sublet folder in left records. A space ID has 16 hex digits.
 const LOCAL: &str = "local";
 pub const MARKER_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n# Created by sublet.\n";
@@ -271,6 +282,16 @@ pub type Target = (String, bool, Folder);
 /// mistaken for it. `None` when the folder is missing.
 pub type Folder = Option<(u64, u64, i64, i64)>;
 
+/// Whether a walk of `saved` is one of `folder`. A disk gets a new device
+/// number each time it is connected, so that alone does not matter. Only for
+/// what is shown or kept, never for what is deleted.
+pub fn is_same_folder(saved: Folder, folder: Folder) -> bool {
+    match (saved, folder) {
+        (Some((_, ino, sec, nsec)), Some(other)) => (ino, sec, nsec) == (other.1, other.2, other.3),
+        _ => false,
+    }
+}
+
 fn folder_of(meta: &Metadata) -> Folder {
     use std::os::macos::fs::MetadataExt as _;
     Some((
@@ -398,9 +419,7 @@ pub struct Limits {
     folder: Duration,
     /// Measuring all folders of one place.
     place: Duration,
-    /// Walking one folder again under the lock, which `lease` waits for, if
-    /// not the usual limit. A folder that cannot be walked again in time
-    /// stays: only that walk sees use since the walk without the lock.
+    /// Walking one folder again under the lock, if not `LOCKED_LIMIT`.
     locked: Option<Duration>,
     /// When the longer limits end.
     until: Instant,
@@ -453,6 +472,8 @@ pub struct Store {
     only: Option<HashSet<Target>>,
     /// Cleanup's own measuring limits, if not the usual ones.
     limits: Option<Limits>,
+    /// The folders that this reap walked, by lease ID, to save.
+    walked: std::sync::Mutex<BTreeMap<String, Saved>>,
     /// Moves the clock forward in tests, because change times cannot be set.
     #[cfg(test)]
     skew: std::sync::atomic::AtomicU64,
@@ -585,6 +606,7 @@ impl Store {
             idle_cap: None,
             only: None,
             limits: None,
+            walked: Default::default(),
             #[cfg(test)]
             skew: 0.into(),
             #[cfg(test)]
@@ -622,6 +644,7 @@ impl Store {
             idle_cap: Some(idle),
             only: self.only.clone(),
             limits: self.limits,
+            walked: Default::default(),
             #[cfg(test)]
             skew: self.skew.load(Ordering::Relaxed).into(),
             #[cfg(test)]
@@ -867,13 +890,9 @@ impl Store {
         let Some(limit) = self.local_limit()? else {
             return Ok(());
         };
-        let used = match usage::place(&self.root, usage::LOCAL_KEY, now) {
-            Some(used) => used,
-            None => match self.used(None, now) {
-                Ok(used) => used,
-                // A folder that cannot be measured does not make it full.
-                Err(_) => return Ok(()),
-            },
+        // A folder that cannot be measured does not make it full.
+        let Some(used) = self.total_for_lease(None, now) else {
+            return Ok(());
         };
         if used >= limit {
             bail!(
@@ -963,7 +982,7 @@ impl Store {
         let (mut bytes, mut error) = (0_u64, None);
         #[cfg(test)]
         if self.slow.lock().unwrap().contains_key(key) {
-            error = Some(anyhow::Error::new(scan::TooSlow));
+            error = Some(anyhow::Error::new(scan::TooSlow::default()));
             paths.clear();
         }
         run::each(
@@ -1024,13 +1043,43 @@ impl Store {
                 text::bytes(limit)
             ))
         };
-        if let Some(used) = usage::place(&self.root, &space.id, now) {
-            return if used < limit { Ok(()) } else { over() };
-        }
-        match self.used(Some(space), now) {
-            Ok(used) if used >= limit => over(),
+        match self.total_for_lease(Some(space), now) {
+            Some(used) if used >= limit => over(),
             // A folder that cannot be measured does not make it full.
             _ => Ok(()),
+        }
+    }
+
+    /// What the folders of a place use, for a `lease` call, which an agent
+    /// waits for. `None` means that it is not known.
+    fn total_for_lease(&self, space: Option<&Space>, now: u64) -> Option<u64> {
+        let key = space.map_or(usage::LOCAL_KEY, |space| &space.id);
+        if let Some(used) = usage::place(&self.root, key, now) {
+            return Some(used);
+        }
+        let old = || {
+            usage::last_place(&self.root, key)
+                .filter(|(_, at)| now.saturating_sub(*at) < OLD_TOTAL)
+                .map(|(bytes, _)| bytes)
+        };
+        // An earlier call or cleanup just ran out of time.
+        if usage::slow_age(&self.root, key, now).is_some_and(|age| age < usage::REFRESH) {
+            return old();
+        }
+        let (measuring, started) = (usage::mark(&self.root), Instant::now());
+        match self.used(space, now) {
+            Ok(used) => {
+                if started.elapsed() > SLOW_TOTAL {
+                    usage::record(&self.root, measuring, &[(key.into(), used)], &[], now);
+                }
+                Some(used)
+            }
+            Err(e) => {
+                if scan::is_too_slow(&e) {
+                    usage::record_slow(&self.root, key, now);
+                }
+                old()
+            }
         }
     }
 
@@ -1732,7 +1781,7 @@ impl Store {
             match left.checked_sub(1) {
                 Some(fewer) => *left = fewer,
                 None => {
-                    return Err(anyhow::Error::new(scan::TooSlow))
+                    return Err(anyhow::Error::new(scan::TooSlow::default()))
                         .with_context(|| format!("measure {}", lease.id));
                 }
             }
@@ -1834,6 +1883,7 @@ impl Store {
         self.take_back_runs(dry_run, &mut report);
         // Sizes measured from here on are saved unless a release changes them.
         let since = usage::mark(&self.root);
+        let listed_at = self.now();
         // The sublet folder is finished before other disks are touched.
         let mut sizes = Vec::new();
         let mut gone = Gone::default();
@@ -1858,8 +1908,17 @@ impl Store {
         }
         // A deleted folder must not pass its size to a new one with its ID.
         sizes.retain(|(id, _)| !gone.has_current(id));
+        let mut walked = std::mem::take(&mut *self.walked.lock().unwrap());
         if !dry_run {
             self.refresh_usage(since, &sizes, &gone.places);
+            walked.retain(|id, _| !gone.has_current(id));
+            if !walked.is_empty()
+                && let Ok((leases, _)) = self.list()
+            {
+                let live = leases.iter().map(|lease| lease.id.as_str()).collect();
+                // Only a head start is lost if this fails.
+                let _ = scans::save(&self.root, walked, &live, listed_at);
+            }
         }
         if let Some(reason) = &github.stopped {
             report(Outcome::Unchecked(reason.clone()));
@@ -1911,7 +1970,15 @@ impl Store {
         let local = self.local_limit().ok().flatten();
         let limited = spaces
             .iter()
-            .filter(|space| space.limit.is_some() && space.check().is_ok())
+            .filter(|space| {
+                let Some(limit) = space.limit else {
+                    return false;
+                };
+                // Its folders cannot use more than the whole disk does, so
+                // below the limit nothing needs their total.
+                let below = space.guard_light(|| space::disk_used(&space.path));
+                space.check().is_ok() && !below.is_ok_and(|used| used < limit)
+            })
             .map(|space| (space.id.clone(), Some(space)));
         let local = local.map(|_| (usage::LOCAL_KEY.to_string(), None));
         let mut measured = Vec::new();
@@ -2336,6 +2403,7 @@ impl Store {
         // Skip most folders before taking the lock that `lease` waits for.
         let mut due = Vec::new();
         let mut late = false;
+        let saved = scans::load(&self.root);
         for mut lease in leases {
             if lease.space.as_ref().is_some_and(|id| away.contains(id)) {
                 report(Outcome::Fresh {
@@ -2354,7 +2422,14 @@ impl Store {
             }
             let checked = self.check_merge(&mut lease, dry_run, github, &mut report);
             let walk = self.cleanup_walk(&lease);
-            let due_now = checked.and_then(|note| Ok((note, self.due(&lease, true, None, walk)?)));
+            let due_now = checked.and_then(|note| {
+                let known = saved.get(&lease.id).and_then(|s| self.not_due(&lease, s));
+                let due = match known {
+                    Some(not_due) => Due::No(not_due),
+                    None => self.due(&lease, true, None, walk)?,
+                };
+                Ok((note, due))
+            });
             match due_now {
                 // Every deletion after a merge needs an answer from this run.
                 Ok((Some(reason), Due::Yes(found)))
@@ -2613,6 +2688,84 @@ impl Store {
         Ok(names.into_iter().map(full).collect())
     }
 
+    /// The lease with the shorter lifespan that applies to it now, and
+    /// whether its project is gone.
+    fn with_caps(&self, lease: &Lease) -> (Lease, bool) {
+        let orphan = !lease.left && lease.is_orphan();
+        let mut idle = self.idle_cap.map_or(lease.idle, |cap| cap.min(lease.idle));
+        if orphan {
+            idle = idle.min(QUIET);
+        }
+        let lease = Lease {
+            idle,
+            ..lease.clone()
+        };
+        (lease, orphan)
+    }
+
+    /// Shows from an earlier walk that a lease is not due, without another
+    /// one. The last use of a folder only moves forward, so a folder that was
+    /// used too recently at the time of that walk still is. `None` means that
+    /// the folder must be walked: a saved walk can keep a folder, but never
+    /// end one.
+    fn not_due(&self, lease: &Lease, saved: &Saved) -> Option<NotDue> {
+        let now = self.now();
+        // A left folder can have the ID of a lease. After a clock change the
+        // times say nothing.
+        if lease.left || saved.at > now || saved.newest > now {
+            return None;
+        }
+        let (lease, orphan) = self.with_caps(lease);
+        let last_used = lease.leased_at(now).max(saved.newest);
+        if lease.is_due(last_used, now) {
+            return None;
+        }
+        // Only a folder that was quiet for a while ends for its size.
+        if let Some(max) = self.max_of(&lease).ok()?
+            && now.saturating_sub(last_used) >= OVERSIZE_QUIET
+        {
+            let often = match saved.bytes > max / 2 {
+                true => LARGE_AGE,
+                false => SIZE_AGE,
+            };
+            if saved.bytes > max || now - saved.at >= often {
+                return None;
+            }
+        }
+        if !is_same_folder(saved.folder, self.folder(&lease).ok()?) {
+            return None;
+        }
+        Some(NotDue {
+            left: lease.due_at(last_used).saturating_sub(now),
+            at_least: true,
+            note: orphan.then(|| "its project is gone".to_string()),
+            bytes: None,
+        })
+    }
+
+    /// Keeps a walk for `reap` to save.
+    fn note_walk(&self, lease: &Lease, folder: Folder, scan: &Result<Scan>, started: Instant) {
+        if lease.left || folder.is_none() || self.folder(lease).ok() != Some(folder) {
+            return;
+        }
+        let (bytes, newest, partial) = match scan {
+            Ok(scan) => (scan.bytes, scan.newest, false),
+            Err(e) => match scan::seen_before_stop(e) {
+                Some(newest) => (0, newest, true),
+                None => return,
+            },
+        };
+        let walk = Saved {
+            folder,
+            bytes,
+            newest,
+            at: self.now(),
+            took_ms: started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            partial,
+        };
+        self.walked.lock().unwrap().insert(lease.id.clone(), walk);
+    }
+
     /// Whether the lease is due, with the folder's scan, which has `walk` as
     /// `scan_limited` takes it. `check_branch` also looks for newer work
     /// after a merge. With `force`, a folder not used for an hour is due for
@@ -2624,21 +2777,8 @@ impl Store {
         force: Option<Reason>,
         walk: Option<Duration>,
     ) -> Result<Due> {
-        let orphan = !lease.left && lease.is_orphan();
-        let mut idle = self.idle_cap.map_or(lease.idle, |cap| cap.min(lease.idle));
-        if orphan {
-            idle = idle.min(QUIET);
-        }
-        let capped;
-        let lease = if idle < lease.idle {
-            capped = Lease {
-                idle,
-                ..lease.clone()
-            };
-            &capped
-        } else {
-            lease
-        };
+        let (lease, orphan) = &self.with_caps(lease);
+        let orphan = *orphan;
         self.verify(lease)?;
         // Settings that cannot be read fail the run elsewhere. They must not
         // keep idle folders here.
@@ -2655,10 +2795,24 @@ impl Store {
             // Without a scan, newer use of the folder is not counted.
             return Ok(Due::no(left(leased_at), true, notes, None));
         }
-        let scan = match self.scan_limited(lease, now, walk) {
+        let before = self.folder(lease)?;
+        let started = Instant::now();
+        let scan = self.scan_limited(lease, now, walk);
+        self.note_walk(lease, before, &scan, started);
+        let seen = |e: &anyhow::Error| leased_at.max(scan::seen_before_stop(e).unwrap_or(0));
+        // Pressure ends a folder long before its lifespan does.
+        let was_used =
+            |e: &anyhow::Error| due_before_scan && force.is_none() && !lease.is_due(seen(e), now);
+        let scan = match scan {
             Ok(scan) => scan,
-            // It was only measured for its max.
-            Err(e) if !due_before_scan => {
+            // What the walk saw before it ran out of time can be enough to
+            // show that the folder was used.
+            Err(e) if was_used(&e) => {
+                return Ok(Due::no(left(seen(&e)), true, notes, None));
+            }
+            // It was only measured for its max. Under the lock, `reap_one`
+            // has an earlier walk to go by.
+            Err(e) if !due_before_scan && check_branch => {
                 notes.push(format!("could not measure it: {e:#}"));
                 return Ok(Due::no(left(leased_at), true, notes, None));
             }
@@ -2673,6 +2827,7 @@ impl Store {
             return Ok(Due::Yes(Found {
                 bytes: scan.bytes,
                 own: scan.own,
+                newest: scan.newest,
                 reason,
                 folder: self.folder(lease)?,
             }));
@@ -2682,6 +2837,7 @@ impl Store {
             Ok(Due::Yes(Found {
                 bytes: scan.bytes,
                 own: scan.own,
+                newest: scan.newest,
                 reason: Reason::Oversize(max),
                 folder: self.folder(lease)?,
             }))
@@ -2718,6 +2874,7 @@ impl Store {
         Ok(Due::Yes(Found {
             bytes: scan.bytes,
             own: scan.own,
+            newest: scan.newest,
             reason,
             folder: self.folder(lease)?,
         }))
@@ -2731,19 +2888,15 @@ impl Store {
         dry_run: bool,
         force: Option<Reason>,
     ) -> Result<Option<Outcome>> {
-        // With cleanup's own limits, a big folder can take minutes to walk,
-        // and `lease` waits for the lock. So it is walked once more without
-        // the lock, right before it, which leaves its entries in memory for
-        // the walk under the lock with the usual limit. Only that walk sees
-        // use since then, so a folder too big for it stays. With only the
-        // usual limit left, the walk without the lock would add nothing.
-        let walk = self.cleanup_walk(checked).filter(|walk| *walk > SCAN_LIMIT);
-        if let Some(walk) = walk {
-            // The process check and git wait for the walk under the lock.
-            let Due::Yes(_) = self.due(checked, false, force.clone(), Some(walk))? else {
-                return Ok(None);
-            };
-        }
+        // `lease` waits for the lock, and a big folder can take minutes to
+        // walk. So everything slow runs before the lock: the walk, the git
+        // check after a merge, and the process check.
+        let walk = self.cleanup_walk(checked);
+        let first = match self.due(checked, true, force.clone(), walk)? {
+            Due::Yes(found) => found,
+            Due::No(_) => return Ok(None),
+            Due::Blocked(reason) => return Ok(Some(busy(checked, reason))),
+        };
         #[cfg(test)]
         {
             let hook = self.before_lock.lock().unwrap().take();
@@ -2751,7 +2904,14 @@ impl Store {
                 hook();
             }
         }
-        let lock = self.lock()?;
+        if let Some(reason) = self.in_use(checked)? {
+            return Ok(Some(busy(checked, reason)));
+        }
+        // A dry run changes nothing, so nobody has to wait for it.
+        let lock = match dry_run {
+            true => None,
+            false => Some(self.lock()?),
+        };
         let latest = match self.reload(checked) {
             Err(e) if is_missing(&e) => return Ok(None),
             result => result?,
@@ -2771,19 +2931,42 @@ impl Store {
             return Ok(None);
         }
         let lease = checked.clone();
-        let locked = self.limits.and_then(|limits| limits.locked);
-        // `lease` waits for this walk, so it is never throttled.
-        let confirmed = match scan::urgent(|| self.confirm(&lease, force, locked)) {
-            Err(e) if walk.is_some() && scan::is_too_slow(&e) => {
-                return Err(e.context(LOCKED_SLOW));
+        let found = match dry_run {
+            true => first,
+            false => {
+                // The process check takes a second, so look for new activity
+                // again. `lease` waits for this walk, so it is never
+                // throttled, and it is short: a folder that is too big for it
+                // goes by the walk that just ended. Every `lease` call
+                // changes the record, so one cannot be missed.
+                let limit = self.limits.and_then(|limits| limits.locked);
+                let limit = Some(limit.unwrap_or(LOCKED_LIMIT));
+                let folder = first.folder;
+                let found = match scan::urgent(|| self.due(&lease, false, force, limit)) {
+                    Ok(Due::Yes(found)) => found,
+                    Ok(Due::No(_)) => return Ok(None),
+                    Ok(Due::Blocked(reason)) => return Ok(Some(busy(&lease, reason))),
+                    Err(e) => match scan::seen_before_stop(&e) {
+                        // Something wrote there since the first walk.
+                        Some(seen) if seen > first.newest => return Ok(None),
+                        Some(_) => first,
+                        None => return Err(e),
+                    },
+                };
+                if found.folder != folder {
+                    return Ok(None);
+                }
+                found
             }
-            confirmed => confirmed?,
         };
-        let found = match confirmed {
-            Confirmed::Due(found) => found,
-            Confirmed::Busy(reason) => return Ok(Some(busy(&lease, reason))),
-            Confirmed::Stays => return Ok(None),
-        };
+        let target = (lease.id.clone(), lease.left, found.folder);
+        if self
+            .only
+            .as_ref()
+            .is_some_and(|only| !only.contains(&target))
+        {
+            return Ok(None);
+        }
         let path = self.path(&lease)?;
         let deleted = |lease| Deleted {
             path: path.clone(),
@@ -2825,35 +3008,6 @@ impl Store {
                 },
             },
         }))
-    }
-
-    /// Checks that a lease found due is still due and not in use, walking
-    /// its folder with `walk` as `scan_limited` takes it.
-    fn confirm(
-        &self,
-        lease: &Lease,
-        force: Option<Reason>,
-        walk: Option<Duration>,
-    ) -> Result<Confirmed> {
-        // Git is slow, so it runs only in the last check.
-        let Due::Yes(first) = self.due(lease, false, force.clone(), walk)? else {
-            return Ok(Confirmed::Stays);
-        };
-        if let Some(reason) = self.in_use(lease)? {
-            return Ok(Confirmed::Busy(reason));
-        }
-        // The process check takes a second, so look for new activity again.
-        let found = match self.due(lease, true, force, walk)? {
-            Due::Yes(found) => found,
-            Due::No(_) => return Ok(Confirmed::Stays),
-            Due::Blocked(reason) => return Ok(Confirmed::Busy(reason)),
-        };
-        let target = (lease.id.clone(), lease.left, found.folder);
-        let allowed = self.only.as_ref().is_none_or(|only| only.contains(&target));
-        if found.folder != first.folder || !allowed {
-            return Ok(Confirmed::Stays);
-        }
-        Ok(Confirmed::Due(found))
     }
 
     /// Why a lease's folder is in use, if it is.
@@ -3083,15 +3237,6 @@ impl Due {
     }
 }
 
-/// What `confirm` found.
-enum Confirmed {
-    Due(Found),
-    /// The folder stays for this reason, such as a process that uses it.
-    Busy(String),
-    /// The folder stays, and nothing is reported.
-    Stays,
-}
-
 fn busy(lease: &Lease, reason: String) -> Outcome {
     Outcome::Busy {
         what: lease.id.clone(),
@@ -3102,6 +3247,8 @@ fn busy(lease: &Lease, reason: String) -> Outcome {
 struct Found {
     bytes: u64,
     own: u64,
+    /// The latest time that the walk saw.
+    newest: u64,
     reason: Reason,
     folder: Folder,
 }
@@ -7115,29 +7262,157 @@ mod tests {
         assert!(leases.iter().all(|(_, path)| path.exists()));
     }
 
-    /// With cleanup's own limits, a folder is walked without the lock first,
-    /// but only the walk under it can see use since then. A folder too big
-    /// for that walk stays.
+    /// A folder too big for the short walk under the lock goes by the walk
+    /// before it, whether it ends for its age or its size.
     #[test]
-    fn a_folder_too_big_to_walk_under_the_lock_stays() {
+    fn a_folder_too_big_to_walk_under_the_lock_goes_by_the_first_walk() {
         let f = fixture();
         space(&f, "a", None);
         let quick = Limits::fixed(Duration::from_secs(600), USED_LIMIT, Duration::ZERO);
         let (idle, idle_path) = filled(&f, "idle", 10);
+        let (big, big_path) = filled(&f, "big", 2_000_000);
         // Past the default lifespan of 7 days.
         f.age(&idle, 200);
+        let mut record = f.store.load(&big.id).unwrap();
+        record.idle = 400 * 3600;
+        record.max = Some(1_000_000);
+        f.store.save(&record).unwrap();
         let outcomes = reap_on(&f.limited(quick), &mut GitHub::with(None));
+        assert_eq!(outcomes.len(), 2, "{outcomes:?}");
         assert!(
-            matches!(&outcomes[..], [Outcome::Kept { what, reason }]
-                if *what == idle.id && reason.starts_with(LOCKED_SLOW)
-                    && reason.contains("too long")),
+            outcomes.iter().all(|o| matches!(o, Outcome::Deleted(_))),
             "{outcomes:?}"
         );
-        assert!(idle_path.exists());
+        assert!(!idle_path.exists() && !big_path.exists());
+    }
+
+    /// The walk of a lease that `reap` saved.
+    fn saved_walk(f: &Fixture, lease: &Lease) -> Saved {
+        scans::load(f.store.root())[&lease.id]
+    }
+
+    fn save_walk(f: &Fixture, lease: &Lease, walk: Saved) {
+        fs::remove_file(f.store.root().join("scans.json")).unwrap();
+        let walks = BTreeMap::from([(lease.id.clone(), walk)]);
+        let live = HashSet::from([lease.id.as_str()]);
+        scans::save(f.store.root(), walks, &live, f.store.now()).unwrap();
+    }
+
+    fn walks_of_a_reap(f: &Fixture) -> usize {
+        *f.store.walks.lock().unwrap() = Some(Vec::new());
+        f.reap();
+        f.store.walks.lock().unwrap().take().unwrap().len()
+    }
+
+    /// The last use only moves forward, so a folder that was not due by its
+    /// saved walk is not walked again until its size is too old.
+    #[test]
+    fn a_saved_walk_keeps_a_folder_without_another() {
+        let f = fixture();
+        let (lease, path) = filled(&f, "one", 10);
+        skip(&f, OVERSIZE_QUIET + 100);
+        assert_eq!(walks_of_a_reap(&f), 1);
+        assert_eq!(walks_of_a_reap(&f), 0);
+        // The disk was connected again and has another number.
+        let walk = saved_walk(&f, &lease);
+        let (dev, ino, sec, nsec) = walk.folder.unwrap();
+        let moved = |folder| Saved {
+            folder: Some(folder),
+            ..walk
+        };
+        save_walk(&f, &lease, moved((dev + 1, ino, sec, nsec)));
+        assert_eq!(walks_of_a_reap(&f), 0);
+        // A walk of another folder, or from a clock that was ahead.
+        save_walk(&f, &lease, moved((dev, ino + 1, sec, nsec)));
+        assert_eq!(walks_of_a_reap(&f), 1);
+        let ahead = Saved {
+            at: f.store.now() + 9_000,
+            ..walk
+        };
+        save_walk(&f, &lease, ahead);
+        assert_eq!(walks_of_a_reap(&f), 1);
+        save_walk(&f, &lease, walk);
+        skip(&f, SIZE_AGE);
+        assert_eq!(walks_of_a_reap(&f), 1);
+        assert!(path.exists());
+    }
+
+    /// A saved walk that says a folder is idle and too big does not delete
+    /// it: cleanup walks it and sees the newer use.
+    #[test]
+    fn a_saved_walk_never_deletes_a_folder() {
+        let f = fixture();
+        let (lease, path) = filled(&f, "one", 10);
+        skip(&f, OVERSIZE_QUIET + 100);
+        f.reap();
+        let walk = saved_walk(&f, &lease);
+        f.age(&lease, 200);
+        let used = UNIX_EPOCH + Duration::from_secs(f.store.now() - 60);
+        let file = File::create(path.join("new")).unwrap();
+        file.set_times(FileTimes::new().set_modified(used)).unwrap();
+        let wrong = Saved {
+            bytes: u64::MAX,
+            newest: 1,
+            at: f.store.now(),
+            ..walk
+        };
+        save_walk(&f, &lease, wrong);
+        let outcomes = f.reap();
+        assert!(
+            !outcomes.iter().any(|o| matches!(o, Outcome::Deleted(_))),
+            "{outcomes:?}"
+        );
+        assert!(path.join("new").exists());
+    }
+
+    /// Nobody waits for a dry run, and it saves nothing.
+    #[test]
+    fn a_dry_run_does_not_take_the_lock_or_save_walks() {
+        let f = fixture();
+        let (lease, path) = filled(&f, "one", 10);
+        f.age(&lease, 200);
+        *f.store.walks.lock().unwrap() = Some(Vec::new());
+        let mut outcomes = Vec::new();
+        f.store
+            .reap(true, &mut GitHub::with(None), |o| outcomes.push(o))
+            .unwrap();
+        let walks = f.store.walks.lock().unwrap().take().unwrap();
+        assert!(
+            !walks.is_empty() && walks.iter().all(|(_, held)| !held),
+            "{walks:?}"
+        );
+        assert!(
+            matches!(&outcomes[..], [Outcome::WouldDelete(_)]),
+            "{outcomes:?}"
+        );
+        assert!(path.exists());
+        assert!(scans::load(f.store.root()).is_empty());
+    }
+
+    /// A `lease` call goes by an older total when a place takes too long to
+    /// measure, and the next calls do not try again at once.
+    #[test]
+    fn a_lease_uses_an_old_total_when_measuring_is_slow() {
+        let f = fixture();
+        let a = space(&f, "a", None);
+        filled(&f, "one", 2_000_000);
+        let now = f.store.now();
+        let measuring = usage::mark(f.store.root());
+        usage::record(f.store.root(), measuring, &[(a.id.clone(), 7)], &[], now);
+        let later = now + OLD_TOTAL / 2;
+        let total = f.store.total_for_lease(Some(&a), later).unwrap();
+        assert!(total >= 2_000_000);
+        f.store.slow.lock().unwrap().insert(a.id.clone(), 0);
+        assert_eq!(f.store.total_for_lease(Some(&a), later), Some(7));
+        f.store.slow.lock().unwrap().clear();
+        assert_eq!(f.store.total_for_lease(Some(&a), later + 1), Some(7));
+        let much_later = now + OLD_TOTAL;
+        let total = f.store.total_for_lease(Some(&a), much_later).unwrap();
+        assert!(total >= 2_000_000);
     }
 
     /// The long walk runs without the lock that `lease` waits for, and the
-    /// walk under it has the usual limit, as in scheduled cleanup.
+    /// walk under it is short, as in scheduled cleanup.
     #[test]
     fn the_long_walk_runs_without_the_lock() {
         let f = fixture();
@@ -7159,7 +7434,7 @@ mod tests {
         assert!(
             walks
                 .iter()
-                .all(|(limit, held)| !held || *limit == Some(SCAN_LIMIT)),
+                .all(|(limit, held)| !held || *limit == Some(LOCKED_LIMIT)),
             "{walks:?}"
         );
     }

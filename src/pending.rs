@@ -129,7 +129,8 @@ impl Pending {
 
     /// Whether a scheduled run with `program` leaves the space alone at `now`.
     pub fn holds(&self, program: Option<&Program>, now: u64) -> bool {
-        self.is_for(program) && now < self.until()
+        // A marker from a clock that was ahead must not hold for longer.
+        self.is_for(program) && now < self.until() && self.at <= now.saturating_add(MOST_WAIT)
     }
 
     /// Whether the marker is about `program`, or about every program. A
@@ -650,6 +651,9 @@ mod tests {
         assert!(second.holds(Some(&program(1)), 300));
         assert!(!second.holds(Some(&program(9)), 300));
         assert!(!second.holds(None, 300));
+        // The clock was days ahead when it was written.
+        let ahead = record_timeout(root, "b", program(1), 10 * MOST_WAIT).unwrap();
+        assert!(!ahead.holds(Some(&program(1)), 300));
         assert!(!second.holds(Some(&program(1)), second.until()));
         let upgraded = record_timeout(root, "a", program(9), 300).unwrap();
         assert_eq!((upgraded.times, upgraded.wait()), (1, FIRST_WAIT));
@@ -745,7 +749,7 @@ mod tests {
         let id = "pending-test-3";
         watch_as(root, &[space(root, id)], Some(program(1)), 1000);
         let error = guard(id, || -> Result<()> {
-            Err(anyhow::Error::new(scan::TooSlow).context(run::STALLED))
+            Err(anyhow::Error::new(scan::TooSlow::default()).context(run::STALLED))
         })
         .unwrap_err();
         assert!(!is_waiting(&error));
