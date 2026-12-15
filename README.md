@@ -33,6 +33,8 @@ To build it yourself, use Rust 1.89 or later and `cargo install --git https://gi
 
 After an upgrade, run `sublet setup --update`. It updates the rules and skills that are installed, adds none, and keeps a skill that you changed. `sublet top` and `sublet service status` say when one is out of date.
 
+An upgrade that replaces the program can stop launchd from starting scheduled cleanup, with "spawn failed" in `launchctl print`. `sublet service status` says so. Run `sublet service install` again to load it anew.
+
 ## Commands
 
 | Command | What it does |
@@ -129,13 +131,14 @@ sublet space set ssd --limit 500gb --min-free 50gb
 - When a lease lands on the internal disk while spaces exist, `lease` says why on stderr. `reap.log` gets a line at most once an hour per lease, and notifications send it at most once every 6 hours.
 - A space check that stalls is tried once more after 2 seconds.
 - Cleanup skips folders on a disconnected disk. Releasing one deletes it when the disk is back.
+- Scheduled cleanup gives a busy disk more time than `lease`, `list` and the dashboard do. For its first hour, it may spend 10 minutes measuring one folder on a space and 30 minutes measuring all folders of a space, instead of 1 minute each. When 30 minutes are not enough for a space, it uses 1 minute there for the next hour. It measures before taking the lock that `lease` waits for. Under the lock, it checks again that the folder was not leased and is not in use, and measures it again for up to 1 minute, to see use since the first measurement. A folder that it cannot measure again in that time stays, and `reap.log` says so. After 90 minutes, it stops measuring folders on spaces and leaves the rest to the next run. Until a run ends, `sublet terminate` says that another reap is running, and a scheduled run that starts meanwhile skips its turn and notes that in `reap.log`.
 - The limit is checked when a new folder is leased. A folder that grows later can pass it. Sublet first compares the disk's whole used space with the limit, then a total measured in the last 2 hours, and measures only after that. A folder it cannot measure does not make the space count as full.
-- When a space is over its limit or below its floor, cleanup deletes its folders that are not in use and were last used over an hour ago. Left folders go first, then the least recently used. `reap.log` says "to bring NAME under its limit" or "to free space on NAME" for each, and `sublet service status` says when that was not enough. A space that does not answer is skipped.
+- When a space is over its limit or below its floor, cleanup deletes its folders that are not in use and were last used over an hour ago. Left folders go first, then the least recently used. `reap.log` says "to bring NAME under its limit" or "to free space on NAME" for each, and `sublet service status` says when that was not enough. A space that does not answer is skipped. When its folders cannot all be measured in time, cleanup says so and still deletes the ones it measured.
 - The disk must be formatted as APFS or Mac OS Extended. Network folders and exFAT are refused. Sublet recognizes the disk by an ID that it writes there.
 - macOS decides which apps may read an external disk. It asks about the app that runs sublet, such as your terminal or an agent's app, not about sublet itself. Errors name that app and the setting to turn on, as described [below](#let-the-agents-app-read-external-spaces).
 - When a space is blocked, `sublet lease` uses the next one and tells the agent to pass the fix on to you. Sublet also records it, so `sublet top`, `sublet space list` and `sublet service status` show it until a lease from that app gets through. With notifications on, you get a message about it once a day.
 - When `sublet space add` or `sublet space list` runs in a terminal and the disk is blocked, sublet offers to have macOS ask again, and opens the setting if that doesn't work.
-- Scheduled cleanup runs on its own, so macOS asks about sublet there, and asks again after an upgrade moves the program. `sublet service status` shows spaces that it skipped, and `reap.log` notes when a space is first skipped.
+- Scheduled cleanup runs on its own, so macOS asks about sublet there, and asks again after an upgrade moves the program. `sublet service status` shows spaces that it skipped, and `reap.log` notes when a space is first skipped. A space that stopped answering, rather than one that was disconnected, counts as a problem of the run.
 - Many external disks ignore ownership, so other users of the Mac can read folders there.
 - In `sublet top`, `f` switches the free space at the top between the total of every connected disk, each space side by side, and one space at a time. With one space, only its leases are listed, and `tab` goes to the next space.
 - `sublet space remove NAME` needs an empty space. `--forget` stops using a lost disk and leaves its folders there.
