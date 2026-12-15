@@ -10,7 +10,10 @@ use crate::{
     scan, scans,
     space::{self, LOCAL},
     stop,
-    store::{Folder, Lease, OVERSIZE_QUIET, Outcome, Shown, Store, Target, is_same_folder},
+    store::{
+        Folder, Lease, OVERSIZE_QUIET, Outcome, REAP_BUSY, SCAN_LIMIT, Shown, Store, Target,
+        is_same_folder,
+    },
     text,
 };
 use anyhow::{Result, ensure};
@@ -177,12 +180,22 @@ impl Item {
             .is_some_and(|(bytes, max)| bytes > max)
     }
 
-    fn left(&self, now: u64) -> Option<u64> {
+    /// When cleanup may delete it, for its age or its size.
+    fn due_at(&self, now: u64) -> Option<u64> {
         let used = self.last_used(now)?;
-        let left = self.shown.due_at(used).saturating_sub(now);
+        let due = self.shown.due_at(used);
         Some(match self.is_over() {
-            true => left.min(OVERSIZE_QUIET.saturating_sub(now.saturating_sub(used))),
-            false => left,
+            true => due.min(used.saturating_add(OVERSIZE_QUIET)),
+            false => due,
+        })
+    }
+
+    /// The time left, or how long cleanup is late, after a minus.
+    fn expires(&self, now: u64) -> Option<String> {
+        let due = self.due_at(now)?;
+        Some(match now.saturating_sub(due) {
+            late if late >= 60 => format!("-{}", duration::format(late)),
+            _ => duration::format(due.saturating_sub(now)),
         })
     }
 
@@ -461,6 +474,10 @@ fn terminate(
     Ok(tally)
 }
 
+/// Why nothing can be deleted while `sublet reap` runs.
+const CLEANING: &str =
+    "Cleanup is running now. Try again when it is done; `sublet service status` shows it.";
+
 struct App {
     theme: Theme,
     items: Vec<Item>,
@@ -480,6 +497,8 @@ struct App {
     list_error: Option<String>,
     process_error: Option<String>,
     blocked: Vec<String>,
+    /// Ends the count that `Dialog::Terminate` waits for.
+    counting: Option<Arc<AtomicBool>>,
     /// Saved walks by lease ID, for leases listed after they arrive.
     saved: HashMap<String, (Folder, Measure)>,
     now: u64,
@@ -507,6 +526,7 @@ impl App {
             list_error: None,
             process_error: None,
             blocked: Vec::new(),
+            counting: None,
             saved: HashMap::new(),
             now: scan::now(),
             small: false,
@@ -530,10 +550,10 @@ impl App {
                         // A new folder has not been measured.
                         let old = old
                             .remove(&shown.lease.id)
-                            .filter(|item| item.shown.folder == shown.folder);
+                            .filter(|item| is_same(item.shown.folder, shown.folder));
                         let saved = || {
                             let (folder, measure) = self.saved.get(&shown.lease.id)?;
-                            (*folder == shown.folder).then(|| measure.clone())
+                            is_same(*folder, shown.folder).then(|| measure.clone())
                         };
                         let (last, problem, pending) = match old {
                             Some(item) => (item.last, item.problem, item.pending),
@@ -556,7 +576,7 @@ impl App {
             }
             Update::Measured(id, folder, measure) => {
                 let row = self.row();
-                let same = |i: &&mut Item| i.lease().id == id && i.shown.folder == folder;
+                let same = |i: &&mut Item| i.lease().id == id && is_same(i.shown.folder, folder);
                 // A folder that was replaced meanwhile is measured next time.
                 if let Some(item) = self.items.iter_mut().find(same) {
                     item.pending = false;
@@ -575,7 +595,7 @@ impl App {
                 let row = self.row();
                 for (id, folder, measure) in saved {
                     let fresh = |i: &&mut Item| {
-                        i.lease().id == id && i.shown.folder == folder && i.last.is_none()
+                        i.lease().id == id && is_same(i.shown.folder, folder) && i.last.is_none()
                     };
                     if let Some(item) = self.items.iter_mut().find(fresh) {
                         item.last = Some(measure.clone());
@@ -601,6 +621,8 @@ impl App {
                     Some(Dialog::Terminate { idle: shown, tally: None }) if *shown == idle
                 );
                 let message = match result {
+                    // The count was canceled.
+                    _ if !waiting => "Terminate was canceled".into(),
                     Err(e) => e,
                     Ok(tally) if tally.folders == 0 => {
                         let cutoff = duration::format(idle);
@@ -610,8 +632,6 @@ impl App {
                         }
                         text
                     }
-                    // The count was canceled.
-                    Ok(_) if !waiting => "Terminate was canceled".into(),
                     Ok(tally) => {
                         self.dialog = Some(Dialog::Terminate {
                             idle,
@@ -762,7 +782,7 @@ impl App {
         match self.sort {
             Sort::Due => self
                 .items
-                .sort_by_cached_key(|i| (i.left(now).unwrap_or(u64::MAX), place(i))),
+                .sort_by_cached_key(|i| (i.due_at(now).unwrap_or(u64::MAX), place(i))),
             Sort::Size => self
                 .items
                 .sort_by_cached_key(|i| (std::cmp::Reverse(i.bytes()), place(i))),
@@ -950,7 +970,12 @@ impl App {
                 self.dialog = Some(Dialog::Cutoff { input, error });
             }
             Some(Dialog::Terminate { idle, tally }) => match (key.code, tally) {
-                (KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc, _) => {}
+                (KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc, _) => {
+                    // A count that still runs reads disks for nothing.
+                    if let Some(stop) = self.counting.take() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
                 // Only once the count is shown.
                 (KeyCode::Char('y' | 'Y'), Some(tally)) => return Action::Terminate(idle, tally),
                 (_, tally) => self.dialog = Some(Dialog::Terminate { idle, tally }),
@@ -1183,6 +1208,9 @@ impl App {
     /// The leases, what they use and the free space, in `room` cells. The
     /// count goes first when there is not room, then spaces in `View::Each`.
     fn summary(&self, room: usize) -> String {
+        if !self.loaded {
+            return String::new();
+        }
         let listed: Vec<_> = self.listed().into_iter().map(|i| &self.items[i]).collect();
         let total: u64 = listed.iter().filter_map(|item| item.bytes()).sum();
         let pending = listed.iter().any(|item| item.last.is_none());
@@ -1285,15 +1313,19 @@ impl App {
 
     fn render_table(&self, frame: &mut Frame, area: Rect) {
         let agents = area.width >= AGENT_WIDTH;
+        // The borders, the mark of the selected row, and the other columns
+        // with a gap before each.
+        let others = 2 + 2 + 9 + 3 * 8 + 4 + if agents { 12 } else { 0 };
+        let room = usize::from(area.width.saturating_sub(others)).max(14);
         let row = |item: &Item| -> Row<'static> {
             let lease = item.lease();
             let ago = item.last_used(self.now).map_or("-".into(), |used| {
                 duration::format(self.now.saturating_sub(used))
             });
-            let left = item.left(self.now).map_or("-".into(), duration::format);
+            let left = item.expires(self.now).unwrap_or_else(|| "-".into());
             let status = item.status(self.now);
             let mut cells = vec![
-                Cell::new(self.describe(lease)),
+                Cell::new(fit(&self.describe(lease), room, self.theme.unicode)),
                 Cell::new(item.bytes().map_or("-".into(), text::bytes)),
                 Cell::new(ago),
                 Cell::new(left),
@@ -1488,6 +1520,27 @@ impl App {
     }
 }
 
+/// Shortens the project in `project / name` to fit `room` cells. The name at
+/// the end is what tells rows apart.
+fn fit(label: &str, room: usize, unicode: bool) -> String {
+    let width = |text: &str| Line::raw(text).width();
+    let dots = if unicode { "\u{2026}" } else { "..." };
+    if width(label) <= room {
+        return label.into();
+    }
+    let Some((project, name)) = label.rsplit_once(" / ") else {
+        return label.into();
+    };
+    let mut project = project.to_string();
+    while project.pop().is_some() {
+        let short = format!("{project}{dots} / {name}");
+        if width(&short) <= room {
+            return short;
+        }
+    }
+    name.into()
+}
+
 /// Names the free space a disk draws on. APFS volumes in one container share
 /// it, and their device is the container's, such as /dev/disk3 for
 /// /dev/disk3s5 or /dev/disk3s1s1.
@@ -1607,6 +1660,8 @@ const WALK_SPACING: u64 = 30;
 const WALK_MIN: Duration = Duration::from_secs(30);
 /// The most time between walks of one folder that is not in use.
 const WALK_MAX: Duration = Duration::from_secs(15 * 60);
+/// The time between walks of a folder that is too big to walk in time.
+const WALK_FAILED: Duration = Duration::from_secs(2 * 60 * 60);
 /// How long a folder never walked is walked before the others get a turn.
 const QUICK_WALK: Duration = Duration::from_secs(2);
 /// The least time between saves of the walks.
@@ -1626,6 +1681,11 @@ struct Schedule {
     listed_at: u64,
 }
 
+/// Whether what was measured is the folder shown, if it exists at all.
+fn is_same(one: Folder, other: Folder) -> bool {
+    one == other || is_same_folder(one, other)
+}
+
 #[derive(Clone)]
 struct Walk {
     folder: Folder,
@@ -1639,17 +1699,23 @@ struct Walk {
     failed: Option<bool>,
     /// The folder was in use at some point since the last walk.
     was_busy: bool,
+    /// What the last walk saw, if it ran out of time.
+    stopped: Option<scans::Saved>,
 }
 
 impl Walk {
     fn from_saved(saved: scans::Saved) -> Self {
         Self {
             folder: saved.folder,
-            found: Some(saved),
+            found: (!saved.partial).then_some(saved),
             at: saved.at,
             took: Duration::from_millis(saved.took_ms),
-            failed: None,
+            // One that had less time than the dashboard gives is tried again.
+            failed: saved
+                .partial
+                .then_some(saved.took_ms >= SCAN_LIMIT.as_millis() as u64),
             was_busy: false,
+            stopped: saved.partial.then_some(saved),
         }
     }
 
@@ -1659,13 +1725,17 @@ impl Walk {
             return true;
         }
         // It stopped being used, so its last use and size have moved on.
-        if self.was_busy && busy == Some(false) {
+        if self.failed.is_none() && self.was_busy && busy == Some(false) {
             return true;
         }
-        let wait = self
-            .took
-            .saturating_mul(WALK_SPACING as u32)
-            .clamp(WALK_MIN, WALK_MAX);
+        let wait = match self.failed {
+            // It would most likely run out of time again.
+            Some(true) => WALK_FAILED,
+            _ => self
+                .took
+                .saturating_mul(WALK_SPACING as u32)
+                .clamp(WALK_MIN, WALK_MAX),
+        };
         now.saturating_sub(self.at) >= wait.as_secs()
     }
 }
@@ -1686,7 +1756,6 @@ impl Schedule {
         let mut schedule = Self::new();
         schedule.walks = scans::load(store.root())
             .into_iter()
-            .filter(|(_, saved)| !saved.partial)
             .map(|(id, saved)| (id, Walk::from_saved(saved)))
             .collect();
         schedule.loaded = true;
@@ -1704,8 +1773,10 @@ impl Schedule {
         let saved = walks
             .iter()
             .filter_map(|(id, walk)| {
-                let found = walk.found.filter(|found| found.folder == walk.folder)?;
-                Some((id.clone(), found))
+                let found = walk
+                    .found
+                    .filter(|found| is_same(found.folder, walk.folder));
+                Some((id.clone(), found.or(walk.stopped)?))
             })
             .collect();
         // Only a head start is lost if this fails.
@@ -1750,7 +1821,10 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
         for lease in leases.iter().filter(|l| l.space.is_some() == on_space) {
             checked.entry(lease.space.clone()).or_insert_with(|| {
                 store.verify(lease).map_err(|e| format!("{e:#}"))?;
-                let busy = store.leases_of(lease).and_then(|dir| procs::in_use(&dir));
+                // One slow answer must not hide the state of every folder.
+                let busy = store
+                    .leases_of(lease)
+                    .and_then(|dir| procs::in_use(&dir).or_else(|_| procs::in_use(&dir)));
                 if busy.is_err() {
                     store.verify(lease).map_err(|e| format!("{e:#}"))?;
                 }
@@ -1821,6 +1895,9 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                     walk.was_busy |= busy == Some(true);
                 }
                 // A failed walk keeps its error on screen until the next one.
+                if walk.failed == Some(true) {
+                    return (folder, Some(Err(scan::TooSlow::default().to_string())));
+                }
                 let found = walk.found.filter(|_| walk.failed.is_none());
                 let measure = found.map(|found| {
                     Ok(Measure {
@@ -1863,6 +1940,7 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                             took,
                             failed: Some(false),
                             was_busy: busy == Some(true),
+                            stopped: None,
                         },
                     );
                     None
@@ -1899,7 +1977,16 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                     let found = walks
                         .get(&lease.id)
                         .and_then(|walk| walk.found)
-                        .filter(|found| found.folder == folder);
+                        .filter(|found| is_same(found.folder, folder));
+                    let stopped = scan::seen_before_stop(&e).map(|newest| scans::Saved {
+                        folder,
+                        bytes: 0,
+                        newest,
+                        at: done,
+                        took_ms: took.as_millis().try_into().unwrap_or(u64::MAX),
+                        partial: true,
+                    });
+                    walked.fetch_or(stopped.is_some(), Ordering::Relaxed);
                     walks.insert(
                         lease.id.clone(),
                         Walk {
@@ -1907,8 +1994,9 @@ fn measure(store: &Store, updates: &Sender<Update>, schedule: &mut Schedule) -> 
                             found,
                             at: done,
                             took,
-                            failed: Some(scan::is_too_slow(&e)),
+                            failed: Some(stopped.is_some()),
                             was_busy: busy == Some(true),
+                            stopped,
                         },
                     );
                     Some(Err(format!("{e:#}")))
@@ -2094,9 +2182,28 @@ fn drive(
                     Err(e) => format!("{e:#}"),
                 })
             }),
-            Action::Preview(idle) => Box::new(move |store| {
-                let tally = terminate(store, idle, None, &mut GitHub::new());
-                Update::Preview(idle, tally.map_err(|e| format!("{e:#}")))
+            Action::Preview(idle) => Box::new({
+                let stop = Arc::new(AtomicBool::new(false));
+                app.counting = Some(stop.clone());
+                move |store| {
+                    // Nothing could be deleted after the count either.
+                    let tally = match store.is_reaping() {
+                        true => Err(CLEANING.into()),
+                        false => terminate(
+                            &store.capped(idle).stopped_by(stop.clone()),
+                            idle,
+                            None,
+                            &mut GitHub::new(),
+                        )
+                        .map_err(|e| format!("{e:#}")),
+                    };
+                    // Another count may have started since this one was
+                    // canceled, and its dialog must not get this answer.
+                    match stop.load(Ordering::Relaxed) {
+                        true => Update::Message("Terminate was canceled".into()),
+                        false => Update::Preview(idle, tally),
+                    }
+                }
             }),
             Action::EndRun(ticket, ending) => {
                 Box::new(move |store| Update::Message(end_run(store.root(), ticket, ending)))
@@ -2106,6 +2213,7 @@ fn drive(
                 let only = Some(preview.targets);
                 Update::Message(match terminate(store, idle, only, &mut GitHub::new()) {
                     Ok(tally) => tally.done(planned),
+                    Err(e) if e.to_string() == REAP_BUSY => CLEANING.into(),
                     Err(e) => format!("{e:#}"),
                 })
             }),
@@ -2212,7 +2320,7 @@ mod tests {
             app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
             let item = &app.items[app.index().unwrap()];
             assert_eq!(item.status(app.now), status);
-            assert!(item.left(app.now).unwrap() <= OVERSIZE_QUIET);
+            assert_eq!(item.due_at(app.now), Some(newest + OVERSIZE_QUIET));
             assert!(
                 app.note().starts_with("over max 1.0 KB  "),
                 "{}",
@@ -2238,7 +2346,7 @@ mod tests {
             app.update(Update::Measured("c".into(), FOLDER, Ok(measure)));
             let item = &app.items[app.index().unwrap()];
             assert_eq!(item.status(app.now), status);
-            assert!(item.left(app.now).unwrap() <= 3000);
+            assert_eq!(item.due_at(app.now), Some(newest + 3600));
         }
     }
 
@@ -2444,6 +2552,69 @@ mod tests {
     }
 
     #[test]
+    fn the_lease_name_stays_when_a_row_is_too_narrow() {
+        let label = "t3-c9dd0ce7-8f141fd44b088a73 / cargo-a";
+        assert_eq!(fit(label, 80, true), label);
+        assert_eq!(fit(label, 16, true), "t3-c9\u{2026} / cargo-a");
+        assert_eq!(fit(label, 16, false), "t3-... / cargo-a");
+        assert_eq!(fit(label, 8, true), "cargo-a");
+        let mut app = app(true, true);
+        app.update(Update::Leases(
+            vec![shown("a", &format!("/x/{}", "p".repeat(60)))],
+            0,
+        ));
+        for width in [60, 80, 140] {
+            let text = draw(&mut app, width, 15).0;
+            assert!(text.contains(" / build "), "{width}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_late_folder_shows_how_late() {
+        let mut app = app(true, true);
+        app.now = 800_000 + 172_800 + 3 * 3600;
+        assert!(draw(&mut app, 100, 20).0.contains(" -3h "));
+    }
+
+    #[test]
+    fn esc_stops_the_count() {
+        let mut app = app(true, true);
+        let stop = Arc::new(AtomicBool::new(false));
+        app.counting = Some(stop.clone());
+        app.dialog = Some(Dialog::Terminate {
+            idle: THREE_DAYS,
+            tally: None,
+        });
+        press(&mut app, KeyCode::Esc);
+        assert!(stop.load(Ordering::Relaxed));
+        app.update(Update::Preview(THREE_DAYS, Err("canceled".into())));
+        assert!(draw(&mut app, 100, 20).0.contains("Terminate was canceled"));
+    }
+
+    /// A folder that is too big to walk is not walked again on every open.
+    #[test]
+    fn a_walk_that_ran_out_of_time_waits_for_hours() {
+        let saved = scans::Saved {
+            folder: FOLDER,
+            bytes: 0,
+            newest: 1,
+            at: 1_000,
+            took_ms: 60_000,
+            partial: true,
+        };
+        let walk = Walk::from_saved(saved);
+        assert!(walk.found.is_none());
+        assert!(!walk.is_due(FOLDER, Some(false), 1_000 + 7_199));
+        assert!(walk.is_due(FOLDER, Some(false), 1_000 + 7_200));
+        // Cleanup's walk under its lock has only 5 seconds.
+        let short = scans::Saved {
+            took_ms: 5_000,
+            ..saved
+        };
+        assert!(Walk::from_saved(short).is_due(FOLDER, Some(false), 1_001));
+    }
+
+    #[test]
     fn terminate_does_not_ask_when_nothing_would_go() {
         let mut app = app(true, true);
         app.dialog = Some(Dialog::Terminate {
@@ -2457,6 +2628,10 @@ mod tests {
                 .0
                 .contains("Nothing unused for 3d to delete. 2 in use and 1 other stay.")
         );
+        app.dialog = Some(Dialog::Terminate {
+            idle: THREE_DAYS,
+            tally: None,
+        });
         app.update(Update::Preview(
             THREE_DAYS,
             Err("another reap is running".into()),
@@ -3300,6 +3475,7 @@ mod tests {
             budget: crate::host::Settings::default().budget(machine),
             avail: 12 * GB,
             pressure,
+            spare: 16,
         }
     }
 

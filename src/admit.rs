@@ -28,14 +28,18 @@ pub struct Host {
     /// Free memory now, from `host::available`.
     pub avail: u64,
     pub pressure: Pressure,
+    /// Cores that nothing on the Mac uses now.
+    pub spare: u32,
 }
 
 impl Host {
     /// Reads the settings and the Mac. Called under `runs.lock`, so that the
     /// numbers are as fresh as the records.
     pub fn read(root: &Path) -> Result<Self> {
-        let budget = host::load(root)?.budget(host::machine()?);
+        let machine = host::machine()?;
+        let budget = host::load(root)?.budget(machine);
         Ok(Self {
+            spare: host::spare_cores(machine),
             budget,
             avail: host::available()?,
             pressure: host::pressure()?,
@@ -185,6 +189,8 @@ pub fn place(me: &Run, runs: &[Run]) -> usize {
 /// What one running run holds.
 struct Held {
     cpu: u32,
+    /// The part of `cpu` that it does not use, because it is idle.
+    unused: u32,
     estimate: u64,
     live: u64,
 }
@@ -217,11 +223,13 @@ pub fn decide(me: &Run, runs: &[Run], bad: usize, host: &Host, now: u64) -> Deci
         .filter(|run| run.ticket != me.ticket && run.state == State::Running)
         .map(|run| Held {
             cpu: run.granted.unwrap_or(run.cpu),
+            unused: run.granted.unwrap_or(run.cpu) - run.cores(now),
             estimate: run.memory,
             live: run.live.unwrap_or(0),
         });
     let unreadable = (0..bad).map(|_| Held {
         cpu: budget.default_cpu,
+        unused: 0,
         estimate: budget.default_memory,
         live: 0,
     });
@@ -235,7 +243,12 @@ pub fn decide(me: &Run, runs: &[Run], bad: usize, host: &Host, now: u64) -> Deci
         None => cpu,
         Some(total) => {
             let used = held.iter().fold(0u32, |sum, h| sum.saturating_add(h.cpu));
-            let free = total.saturating_sub(used);
+            // A run can look idle while a container or a server works for it,
+            // so its cores are free only as far as the Mac has idle ones.
+            let unused = held
+                .iter()
+                .fold(0u32, |sum, h| sum.saturating_add(h.unused));
+            let free = total.saturating_sub(used - unused.min(host.spare).min(used));
             let needs = cpu.div_ceil(2).max(1);
             if free < needs {
                 return Decision::Wait(Wait::Cores { needs, free });
@@ -300,6 +313,16 @@ fn skip_stopped(all: &mut Vec<Run>, me: &Run) {
     });
 }
 
+/// Only the run's own `sublet` process measures it, so once that process is
+/// gone or stopped, what it wrote last may be old.
+fn forget_old_idle(all: &mut [Run]) {
+    for run in all.iter_mut().filter(|run| run.idle_since.is_some()) {
+        if !run.sublet.is_alive() || run.sublet.is_stopped() {
+            run.idle_since = None;
+        }
+    }
+}
+
 /// What one pass decided, the run's place when it decided, and the budget
 /// it decided from.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -336,6 +359,7 @@ pub fn pass(
         return Ok(None);
     }
     skip_stopped(&mut all, run);
+    forget_old_idle(&mut all);
     let bad = runs.count_held(&lock, &bad);
     let host = read()?;
     let decision = decide(run, &all, bad, &host, now);
@@ -364,7 +388,8 @@ mod tests {
     use super::*;
     use crate::{
         host::{Machine, Settings},
-        runs::{Ask, Source, hash_args, next_seq},
+        procs::Proc,
+        runs::{self, Ask, Source, hash_args, next_seq},
     };
     use std::{
         env, fs,
@@ -385,11 +410,44 @@ mod tests {
     };
     const NOW: u64 = 1_000_000;
 
+    /// An idle run leaves all but one of its cores to others, and memory that
+    /// a run uses already is not counted a second time.
+    #[test]
+    fn an_idle_run_holds_one_core() {
+        let host = host(MAC_16, 60 * GB, Pressure::Normal);
+        let me = run("b", "cargo", 2, 8, GB);
+        let mut hung = run("a", "cargo", 1, 14, 8 * GB);
+        hung.state = State::Running;
+        hung.granted = Some(14);
+        hung.started = Some(NOW - 1000);
+        let decide = |hung: &Run| decide(&me, &[hung.clone(), me.clone()], 0, &host, NOW);
+        assert!(matches!(decide(&hung), Decision::Wait(Wait::Cores { .. })));
+        hung.idle_since = Some(NOW - runs::IDLE + 1);
+        assert!(matches!(decide(&hung), Decision::Wait(Wait::Cores { .. })));
+        hung.idle_since = Some(NOW - runs::IDLE);
+        assert!(matches!(decide(&hung), Decision::Start { cpu: 8, .. }));
+        // The Mac is busy, perhaps with a container that works for it.
+        let busy = Host { spare: 3, ..host };
+        let all = [hung.clone(), me.clone()];
+        let decision = super::decide(&me, &all, 0, &busy, NOW);
+        assert!(matches!(decision, Decision::Wait(Wait::Cores { .. })));
+        // A clock that moved back.
+        hung.idle_since = Some(NOW + 1000);
+        assert!(matches!(decide(&hung), Decision::Wait(Wait::Cores { .. })));
+        // The `sublet` that measured it is gone.
+        hung.idle_since = Some(1);
+        hung.sublet = Proc { pid: 1, start: 1 };
+        let mut all = [hung];
+        forget_old_idle(&mut all);
+        assert_eq!(all[0].idle_since, None);
+    }
+
     fn host(machine: Machine, avail: u64, pressure: Pressure) -> Host {
         Host {
             budget: Settings::default().budget(machine),
             avail,
             pressure,
+            spare: machine.cores,
         }
     }
 
@@ -967,6 +1025,7 @@ mod tests {
                 budget: settings.budget(MAC_16),
                 avail: 40 * GB,
                 pressure: Pressure::Normal,
+                spare: 16,
             })
         };
         let place = loop {

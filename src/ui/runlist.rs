@@ -176,8 +176,11 @@ fn cores_text(n: u32) -> String {
 
 /// The project folder's name and the run's name, as folders show theirs.
 fn label(run: &Run) -> String {
-    let project = run.project.file_name().unwrap_or(run.project.as_os_str());
-    format!("{} / {}", project.to_string_lossy(), run.name)
+    match run.project.file_name() {
+        Some(project) => format!("{} / {}", project.to_string_lossy(), run.name),
+        // The root of the disk would read as "/ / name".
+        None => format!("(root) / {}", run.name),
+    }
 }
 
 /// Memory in use out of what a run reserved, such as `3/9 GB`, or `-/9 GB`
@@ -312,11 +315,17 @@ impl Board {
     /// busy `runs.lock` on the first reads does not show nothing in use.
     pub fn summary(&self, unicode: bool) -> Option<String> {
         self.runs.as_ref()?;
+        let now = crate::scan::now();
         let held = self.all().iter().filter(|shown| holds(shown.status));
         let (cpu, memory) = held.fold((0u32, 0u64), |(cpu, memory), shown| {
             let run = &shown.run;
+            // As admission counts them. Only a live `sublet` says it is idle.
+            let cores = match shown.status {
+                Status::Running => run.cores(now),
+                _ => run.granted.unwrap_or(run.cpu),
+            };
             (
-                cpu.saturating_add(run.granted.unwrap_or(run.cpu)),
+                cpu.saturating_add(cores),
                 memory.saturating_add(run.memory.max(run.live.unwrap_or(0))),
             )
         });
@@ -409,6 +418,9 @@ impl Board {
         };
         if let Some(live) = run.live {
             parts.push(format!("{} in use", host::memory(live)));
+        }
+        if shown.status == Status::Running && run.is_idle(now) {
+            parts.push("idle, counts as 1 core".into());
         }
         let waited = match run.started {
             Some(started) => started.saturating_sub(run.joined),

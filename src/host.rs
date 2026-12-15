@@ -394,6 +394,59 @@ pub fn set(root: &Path, change: Change) -> Result<()> {
     save(root, &settings)
 }
 
+/// The cores that nothing used in the last minute, from the number of threads
+/// that ran or were ready to. None are spare when it cannot be read.
+#[cfg(target_os = "macos")]
+pub fn spare_cores(machine: Machine) -> u32 {
+    let mut load = [0f64; 1];
+    // SAFETY: the call writes at most as many numbers as it is told.
+    let read = unsafe { libc::getloadavg(load.as_mut_ptr(), 1) };
+    match read {
+        1 => machine.cores.saturating_sub(load[0].ceil() as u32),
+        _ => 0,
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn spare_cores(_machine: Machine) -> u32 {
+    0
+}
+
+/// Warnings for settings above what the Mac has. They are still saved, as
+/// someone may want more runs at once than there are cores.
+pub fn too_big(change: &Change, machine: Machine) -> Vec<String> {
+    let mut lines = Vec::new();
+    let cores = [
+        change.cpu.and_then(|c| c.0),
+        change.max_cpu.and_then(|c| c.0),
+    ];
+    let cores = cores.into_iter().chain([change.default_cpu]).flatten();
+    if let Some(cores) = cores.max().filter(|cores| *cores > machine.cores) {
+        lines.push(format!(
+            "{cores} cores is more than the {} this Mac has, so runs can slow each other down.",
+            machine.cores
+        ));
+    }
+    let sizes = [
+        change.memory.and_then(|m| m.0),
+        change.max_memory.and_then(|m| m.0),
+        change.default_memory,
+    ];
+    if let Some(size) = sizes
+        .into_iter()
+        .flatten()
+        .max()
+        .filter(|m| *m > machine.memory)
+    {
+        lines.push(format!(
+            "{} is more than the {} of memory this Mac has.",
+            memory(size),
+            memory(machine.memory)
+        ));
+    }
+    lines
+}
+
 /// Prints what runs may use.
 pub fn show(root: &Path) -> Result<()> {
     let settings = load(root)?;

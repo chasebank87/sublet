@@ -216,13 +216,14 @@ enum Phase {
 }
 
 /// Catches the signals that stop a waiting run, and once its command runs,
-/// passes SIGTERM and SIGHUP on to it and ignores SIGINT and SIGQUIT. Those
-/// two reach the command through the caller's process group anyway.
+/// passes them on to it, unless they went to the whole process group and so
+/// reached the command already.
 ///
 /// A signal the caller ignored, such as SIGHUP under `nohup`, stays ignored,
 /// so the command still ignores it too.
 pub struct Watch {
     phase: Arc<Mutex<Phase>>,
+    canary: Arc<Mutex<Canary>>,
     caught: Vec<i32>,
     handle: signal_hook::iterator::Handle,
 }
@@ -239,8 +240,16 @@ impl Watch {
         let handle = signals.handle();
         let phase = Arc::new(Mutex::new(Phase::Waiting(None)));
         let shared = phase.clone();
+        let canary = Arc::new(Mutex::new(Canary(None)));
+        let watched = canary.clone();
         thread::spawn(move || {
             for signal in signals.forever() {
+                // Not under the lock of the phase, which `exec` waits for.
+                let running = matches!(
+                    *shared.lock().unwrap_or_else(|e| e.into_inner()),
+                    Phase::Running(_)
+                );
+                let hit = running && watched.lock().unwrap_or_else(|e| e.into_inner()).was_hit();
                 let mut phase = shared.lock().unwrap_or_else(|e| e.into_inner());
                 match *phase {
                     Phase::Waiting(ref mut withdrawn) => {
@@ -250,7 +259,12 @@ impl Watch {
                         if let Some(signal) = passed_on(signal)
                             && let Some(pid) = rustix::process::Pid::from_raw(pid)
                         {
-                            let _ = rustix::process::kill_process(pid, signal);
+                            // A command such as `timeout` moves to a group of
+                            // its own, which the signal did not reach.
+                            let group = rustix::process::getpgid(Some(pid));
+                            if !hit || group != Ok(rustix::process::getpgrp()) {
+                                let _ = rustix::process::kill_process(pid, signal);
+                            }
                         }
                     }
                     Phase::Ended => {}
@@ -259,6 +273,7 @@ impl Watch {
         });
         Ok(Self {
             phase,
+            canary,
             caught,
             handle,
         })
@@ -297,7 +312,51 @@ fn passed_on(signal: i32) -> Option<rustix::process::Signal> {
     match signal {
         SIGTERM => Some(rustix::process::Signal::TERM),
         SIGHUP => Some(rustix::process::Signal::HUP),
+        SIGINT => Some(rustix::process::Signal::INT),
+        SIGQUIT => Some(rustix::process::Signal::QUIT),
         _ => None,
+    }
+}
+
+/// A small process in sublet's process group that does nothing. A signal sent
+/// to the whole group, such as by Ctrl-C, ends it, and one sent to sublet
+/// alone does not. A command that got a signal itself must not get it twice,
+/// because many tools take a second SIGINT as an order to skip their cleanup.
+struct Canary(Option<Child>);
+
+/// How long the canary may take to end after a signal.
+const CANARY_LIMIT: Duration = Duration::from_millis(200);
+
+impl Canary {
+    /// `cat` ends when its input closes, so it never outlives sublet.
+    fn start() -> Self {
+        let started = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        Self(started.ok())
+    }
+
+    /// Whether the signal that just came went to the whole group.
+    fn was_hit(&mut self) -> bool {
+        let Some(child) = &mut self.0 else {
+            return false;
+        };
+        let hit = matches!(wait(child, Instant::now() + CANARY_LIMIT), Ok(Some(_)));
+        if hit {
+            *self = Self::start();
+        }
+        hit
+    }
+}
+
+impl Drop for Canary {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -337,6 +396,7 @@ pub fn exec(
     started: impl FnOnce(u32),
 ) -> Result<ExitStatus, Failed> {
     take_child_signal(command);
+    *watch.canary.lock().unwrap_or_else(|e| e.into_inner()) = Canary::start();
     let mut child = {
         let mut phase = watch.phase.lock().unwrap_or_else(|e| e.into_inner());
         if let Phase::Waiting(Some(signal)) = *phase {
@@ -355,6 +415,7 @@ pub fn exec(
         rustix::process::waitid(rustix::process::WaitId::Pid(pid), options)
     {}
     *watch.phase.lock().unwrap_or_else(|e| e.into_inner()) = Phase::Ended;
+    *watch.canary.lock().unwrap_or_else(|e| e.into_inner()) = Canary(None);
     child.wait().map_err(Failed::Wait)
 }
 

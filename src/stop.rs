@@ -194,6 +194,10 @@ fn recorded_command(runs: &Runs, ticket: &str) -> Result<Option<Proc>> {
         .and_then(|run| run.command))
 }
 
+/// How long a process may take to end after SIGKILL. One that is stuck in the
+/// kernel takes longer, and the next cleanup takes its run back.
+const KILLED: Duration = Duration::from_secs(2);
+
 /// Sends SIGTERM to the processes and every process under them, then SIGKILL
 /// to those still running after `grace`. Returns how many got SIGKILL.
 fn stop(roots: &[Proc], grace: Duration) -> usize {
@@ -220,6 +224,12 @@ fn stop(roots: &[Proc], grace: Duration) -> usize {
             let alive: Vec<Proc> = found.iter().copied().filter(Proc::is_alive).collect();
             for proc in &alive {
                 send(*proc, Signal::KILL);
+            }
+            // SIGKILL takes a moment, and a run whose processes still live is
+            // not taken back.
+            let gone = Instant::now() + KILLED;
+            while alive.iter().any(Proc::is_alive) && Instant::now() < gone {
+                thread::sleep(Duration::from_millis(5));
             }
             return alive.len();
         }
