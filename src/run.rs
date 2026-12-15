@@ -216,8 +216,9 @@ enum Phase {
 }
 
 /// Catches the signals that stop a waiting run, and once its command runs,
-/// passes SIGTERM and SIGHUP on to it and ignores SIGINT and SIGQUIT. Those
-/// two reach the command through the caller's process group anyway.
+/// passes them on to it. SIGINT and SIGQUIT from a terminal reach the command
+/// through its process group, so those are passed on only when this group is
+/// not the terminal's.
 ///
 /// A signal the caller ignored, such as SIGHUP under `nohup`, stays ignored,
 /// so the command still ignores it too.
@@ -297,8 +298,21 @@ fn passed_on(signal: i32) -> Option<rustix::process::Signal> {
     match signal {
         SIGTERM => Some(rustix::process::Signal::TERM),
         SIGHUP => Some(rustix::process::Signal::HUP),
+        SIGINT if !has_terminal() => Some(rustix::process::Signal::INT),
+        SIGQUIT if !has_terminal() => Some(rustix::process::Signal::QUIT),
         _ => None,
     }
+}
+
+/// Whether a key such as Ctrl-C in this process's terminal would signal its
+/// process group.
+fn has_terminal() -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(terminal) = std::fs::File::open("/dev/tty") else {
+        return false;
+    };
+    // SAFETY: both calls only read, and the file stays open meanwhile.
+    unsafe { libc::tcgetpgrp(terminal.as_raw_fd()) == libc::getpgrp() }
 }
 
 #[cfg(target_os = "macos")]

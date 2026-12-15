@@ -216,7 +216,7 @@ pub fn decide(me: &Run, runs: &[Run], bad: usize, host: &Host, now: u64) -> Deci
         .iter()
         .filter(|run| run.ticket != me.ticket && run.state == State::Running)
         .map(|run| Held {
-            cpu: run.granted.unwrap_or(run.cpu),
+            cpu: run.cores(now),
             estimate: run.memory,
             live: run.live.unwrap_or(0),
         });
@@ -300,6 +300,16 @@ fn skip_stopped(all: &mut Vec<Run>, me: &Run) {
     });
 }
 
+/// Only the run's own `sublet` process measures it, so once that process is
+/// gone or stopped, what it wrote last may be old.
+fn forget_old_idle(all: &mut [Run]) {
+    for run in all.iter_mut().filter(|run| run.idle_since.is_some()) {
+        if !run.sublet.is_alive() || run.sublet.is_stopped() {
+            run.idle_since = None;
+        }
+    }
+}
+
 /// What one pass decided, the run's place when it decided, and the budget
 /// it decided from.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -336,6 +346,7 @@ pub fn pass(
         return Ok(None);
     }
     skip_stopped(&mut all, run);
+    forget_old_idle(&mut all);
     let bad = runs.count_held(&lock, &bad);
     let host = read()?;
     let decision = decide(run, &all, bad, &host, now);
@@ -364,7 +375,8 @@ mod tests {
     use super::*;
     use crate::{
         host::{Machine, Settings},
-        runs::{Ask, Source, hash_args, next_seq},
+        procs::Proc,
+        runs::{self, Ask, Source, hash_args, next_seq},
     };
     use std::{
         env, fs,
@@ -384,6 +396,33 @@ mod tests {
         memory: 128 * GB,
     };
     const NOW: u64 = 1_000_000;
+
+    /// An idle run leaves all but one of its cores to others, and memory that
+    /// a run uses already is not counted a second time.
+    #[test]
+    fn an_idle_run_holds_one_core() {
+        let host = host(MAC_16, 60 * GB, Pressure::Normal);
+        let me = run("b", "cargo", 2, 8, GB);
+        let mut hung = run("a", "cargo", 1, 14, 8 * GB);
+        hung.state = State::Running;
+        hung.granted = Some(14);
+        hung.started = Some(NOW - 1000);
+        let decide = |hung: &Run| decide(&me, &[hung.clone(), me.clone()], 0, &host, NOW);
+        assert!(matches!(decide(&hung), Decision::Wait(Wait::Cores { .. })));
+        hung.idle_since = Some(NOW - runs::IDLE + 1);
+        assert!(matches!(decide(&hung), Decision::Wait(Wait::Cores { .. })));
+        hung.idle_since = Some(NOW - runs::IDLE);
+        assert!(matches!(decide(&hung), Decision::Start { cpu: 8, .. }));
+        // A clock that moved back.
+        hung.idle_since = Some(NOW + 1000);
+        assert!(matches!(decide(&hung), Decision::Wait(Wait::Cores { .. })));
+        // The `sublet` that measured it is gone.
+        hung.idle_since = Some(1);
+        hung.sublet = Proc { pid: 1, start: 1 };
+        let mut all = [hung];
+        forget_old_idle(&mut all);
+        assert_eq!(all[0].idle_since, None);
+    }
 
     fn host(machine: Machine, avail: u64, pressure: Pressure) -> Host {
         Host {

@@ -140,7 +140,14 @@ pub fn print(out: &mut impl io::Write, shown: &[Shown], now: u64, unicode: bool)
             Status::Kept => "kept: the same command run again takes this place back".into(),
             Status::Ended => "ended: the next check takes it back".into(),
         };
-        writeln!(out, "  state      {state}")?;
+        let idle = match run.idle_since {
+            Some(since) if *status == Status::Running && run.is_idle(now) => format!(
+                ", idle for {}, so it counts as 1 core",
+                duration::format(now.saturating_sub(since))
+            ),
+            _ => String::new(),
+        };
+        writeln!(out, "  state      {state}{idle}")?;
         match (status, run.started) {
             (Status::Running | Status::Orphaned | Status::Ended, Some(started)) => {
                 let held = now.saturating_sub(started);

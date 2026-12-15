@@ -280,6 +280,13 @@ fn last_exit(text: &str) -> Option<i32> {
         .and_then(|value| value.split([':', ' ']).next()?.parse().ok())
 }
 
+/// The process of a run that has not ended.
+fn running(text: &str) -> Option<u32> {
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("pid = "))
+        .and_then(|pid| pid.trim().parse().ok())
+}
+
 /// The signal that ended the last run, if one did.
 fn last_signal(text: &str) -> Option<&str> {
     text.lines()
@@ -467,6 +474,9 @@ pub fn status() -> Result<()> {
     let unicode = text::unicode();
     let (headline, problems) = job_summary(is_installed(), loaded, &text, unicode);
     say!("{headline}");
+    if let Some(pid) = running(&text).filter(|_| loaded) {
+        say!("Cleanup is running now, as process {pid}.");
+    }
     let mut job = None;
     if is_installed() {
         match installed_program(&plist_path()?) {

@@ -176,8 +176,11 @@ fn cores_text(n: u32) -> String {
 
 /// The project folder's name and the run's name, as folders show theirs.
 fn label(run: &Run) -> String {
-    let project = run.project.file_name().unwrap_or(run.project.as_os_str());
-    format!("{} / {}", project.to_string_lossy(), run.name)
+    match run.project.file_name() {
+        Some(project) => format!("{} / {}", project.to_string_lossy(), run.name),
+        // The root of the disk would read as "/ / name".
+        None => format!("(root) / {}", run.name),
+    }
 }
 
 /// Memory in use out of what a run reserved, such as `3/9 GB`, or `-/9 GB`

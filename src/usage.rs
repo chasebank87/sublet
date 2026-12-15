@@ -255,10 +255,12 @@ pub fn record_freed(root: &Path, key: &str, freed: Option<Freed>) {
 
 /// Takes a deleted folder out of the total of its place, so that the place
 /// does not stay full until it is measured again.
-pub fn forget(root: &Path, key: &str, id: &str, bytes: u64) {
+pub fn forget(root: &Path, key: &str, id: Option<&str>, bytes: u64) {
     change(root, |file| {
         file.note_deletion(key, id);
-        file.leases.remove(id);
+        if let Some(id) = id {
+            file.leases.remove(id);
+        }
         if let Some(place) = file.places.get_mut(key) {
             place.bytes = place.bytes.saturating_sub(bytes);
         }
@@ -309,10 +311,12 @@ pub fn record(
 }
 
 impl File {
-    fn note_deletion(&mut self, key: &str, id: &str) {
+    fn note_deletion(&mut self, key: &str, id: Option<&str>) {
         self.deletions += 1;
         self.deleted_places.insert(key.into(), self.deletions);
-        self.deleted_leases.insert(id.into(), self.deletions);
+        if let Some(id) = id {
+            self.deleted_leases.insert(id.into(), self.deletions);
+        }
         for list in [&mut self.deleted_places, &mut self.deleted_leases] {
             while list.len() > KEPT {
                 let Some((key, number)) = list.iter().min_by_key(|(_, number)| **number) else {
@@ -476,7 +480,7 @@ mod tests {
     fn a_deleted_folder_leaves_the_total() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        forget(root, "s1", "l1", 5);
+        forget(root, "s1", Some("l1"), 5);
         assert_eq!(place(root, "s1", 100), None);
         record(
             root,
@@ -485,11 +489,11 @@ mod tests {
             &[("l1".into(), 4)],
             100,
         );
-        forget(root, "s1", "l1", 4);
+        forget(root, "s1", Some("l1"), 4);
         assert_eq!(place(root, "s1", 100), Some(6));
         assert_eq!(place_age(root, "s1", 100), Some(0));
         assert_eq!(lease(root, "l1", 100), None);
-        forget(root, "s1", "l2", 100);
+        forget(root, "s1", Some("l2"), 100);
         assert_eq!(place(root, "s1", 100), Some(0));
     }
 
@@ -538,7 +542,7 @@ mod tests {
         );
         let since = mark(root);
         // The measurement counted l1, which is released meanwhile.
-        forget(root, "s1", "l1", 40);
+        forget(root, "s1", Some("l1"), 40);
         let other = [("s2".into(), 7)];
         record(
             root,
@@ -558,7 +562,7 @@ mod tests {
         assert_eq!(place_age(root, "s1", 300), Some(0));
         // So is one that began before a deletion elsewhere.
         let since = mark(root);
-        forget(root, "s2", "l3", 0);
+        forget(root, "s2", Some("l3"), 0);
         record(root, since, &[("s1".into(), 61)], &[], 400);
         assert_eq!(place(root, "s1", 400), Some(61));
         record(root, since, &[("s2".into(), 1)], &[], 400);
@@ -571,7 +575,7 @@ mod tests {
         let root = dir.path();
         let since = mark(root);
         for i in 0..=KEPT {
-            forget(root, &format!("s{i}"), &format!("l{i}"), 0);
+            forget(root, &format!("s{i}"), Some(&format!("l{i}")), 0);
         }
         let file = read(root);
         assert_eq!(file.deleted_places.len(), KEPT);

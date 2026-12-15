@@ -146,6 +146,91 @@ pub fn tree(roots: &[Proc]) -> Vec<Proc> {
     found
 }
 
+/// What a process tree uses at one moment.
+pub struct Sample {
+    pub procs: Vec<Proc>,
+    /// Memory, as Activity Monitor counts it.
+    pub memory: u64,
+    /// The processor time of each process so far, and when it was read, both
+    /// in the same unit.
+    time: Vec<(Proc, u64)>,
+    at: u64,
+}
+
+/// A tree that uses less than this part of one core does nothing.
+const IDLE_PART: u64 = 10;
+
+impl Sample {
+    pub fn of(roots: &[Proc]) -> Self {
+        let procs = tree(roots);
+        let at = ticks();
+        let used: Vec<_> = procs
+            .iter()
+            .filter_map(|proc| Some((*proc, usage(proc.pid)?)))
+            .collect();
+        Self {
+            memory: used.iter().map(|(_, (memory, _))| memory).sum(),
+            time: used
+                .iter()
+                .map(|(proc, (_, time))| (*proc, *time))
+                .collect(),
+            procs,
+            at,
+        }
+    }
+
+    /// Whether the tree did almost nothing since `before`. A tree whose
+    /// processes changed did something, as a build does that starts a
+    /// compiler for each file.
+    pub fn is_idle_since(&self, before: &Sample) -> bool {
+        let same = self.time.len() == before.time.len();
+        let mut used = 0u64;
+        for (proc, time) in &self.time {
+            let Some((_, earlier)) = before.time.iter().find(|(other, _)| other == proc) else {
+                return false;
+            };
+            used = used.saturating_add(time.saturating_sub(*earlier));
+        }
+        same && used.saturating_mul(IDLE_PART) < self.at.saturating_sub(before.at)
+    }
+}
+
+/// The memory and processor time of one process.
+#[cfg(target_os = "macos")]
+fn usage(pid: i32) -> Option<(u64, u64)> {
+    // SAFETY: the struct is plain data, for which all zeros is valid.
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: the call fills a struct of the version that it is told.
+    let failed =
+        unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut info).cast()) };
+    (failed == 0).then(|| {
+        (
+            info.ri_phys_footprint,
+            info.ri_user_time.saturating_add(info.ri_system_time),
+        )
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn usage(_pid: i32) -> Option<(u64, u64)> {
+    None
+}
+
+/// The time now, in the unit that macOS counts processor time in.
+#[cfg(target_os = "macos")]
+fn ticks() -> u64 {
+    // SAFETY: the call only reads the clock.
+    #[allow(deprecated)]
+    unsafe {
+        libc::mach_absolute_time()
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ticks() -> u64 {
+    0
+}
+
 /// Every pid on the Mac.
 #[cfg(target_os = "macos")]
 fn all_pids() -> Vec<i32> {
@@ -380,6 +465,29 @@ mod tests {
             );
         }
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn a_sample_tells_busy_from_idle() {
+        let idle_after = |program: &str, args: &[&str]| {
+            let mut child = Command::new(program)
+                .args(args)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let root = Proc::of(child.id() as i32).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            let before = Sample::of(&[root]);
+            std::thread::sleep(Duration::from_millis(700));
+            let after = Sample::of(&[root]);
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert_eq!(after.procs, [root]);
+            assert!(after.memory > 0);
+            after.is_idle_since(&before)
+        };
+        assert!(idle_after("/bin/sleep", &["30"]));
+        assert!(!idle_after("/usr/bin/yes", &[]));
     }
 
     #[test]

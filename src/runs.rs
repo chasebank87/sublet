@@ -15,7 +15,7 @@
 use crate::{
     agent, clock,
     procs::Proc,
-    store::{BadRecords, make_dir, make_id, write_atomic},
+    store::{BadRecords, make_dir, make_id, write_brief},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,9 @@ pub struct Run {
     /// Its memory footprint at the last sample.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<u64>,
+    /// Since when its processes used almost no processor time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since: Option<u64>,
     /// Fields from a later version.
     #[serde(flatten)]
     later: serde_json::Map<String, serde_json::Value>,
@@ -179,6 +182,7 @@ impl Run {
             command: None,
             sampled: Vec::new(),
             live: None,
+            idle_since: None,
             later: serde_json::Map::new(),
         })
     }
@@ -489,7 +493,7 @@ impl Runs {
 
     /// Replaces the record of a run whose lock nobody holds.
     fn rewrite(&self, _lock: &Guard, run: &Run) -> Result<()> {
-        write_atomic(
+        write_brief(
             &self.record(&run.ticket),
             &serde_json::to_vec_pretty(run)?,
             0o600,
@@ -629,7 +633,27 @@ impl Taken {
     }
 }
 
+/// How long a run must be idle before its cores count for other runs. A build
+/// that waits for a download goes on sooner than this.
+pub const IDLE: u64 = 2 * 60;
+
 impl Run {
+    /// Whether it did almost nothing for a while, such as a test that hangs.
+    pub fn is_idle(&self, now: u64) -> bool {
+        self.idle_since
+            .is_some_and(|since| now.saturating_sub(since) >= IDLE)
+    }
+
+    /// The cores it holds now. An idle run holds one, so that a hung one does
+    /// not stop every other run.
+    pub fn cores(&self, now: u64) -> u32 {
+        let granted = self.granted.unwrap_or(self.cpu);
+        match self.is_idle(now) {
+            true => granted.min(1),
+            false => granted,
+        }
+    }
+
     /// Whether a running run whose `sublet` process is gone still has live
     /// processes. Only the user's own processes with the same start time
     /// count, so a reused pid never keeps a run.
@@ -659,7 +683,7 @@ impl Holder {
     pub fn save(&self, run: &Run) -> Result<()> {
         ensure!(run.ticket == self.ticket, "this run holds another ticket");
         let path = self.dir.join(format!("{}.json", self.ticket));
-        write_atomic(&path, &serde_json::to_vec_pretty(run)?, 0o600)
+        write_brief(&path, &serde_json::to_vec_pretty(run)?, 0o600)
     }
 
     /// Notes that its `sublet` process is still looking for room, so that a

@@ -9,7 +9,7 @@ use crate::{
     admit::{self, Decision, Host},
     agent,
     host::{self, Budget, GB},
-    procs::Proc,
+    procs::{Proc, Sample},
     run::{self, Failed, Watch},
     runs::{self, Ask, Run, Runs, Source, State},
     scan,
@@ -24,6 +24,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -37,6 +38,11 @@ const MAX_WAIT: u64 = 24 * 60 * 60;
 const LOOK: Duration = Duration::from_secs(2);
 /// How often a waiting run says where it is.
 const REPORT: Duration = Duration::from_secs(30);
+/// How often a run measures its command's processes.
+const SAMPLE: Duration = Duration::from_secs(10);
+/// Each new record wakes every waiting run, so a change that only moves the
+/// numbers is saved at most this often.
+const SAVE_SAMPLE: Duration = Duration::from_secs(60);
 /// How long a run that is done waits for `runs.lock` to end itself or keep
 /// its place. When the lock stays busy, it leaves that to the next pass,
 /// which takes back its run, or keeps its place, once this process exits.
@@ -240,6 +246,8 @@ fn nested(outer: &Run, command: &[OsString], watch: &Watch) -> u8 {
 
 /// The command, with the grant in its environment.
 fn command_for(command: &[OsString], run: &Run) -> Command {
+    // What an earlier run set, if this process came from one.
+    let earlier = env::var("SUBLET_CPU").ok();
     let cores = run.granted.unwrap_or(run.cpu).to_string();
     let mut built = Command::new(&command[0]);
     built
@@ -248,12 +256,17 @@ fn command_for(command: &[OsString], run: &Run) -> Command {
         .env("SUBLET_CPU", &cores)
         .env("SUBLET_MEMORY", format!("{}", run.memory.div_ceil(1 << 20)));
     for name in JOB_VARIABLES {
-        if env::var_os(name).is_none() {
-            let value = match name {
-                "MAKEFLAGS" => format!("-j{cores}"),
-                _ => cores.clone(),
-            };
-            built.env(name, value);
+        let value = |cores: &str| match name {
+            "MAKEFLAGS" => format!("-j{cores}"),
+            _ => cores.to_string(),
+        };
+        let free = env::var_os(name).is_none_or(|set| {
+            earlier
+                .as_ref()
+                .is_some_and(|earlier| set == *value(earlier))
+        });
+        if free {
+            built.env(name, value(&cores));
         }
     }
     built
@@ -484,15 +497,25 @@ impl Waiting {
             };
         }
         let mut command = command_for(&args.command, &run);
-        let result = run::exec(&mut command, &watch, |pid| {
-            run.command = Proc::of(pid as i32);
-            // The command runs on whatever happens to the record.
-            if let Err(e) = save_started(&holder, &run).or_else(|_| save_started(&holder, &run)) {
-                say(&format!(
-                    "could not record the command's pid, so if sublet stops before the command \
-                     ends, its run stops counting: {e:#}"
-                ));
-            }
+        // The samples stop before the run ends, so that none writes a record
+        // back that `end` removed.
+        let result = thread::scope(|scope| {
+            let (stop, stopped) = mpsc::channel();
+            let result = run::exec(&mut command, &watch, |pid| {
+                run.command = Proc::of(pid as i32);
+                // The command runs on whatever happens to the record.
+                if let Err(e) = save_started(&holder, &run).or_else(|_| save_started(&holder, &run))
+                {
+                    say(&format!(
+                        "could not record the command's pid, so if sublet stops before the \
+                         command ends, its run stops counting: {e:#}"
+                    ));
+                }
+                let (holder, run) = (&holder, run.clone());
+                scope.spawn(move || keep_sampling(holder, run, &stopped, SAMPLE));
+            });
+            drop::<mpsc::Sender<()>>(stop);
+            result
         });
         if let Err(Failed::Withdrawn(signal)) = result {
             let kept = runs
@@ -661,6 +684,54 @@ fn save_started(holder: &runs::Holder, run: &Run) -> Result<()> {
         anyhow::bail!("a test made it fail");
     }
     holder.save(run)
+}
+
+/// Measures a run's processes until `stopped` closes, and saves what other
+/// runs need to know: which processes it has, the memory they use, and
+/// whether they do anything.
+fn keep_sampling(
+    holder: &runs::Holder,
+    mut run: Run,
+    stopped: &mpsc::Receiver<()>,
+    every: Duration,
+) {
+    let Some(command) = run.command else {
+        return;
+    };
+    let mut roots = vec![command];
+    let mut last = Sample::of(&roots);
+    let mut saved: Option<Instant> = None;
+    while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
+        let now = Sample::of(&roots);
+        let idle_since = match now.is_idle_since(&last) {
+            true => run.idle_since.or(Some(scan::now())),
+            false => None,
+        };
+        // A process whose parent ended is no longer under the command, so
+        // those seen before stay.
+        roots.clone_from(&now.procs);
+        if !roots.contains(&command) {
+            roots.insert(0, command);
+        }
+        let woke = run.idle_since.is_some() && idle_since.is_none();
+        let sampled: Vec<Proc> = now
+            .procs
+            .iter()
+            .copied()
+            .filter(|p| *p != command)
+            .collect();
+        let changed =
+            run.idle_since != idle_since || run.live != Some(now.memory) || run.sampled != sampled;
+        run.idle_since = idle_since;
+        run.live = Some(now.memory);
+        run.sampled = sampled;
+        let due = saved.is_none_or(|saved| saved.elapsed() >= SAVE_SAMPLE);
+        // The next sample tries again after an error.
+        if changed && (woke || due) && holder.save(&run).is_ok() {
+            saved = Some(Instant::now());
+        }
+        last = now;
+    }
 }
 
 /// How waiting ended.
@@ -1138,21 +1209,30 @@ mod tests {
     #[test]
     fn signals_reach_the_command() {
         let place = Place::new();
-        // SIGINT and SIGQUIT sent to sublet alone are ignored, and SIGTERM is
-        // passed on.
-        let trap = "trap 'echo got TERM >&2; exit 3' TERM; echo ready; \
-                    while :; do sleep 0.05; done";
-        let mut child = place.start(&["--", "/bin/sh", "-c", trap]);
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        read_until(&mut stdout, "ready");
-        signal(&child, rustix::process::Signal::INT);
-        signal(&child, rustix::process::Signal::QUIT);
-        thread::sleep(Duration::from_millis(300));
-        assert!(child.try_wait().unwrap().is_none(), "sublet stopped");
-        signal(&child, rustix::process::Signal::TERM);
-        let (code, _, stderr) = ended(child);
-        assert_eq!(code, 3, "{stderr}");
-        assert!(stderr.contains("got TERM"), "{stderr}");
+        // Each one sent to sublet alone is passed on. An agent's tool often
+        // signals only the process that it started. Its own group is never
+        // the one that a terminal signals.
+        for (name, sent) in [
+            ("INT", rustix::process::Signal::INT),
+            ("QUIT", rustix::process::Signal::QUIT),
+            ("TERM", rustix::process::Signal::TERM),
+        ] {
+            let trap = format!(
+                "trap 'echo got {name} >&2; exit 3' {name}; echo ready; \
+                 while :; do sleep 0.05; done"
+            );
+            let mut child = place
+                .command(&["--", "/bin/sh", "-c", &trap])
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            read_until(&mut stdout, "ready");
+            signal(&child, sent);
+            let (code, _, stderr) = ended(child);
+            assert_eq!(code, 3, "{stderr}");
+            assert!(stderr.contains(&format!("got {name}")), "{stderr}");
+        }
         // A command that SIGTERM ends gives 143, and SIGHUP is passed on too.
         for (sent, code) in [
             (rustix::process::Signal::TERM, 143),
@@ -1167,6 +1247,62 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(20));
         }
         assert!(place.mine().is_empty());
+    }
+
+    /// Samples are saved while the command runs, with the processes whose
+    /// parent ended, and none is written once the run ended.
+    #[test]
+    fn samples_show_what_a_run_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Runs::open(dir.path()).unwrap();
+        let ask = Ask {
+            project: "/p/a".into(),
+            name: "x".into(),
+            program: "sh".into(),
+            args: runs::hash_args(&["x"]),
+            agent: None,
+            cpu: 2,
+            memory: GB,
+            source: Source::Flags,
+        };
+        let mut run = Run::new(ask, 1, scan::now()).unwrap();
+        let holder = runs.join(&runs.lock().unwrap(), &mut run).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 30 & wait"])
+            .spawn()
+            .unwrap();
+        run.state = State::Running;
+        run.granted = Some(2);
+        run.started = Some(scan::now());
+        run.command = Proc::of(child.id() as i32);
+        holder.save(&run).unwrap();
+        let (stop, stopped) = mpsc::channel::<()>();
+        let saved = thread::scope(|scope| {
+            let (holder, run) = (&holder, run.clone());
+            scope.spawn(move || {
+                keep_sampling(holder, run, &stopped, Duration::from_millis(200));
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let saved = loop {
+                let saved = runs.list().unwrap().0.remove(0);
+                if saved.live.is_some() || Instant::now() >= deadline {
+                    break saved;
+                }
+                thread::sleep(Duration::from_millis(20));
+            };
+            drop(stop);
+            saved
+        });
+        assert!(saved.live.is_some_and(|live| live > 0));
+        assert_eq!(saved.sampled.len(), 1, "{saved:?}");
+        assert!(saved.is_orphaned(scan::now() + 1000));
+        for proc in crate::procs::tree(&[run.command.unwrap()]) {
+            let pid = rustix::process::Pid::from_raw(proc.pid).unwrap();
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        child.wait().unwrap();
+        holder.end(&runs.lock().unwrap()).unwrap();
+        assert!(runs.list().unwrap().0.is_empty());
     }
 
     #[test]

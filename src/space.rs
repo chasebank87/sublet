@@ -810,6 +810,18 @@ fn floor_line(min_free: Option<Option<u64>>) -> String {
     }
 }
 
+/// What a place used when it was last measured, when it cannot be now.
+fn used_before(store: &Store, key: &str, e: &anyhow::Error, now: u64, unicode: bool) -> String {
+    match crate::usage::last_place(store.root(), key) {
+        Some((bytes, at)) if scan::is_too_slow(e) => format!(
+            "{}, measured {} ago",
+            text::bytes(bytes),
+            crate::duration::format(now.saturating_sub(at))
+        ),
+        _ => text::clean(&format!("unknown, {e:#}"), unicode),
+    }
+}
+
 pub fn list(store: &Store) -> Result<()> {
     let Config { spaces, local, .. } = read(store.root())?;
     let unicode = text::unicode();
@@ -837,7 +849,7 @@ pub fn list(store: &Store) -> Result<()> {
                         measured.push((space.id.clone(), bytes));
                         text::bytes(bytes)
                     }
-                    Err(e) => text::clean(&format!("unknown, {e:#}"), unicode),
+                    Err(e) => used_before(store, &space.id, &e, now, unicode),
                 };
                 say!("  used   {used}");
                 if let Ok(free) = space.free() {
@@ -877,7 +889,7 @@ pub fn list(store: &Store) -> Result<()> {
             measured.push((crate::usage::LOCAL_KEY.into(), bytes));
             text::bytes(bytes)
         }
-        Err(e) => text::clean(&format!("unknown, {e:#}"), unicode),
+        Err(e) => used_before(store, crate::usage::LOCAL_KEY, &e, now, unicode),
     };
     say!("  used   {used}");
     crate::usage::record(store.root(), since, &measured, &[], now);

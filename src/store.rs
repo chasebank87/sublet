@@ -65,6 +65,11 @@ const OUT_OF_TIME: &str = "cleanup ran out of time; the next run checks the rest
 /// Walking a folder again under the lock that `lease` waits for, right after
 /// a walk without it. Most folders take milliseconds then.
 const LOCKED_LIMIT: Duration = Duration::from_secs(5);
+/// How long the dashboard waits for the lock before it lists without it.
+const SHOW_WAIT: Duration = Duration::from_millis(500);
+/// How long a folder may take to measure for a list before its last size is
+/// shown instead.
+const LIST_WALK: Duration = Duration::from_secs(2);
 /// How long cleanup trusts a saved walk for the size of a folder with a max.
 /// A folder that is over half its max is measured more often.
 const SIZE_AGE: u64 = 6 * 3600;
@@ -317,6 +322,7 @@ pub enum Released {
 impl Released {
     pub fn describe(&self, id: &str) -> String {
         match self {
+            Self::Deleted(0) => format!("Released {id}"),
             Self::Deleted(bytes) => format!("Released {id} ({})", crate::text::bytes(*bytes)),
             Self::Forgotten => format!("Released {id}. Its folder was already gone"),
             Self::Later(why) => {
@@ -472,6 +478,8 @@ pub struct Store {
     only: Option<HashSet<Target>>,
     /// Cleanup's own measuring limits, if not the usual ones.
     limits: Option<Limits>,
+    /// Ends a dry run early once it is set.
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The folders that this reap walked, by lease ID, to save.
     walked: std::sync::Mutex<BTreeMap<String, Saved>>,
     /// Moves the clock forward in tests, because change times cannot be set.
@@ -606,6 +614,7 @@ impl Store {
             idle_cap: None,
             only: None,
             limits: None,
+            stop: None,
             walked: Default::default(),
             #[cfg(test)]
             skew: 0.into(),
@@ -644,6 +653,7 @@ impl Store {
             idle_cap: Some(idle),
             only: self.only.clone(),
             limits: self.limits,
+            stop: self.stop.clone(),
             walked: Default::default(),
             #[cfg(test)]
             skew: self.skew.load(Ordering::Relaxed).into(),
@@ -669,6 +679,27 @@ impl Store {
     pub fn only(mut self, folders: HashSet<Target>) -> Self {
         self.only = Some(folders);
         self
+    }
+
+    /// Lets `stop` end a dry run early, with an error.
+    pub fn stopped_by(mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    fn check_stop(&self) -> Result<()> {
+        let stop = self.stop.as_ref();
+        ensure!(
+            !stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)),
+            "canceled"
+        );
+        Ok(())
+    }
+
+    /// Whether another cleanup runs now, so that nothing else can delete.
+    pub fn is_reaping(&self) -> bool {
+        self.lock_file("reap.lock")
+            .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
     }
 
     /// Gives cleanup these measuring limits instead of the usual ones.
@@ -1015,6 +1046,36 @@ impl Store {
         }
     }
 
+    /// Measures a folder for a list. One that takes long gives its last walk
+    /// and when that was, if there is one.
+    pub fn scan_for_list(
+        &self,
+        lease: &Lease,
+        saved: &BTreeMap<String, Saved>,
+        now: u64,
+    ) -> Result<(Scan, Option<u64>)> {
+        let saved = saved.get(&lease.id).filter(|saved| {
+            let folder = self.folder(lease).ok().flatten();
+            !lease.left && !saved.partial && is_same_folder(saved.folder, folder)
+        });
+        let Some(saved) = saved else {
+            return Ok((self.scan(lease, now)?, None));
+        };
+        match self.scan_within(lease, now, Some(LIST_WALK)) {
+            Ok(scan) => Ok((scan, None)),
+            Err(e) if scan::is_too_slow(&e) => {
+                let seen = scan::seen_before_stop(&e).unwrap_or(0);
+                let scan = Scan {
+                    bytes: saved.bytes,
+                    own: saved.bytes,
+                    newest: saved.newest.max(seen),
+                };
+                Ok((scan, Some(saved.at)))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Whether a space can take a new folder. The error says why not.
     fn has_room(&self, space: &Space, now: u64) -> Result<(), String> {
         check_space(space).map_err(|e| short(space, &e))?;
@@ -1276,6 +1337,20 @@ impl Store {
         Ok(file)
     }
 
+    /// The same lock, if it comes free within `limit`.
+    fn lock_within(&self, limit: Duration) -> Result<Option<File>> {
+        let file = self.lock_file("lock")?;
+        let deadline = Instant::now() + limit;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return Ok(None),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+                Err(TryLockError::Error(e)) => return Err(e.into()),
+            }
+        }
+    }
+
     /// The project that contains `cwd`, and the name of the lease that contains
     /// it, if any. Inside a leased folder, that is the lease's own project,
     /// except inside a repository that was cloned there.
@@ -1305,7 +1380,12 @@ impl Store {
     /// The project that contains `cwd`, and the name of the lease there,
     /// for a run.
     pub fn project_of(&self, cwd: &Path) -> Result<(PathBuf, Option<String>)> {
-        self.project(cwd)
+        // A command can run in a folder of sublet's that has no record, so
+        // that folder is then its project.
+        self.project(cwd).or_else(|e| match cwd.canonicalize() {
+            Ok(cwd) => Ok((cwd, None)),
+            Err(_) => Err(e),
+        })
     }
 
     /// The ID for a name in the project that contains `cwd`.
@@ -1349,6 +1429,7 @@ impl Store {
             (1..=64).contains(&name.chars().count()) && !name.chars().any(char::is_control),
             "a name must have 1 to 64 characters and no control characters"
         );
+        ensure!(!name.trim().is_empty(), "a name must not be blank");
         ensure!(max != Some(0), "a max must be more than 0");
         ensure!(
             project.to_str().is_some(),
@@ -1599,9 +1680,11 @@ impl Store {
             .filter(|space| space.check().is_err())
             .map(|space| Some(space.id))
             .collect();
-        // The lock keeps a record and its folder together.
+        // The lock keeps a record and its folder together. Cleanup can hold it
+        // for seconds, and a list that is wrong for a moment beats none: each
+        // change checks the folder again.
         let (found, bad) = {
-            let _lock = self.lock()?;
+            let _lock = self.lock_within(SHOW_WAIT)?;
             let (leases, bad) = self.list()?;
             let mut found = Vec::new();
             for lease in leases {
@@ -1679,8 +1762,12 @@ impl Store {
     }
 
     fn parse(id: &str, text: &[u8]) -> Result<Lease> {
-        let lease: Lease =
-            serde_json::from_slice(text).with_context(|| format!("unreadable record for {id}"))?;
+        let lease: Lease = serde_json::from_slice(text).with_context(|| {
+            format!(
+                "unreadable record for {id}; to start over, move {id}.json out of the \
+                     records folder in ~/.sublet"
+            )
+        })?;
         ensure!(
             lease.version == VERSION
                 && lease.id == id
@@ -1839,22 +1926,26 @@ impl Store {
             }
             let folder = self.folder(&lease)?;
             check(&lease, false)?;
-            let scan = self.scan(&lease, self.now())?;
+            // Its size is only shown, so a folder that is too big to measure
+            // quickly, or that has a subfolder nobody may read, still goes,
+            // and its last size stands in.
+            let bytes = match self.scan_limited(&lease, self.now(), Some(LOCKED_LIMIT)) {
+                Ok(scan) => scan.bytes,
+                Err(_) => scans::load(&self.root)
+                    .get(id)
+                    .map_or(0, |saved| saved.bytes),
+            };
             if let Some(process) = procs::in_use(&self.leases_of(&lease)?)?.get(id) {
                 bail!("{id} is in use by {process}");
             }
-            (
-                scan.bytes,
-                self.discard(&lease, folder)?,
-                self.space(&lease)?,
-            )
+            (bytes, self.discard(&lease, folder)?, self.space(&lease)?)
         };
         Ok(match trashed {
             None => Released::Forgotten,
             Some(trashed) => match remove_on(space.as_ref(), &trashed) {
                 Ok(()) => {
                     let key = space.as_ref().map_or(usage::LOCAL_KEY, |space| &space.id);
-                    usage::forget(&self.root, key, id, bytes);
+                    usage::forget(&self.root, key, Some(id), bytes);
                     Released::Deleted(bytes)
                 }
                 Err(e) => Released::Trashed(format!("{e:#}")),
@@ -2405,6 +2496,7 @@ impl Store {
         let mut late = false;
         let saved = scans::load(&self.root);
         for mut lease in leases {
+            self.check_stop()?;
             if lease.space.as_ref().is_some_and(|id| away.contains(id)) {
                 report(Outcome::Fresh {
                     what: lease.id,
@@ -2482,6 +2574,7 @@ impl Store {
         }
         let mut checked: HashMap<Option<String>, Result<procs::InUse, String>> = HashMap::new();
         for (lease, bytes) in due {
+            self.check_stop()?;
             // A folder that stays keeps its size. One that goes must not pass
             // its size to a new folder with the same ID.
             let mut stays = |lease: &Lease| {
@@ -2497,9 +2590,13 @@ impl Store {
                 continue;
             }
             if !checked.contains_key(&lease.space) {
-                let busy = self
-                    .leases_of(&lease)
-                    .and_then(|dir| on(lease.space.as_ref(), || procs::in_use(&dir)));
+                let busy = self.leases_of(&lease).and_then(|dir| {
+                    on(lease.space.as_ref(), || {
+                        // A busy Mac can be slow once, and without an
+                        // answer every due folder here stays.
+                        procs::in_use(&dir).or_else(|_| procs::in_use(&dir))
+                    })
+                });
                 let busy = match busy {
                     // Other disks may still be fine.
                     Err(e) => {
@@ -2994,7 +3091,10 @@ impl Store {
                     // this run. A measurement that began before must not be
                     // saved.
                     let key = space.as_ref().map_or(usage::LOCAL_KEY, |space| &space.id);
-                    usage::forget(&self.root, key, &checked.id, found.bytes);
+                    // A left folder can have the ID of a lease that is in
+                    // use somewhere else.
+                    let id = (!checked.left).then_some(checked.id.as_str());
+                    usage::forget(&self.root, key, id, found.bytes);
                     Outcome::Deleted(deleted(lease))
                 }
                 Err(e) => Outcome::Trashed {
@@ -3144,7 +3244,7 @@ fn empty(space: Option<&Space>, trash: &Path, report: &mut impl FnMut(Outcome)) 
         match remove_on(space, &path) {
             Ok(()) => report(Outcome::Emptied { path }),
             // The rest would have to wait as long.
-            Err(e) if is_stalled(&e) => return Err(e),
+            Err(e) if is_stalled(&e) || e.is::<Unfinished>() => return Err(e),
             Err(e) => report(kept(path.display(), &e)),
         }
     }
@@ -3279,10 +3379,14 @@ fn explain_denied(error: anyhow::Error, root: &Path) -> anyhow::Error {
 }
 
 fn kept(what: impl ToString, reason: &anyhow::Error) -> Outcome {
-    Outcome::Kept {
-        what: what.to_string(),
-        reason: format!("{reason:#}"),
-    }
+    let what = what.to_string();
+    let reason = format!("{reason:#}");
+    // The line names it already.
+    let reason = match reason.strip_prefix(&format!("measure {what}: ")) {
+        Some(rest) => rest.to_string(),
+        None => reason,
+    };
+    Outcome::Kept { what, reason }
 }
 
 fn is_missing(error: &anyhow::Error) -> bool {
@@ -3387,8 +3491,24 @@ pub fn unique(prefix: &str) -> String {
     format!("{prefix}-{nanos}-{}-{count}", std::process::id())
 }
 
-/// Replaces a file in one step.
+/// Replaces a file in one step, and waits until the disk has it.
 pub fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
+    replace(path, contents, mode, |file| file.sync_all())
+}
+
+/// Replaces a file in one step, without making the disk empty its cache, which
+/// can take a second on an external disk. A power failure may lose the file.
+/// That is enough for the record of a run, which never outlives a restart.
+pub fn write_brief(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
+    replace(path, contents, mode, |file| Ok(rustix::fs::fsync(file)?))
+}
+
+fn replace(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+    sync: impl Fn(&File) -> io::Result<()>,
+) -> Result<()> {
     let dir = path.parent().context("no parent folder")?;
     let temporary = dir.join(unique(".new-sublet"));
     let result = (|| {
@@ -3399,7 +3519,7 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> Result<()> {
             .open(&temporary)?;
         file.write_all(contents)?;
         file.set_permissions(Permissions::from_mode(mode))?;
-        file.sync_all()?;
+        sync(&file)?;
         fs::rename(&temporary, path)
     })();
     if result.is_err() {
@@ -3488,7 +3608,11 @@ fn remove_on(space: Option<&Space>, path: &Path) -> Result<()> {
     };
     space.check()?;
     let path = path.to_path_buf();
-    space.guard(|| run::limited(REMOVE_LIMIT, move || remove(&path)))?;
+    // The removal stops by itself at the limit, so one that does not is on a
+    // disk that stopped answering.
+    let until = Instant::now() + REMOVE_LIMIT;
+    let limit = REMOVE_LIMIT + SCAN_LIMIT;
+    space.guard(|| run::limited(limit, move || remove_until(&path, Some(until))))?;
     space.check()
 }
 
@@ -3525,14 +3649,66 @@ fn trash_device(trash: &Path) -> Result<u64> {
     Ok(device)
 }
 
-/// Removes a trashed folder, making read-only folders writable if needed.
+/// A removal that ran out of time. What it removed stays removed, so the next
+/// cleanup goes on from there.
+#[derive(Debug)]
+struct Unfinished;
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(
+            f,
+            "it has too many files to delete in {} minutes; the next cleanup goes on",
+            REMOVE_LIMIT.as_secs() / 60
+        )
+    }
+}
+
+impl std::error::Error for Unfinished {}
+
+/// Removes what it can from a folder until `until`, checking the device of
+/// each entry on the way. What cannot be removed is left for `remove_until`.
+fn clear(path: &Path, device: u64, until: Instant) -> Result<(), Unfinished> {
+    for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+        if Instant::now() >= until {
+            return Err(Unfinished);
+        }
+        // This does not follow a symlink.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.dev() != device {
+            continue;
+        }
+        let path = entry.path();
+        if meta.is_dir() {
+            clear(&path, device, until)?;
+            let _ = fs::remove_dir(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
 fn remove(path: &Path) -> Result<()> {
+    remove_until(path, None)
+}
+
+/// Removes a trashed folder, making read-only folders writable if needed.
+fn remove_until(path: &Path, until: Option<Instant>) -> Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result.with_context(|| format!("read {}", path.display()))?,
     };
     let parent = path.parent().context("no parent folder")?;
     let device = trash_device(parent)?;
+    if let Some(until) = until
+        && meta.is_dir()
+        && meta.dev() == device
+    {
+        clear(path, device, until)?;
+    }
     // Another disk can be mounted on or in the folder too.
     stays_on(path, device)?;
     let attempt = || match meta.is_dir() {
@@ -7363,6 +7539,54 @@ mod tests {
             "{outcomes:?}"
         );
         assert!(path.join("new").exists());
+    }
+
+    /// A removal that runs out of time keeps what it did, and the next one
+    /// goes on from there.
+    #[test]
+    fn a_removal_out_of_time_goes_on_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trash").join("one");
+        fs::create_dir_all(path.join("a/b")).unwrap();
+        fs::write(path.join("a/b/f"), "x").unwrap();
+        // What a link points at stays.
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("f"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, path.join("link")).unwrap();
+        let error = remove_until(&path, Some(Instant::now())).unwrap_err();
+        assert!(error.is::<Unfinished>() && !is_stalled(&error));
+        assert!(path.exists());
+        let later = Instant::now() + Duration::from_secs(60);
+        remove_until(&path, Some(later)).unwrap();
+        assert!(!path.exists() && outside.join("f").exists());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_measured_can_be_released() {
+        let f = fixture();
+        let (slow, slow_path) = filled(&f, "slow", 10);
+        f.store.slow.lock().unwrap().insert(slow.id.clone(), 0);
+        assert_eq!(f.store.release(&slow.id).unwrap(), Released::Deleted(0));
+        let (closed, closed_path) = filled(&f, "closed", 10);
+        let inner = closed_path.join("inner");
+        fs::create_dir(&inner).unwrap();
+        fs::write(inner.join("f"), "x").unwrap();
+        fs::set_permissions(&inner, Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(f.store.release(&closed.id).unwrap(), Released::Deleted(0));
+        assert!(!slow_path.exists() && !closed_path.exists());
+    }
+
+    #[test]
+    fn a_name_is_not_blank() {
+        let f = fixture();
+        for name in [" ", "\u{3000}"] {
+            assert!(
+                f.store
+                    .lease(&f.base.join("one"), Some(name), None, None)
+                    .is_err()
+            );
+        }
     }
 
     /// Nobody waits for a dry run, and it saves nothing.

@@ -43,7 +43,7 @@ mod ui;
 mod usage;
 mod wake;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use clap::{Parser, Subcommand};
 use scan::Scan;
 use std::{
@@ -289,6 +289,14 @@ enum ServiceCommand {
     Uninstall,
 }
 
+/// The current folder, which a removed git worktree no longer has.
+fn current_dir() -> Result<PathBuf> {
+    env::current_dir().context(
+        "the current folder no longer exists, so change to another one first. `sublet list` shows \
+         every lease, and `sublet release ID` works from anywhere",
+    )
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -347,7 +355,7 @@ fn run(command: Commands) -> Result<()> {
                 warn!("sublet: skipped storage space {space}. Tell the user: {why}.");
             }
             let leased = store.lease_as(
-                &env::current_dir()?,
+                &current_dir()?,
                 name.as_deref(),
                 idle,
                 until,
@@ -374,6 +382,16 @@ fn run(command: Commands) -> Result<()> {
             if let Some(why) = leased.untracked {
                 let why = text::clean(&why, text::unicode());
                 warn!("sublet: a merge cannot end this lease now, only idle time can: {why}");
+            }
+            if let (Some(asked), Ok(Some(cap))) = (max, store.max_of(&leased.lease))
+                && cap < asked
+            {
+                warn!(
+                    "sublet: this folder's max is {}, not {}. `--max` can only lower the max of \
+                     its disk.",
+                    text::bytes(cap),
+                    text::bytes(asked)
+                );
             }
             if env::var_os("SUBLET_HOME").is_some_and(|v| !v.is_empty()) {
                 warn!("sublet: scheduled cleanup skips SUBLET_HOME; run `sublet reap` yourself");
@@ -417,7 +435,7 @@ fn run(command: Commands) -> Result<()> {
             let which = match (id, name) {
                 (Some(ticket), _) => stop::Which::Ticket(ticket),
                 (None, name) => stop::Which::Name {
-                    project: store.project_of(&env::current_dir()?)?.0,
+                    project: store.project_of(&current_dir()?)?.0,
                     name: name.unwrap_or_else(|| "default".into()),
                 },
             };
@@ -433,7 +451,7 @@ fn run(command: Commands) -> Result<()> {
             let id = match (id, name) {
                 (Some(id), _) => id,
                 (None, name) => {
-                    store.find(&env::current_dir()?, name.as_deref().unwrap_or("default"))?
+                    store.find(&current_dir()?, name.as_deref().unwrap_or("default"))?
                 }
             };
             let result = store.release(&id)?;
@@ -504,6 +522,9 @@ fn run(command: Commands) -> Result<()> {
                     default_cpu,
                     default_memory,
                 };
+                for line in host::too_big(&change, host::machine()?) {
+                    warn!("sublet: {line}");
+                }
                 host::set(store.root(), change)?;
             }
             host::show(store.root())
@@ -600,6 +621,9 @@ fn space_command(store: &Store, command: SpaceCommand) -> Result<()> {
     }
 }
 
+/// What a folder has, and when it was measured if that was not now.
+type Found = (Scan, Option<u64>);
+
 fn list(store: &Store) -> Result<()> {
     let unicode = text::unicode();
     let (leases, bad) = store.list()?;
@@ -616,11 +640,12 @@ fn list(store: &Store) -> Result<()> {
     if leases.is_empty() {
         writeln!(out, "No leases. Create one with `sublet lease --idle 1d`.")?;
     }
+    let saved = scans::load(store.root());
     let measure = |lease: &Lease| {
         let reason = away.lock().unwrap().get(&lease.space).cloned();
         let scan = match reason {
             Some(reason) => return Err(anyhow!("{reason}")),
-            None => store.scan(lease, now),
+            None => store.scan_for_list(lease, &saved, now),
         };
         // A walk that ran out of time had a disk that answered.
         if scan.as_ref().is_err_and(|e| !scan::is_too_slow(e))
@@ -633,7 +658,7 @@ fn list(store: &Store) -> Result<()> {
         }
         scan
     };
-    let print = |out: &mut io::StdoutLock, lease: &Lease, scan: Result<Scan>| -> io::Result<()> {
+    let print = |out: &mut io::StdoutLock, lease: &Lease, scan: Result<Found>| -> io::Result<()> {
         let project = text::clean(&lease.project.display().to_string(), unicode);
         let name = text::clean(&lease.name, unicode);
         writeln!(out, "{}", lease.id)?;
@@ -666,13 +691,17 @@ fn list(store: &Store) -> Result<()> {
         let agent = lease.agent.as_deref().unwrap_or("-");
         writeln!(out, "  agent      {agent}")?;
         match scan {
-            Ok(scan) => {
+            Ok((scan, walked)) => {
                 let ago = now.saturating_sub(lease.last_used(&scan, now));
                 let over = match max.is_some_and(|max| scan.bytes > max) {
                     true => ", over its max",
                     false => "",
                 };
-                writeln!(out, "  size       {}{over}", text::bytes(scan.bytes))?;
+                let old = walked.map_or(String::new(), |at| {
+                    let ago = duration::format(now.saturating_sub(at));
+                    format!(", measured {ago} ago")
+                });
+                writeln!(out, "  size       {}{over}{old}", text::bytes(scan.bytes))?;
                 writeln!(out, "  last used  {} ago", duration::format(ago))
             }
             Err(e) => writeln!(
@@ -683,7 +712,7 @@ fn list(store: &Store) -> Result<()> {
         }
     };
     // Folders are measured together, and printed in order as they finish.
-    let mut ready: Vec<Option<Result<Scan>>> = leases.iter().map(|_| None).collect();
+    let mut ready: Vec<Option<Result<Found>>> = leases.iter().map(|_| None).collect();
     let mut printed = 0;
     let mut written = Ok(());
     run::each(&leases, run::MEASURERS, measure, |index, scan| {
