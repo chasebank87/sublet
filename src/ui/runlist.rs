@@ -315,11 +315,17 @@ impl Board {
     /// busy `runs.lock` on the first reads does not show nothing in use.
     pub fn summary(&self, unicode: bool) -> Option<String> {
         self.runs.as_ref()?;
+        let now = crate::scan::now();
         let held = self.all().iter().filter(|shown| holds(shown.status));
         let (cpu, memory) = held.fold((0u32, 0u64), |(cpu, memory), shown| {
             let run = &shown.run;
+            // As admission counts them. Only a live `sublet` says it is idle.
+            let cores = match shown.status {
+                Status::Running => run.cores(now),
+                _ => run.granted.unwrap_or(run.cpu),
+            };
             (
-                cpu.saturating_add(run.granted.unwrap_or(run.cpu)),
+                cpu.saturating_add(cores),
                 memory.saturating_add(run.memory.max(run.live.unwrap_or(0))),
             )
         });
@@ -412,6 +418,9 @@ impl Board {
         };
         if let Some(live) = run.live {
             parts.push(format!("{} in use", host::memory(live)));
+        }
+        if shown.status == Status::Running && run.is_idle(now) {
+            parts.push("idle, counts as 1 core".into());
         }
         let waited = match run.started {
             Some(started) => started.saturating_sub(run.joined),
